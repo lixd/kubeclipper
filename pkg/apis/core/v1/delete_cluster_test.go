@@ -87,7 +87,7 @@ func (f *deleteClusterOperator) UpdateCluster(ctx context.Context, c *corev1.Clu
 	return f.current.DeepCopy(), nil
 }
 
-func (f *deleteClusterOperator) DeleteCluster(context.Context, string) error {
+func (f *deleteClusterOperator) DeleteCluster(context.Context, string, types.UID) error {
 	f.deleteCalls++
 	return f.deleteErr
 }

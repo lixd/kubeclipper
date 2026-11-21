@@ -19,10 +19,13 @@ package operationv2
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/google/go-cmp/cmp"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -62,6 +65,103 @@ func TestBusinessReconcileIgnoresMissingTargetForTerminalOperation(t *testing.T)
 
 	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: operation.Name}}); err != nil {
 		t.Fatalf("reconcile terminal operation with deleted target: %v", err)
+	}
+}
+
+func TestBusinessReconcileDeleteClusterForgetsOnlyDestroyedDNSTarget(t *testing.T) {
+	const (
+		clusterName = "cluster-a"
+		oldUID      = types.UID("old-a")
+		newUID      = types.UID("new-a")
+	)
+	for _, tt := range []struct {
+		name string
+		uid  types.UID
+	}{
+		{name: "normal uninstall completion", uid: oldUID},
+		{name: "callback after cluster removal"},
+		{name: "callback after same-name replacement", uid: newUID},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("uninstall completion contacted the target cluster: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer api.Close()
+
+			op := &operations.Operation{
+				ObjectMeta: metav1.ObjectMeta{Name: "delete-cluster"},
+				Spec: operations.OperationSpec{
+					Action:    corev1.OperationDeleteCluster,
+					TargetRef: operations.ObjectReference{Name: clusterName, UID: oldUID},
+				},
+				Status: operations.OperationStatus{Phase: operations.OperationSucceeded},
+			}
+			index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := index.Add(op); err != nil {
+				t.Fatal(err)
+			}
+			b := corev1.DNSTarget{ClusterUID: "b", ClusterName: "cluster-b", Phase: "Applied", DesiredRevision: 2, AppliedRevision: 2, ConfigMapUID: "b-coredns"}
+			want := &corev1.Domain{
+				ObjectMeta: metav1.ObjectMeta{Name: "example.test", UID: "domain-uid"},
+				Spec: corev1.DomainSpec{
+					Description: "keep this domain",
+					Records: map[string]corev1.Record{
+						"api": {RR: "api", ParseRecord: []corev1.ParseRecord{{Type: "A", IP: "192.0.2.10"}, {Type: "AAAA", IP: "2001:db8::10"}}},
+					},
+					ClusterUIDs: []string{b.ClusterUID},
+					Intent:      4,
+				},
+				Status: corev1.DomainStatus{Count: 1, SyncTargets: []corev1.DNSTarget{b}},
+			}
+			if tt.uid == newUID {
+				want.Spec.ClusterUIDs = append(want.Spec.ClusterUIDs, string(newUID))
+				want.Status.SyncTargets = append(want.Status.SyncTargets, corev1.DNSTarget{
+					ClusterUID: string(newUID), ClusterName: clusterName, Phase: "Applied", DesiredRevision: 3, AppliedRevision: 3,
+				})
+			}
+			original := want.DeepCopy()
+			original.Spec.Intent--
+			original.Spec.ClusterUIDs = append([]string{string(oldUID)}, original.Spec.ClusterUIDs...)
+			original.Status.SyncTargets = append([]corev1.DNSTarget{{ClusterUID: string(oldUID), ClusterName: clusterName, Phase: "Applied"}}, original.Status.SyncTargets...)
+
+			clusters := clustermock.NewMockOperator(gomock.NewController(t))
+			get := clusters.EXPECT().GetClusterEx(gomock.Any(), clusterName, "")
+			if tt.uid == "" {
+				get.Return(nil, apierrors.NewNotFound(corev1.Resource("cluster"), clusterName))
+			} else {
+				get.Return(&corev1.Cluster{
+					ObjectMeta: metav1.ObjectMeta{Name: clusterName, UID: tt.uid},
+					KubeConfig: []byte(fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: target
+  cluster: {server: %s}
+contexts:
+- name: target
+  context: {cluster: target}
+current-context: target
+`, api.URL)),
+				}, nil)
+			}
+			list := clusters.EXPECT().ListDomains(gomock.Any(), gomock.Any()).
+				Return(&corev1.DomainList{Items: []corev1.Domain{*original}}, nil)
+			update := clusters.EXPECT().UpdateDomain(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, got *corev1.Domain) (*corev1.Domain, error) {
+					if diff := cmp.Diff(want, got); diff != "" {
+						t.Errorf("DNS domain after uninstall (-want +got):\n%s", diff)
+					}
+					return got, nil
+				})
+			gomock.InOrder(get, list, update)
+			if tt.uid == oldUID {
+				clusters.EXPECT().DeleteCluster(gomock.Any(), clusterName, oldUID).After(update).Return(nil)
+			}
+			reconciler := &BusinessReconciler{Operations: operationslister.NewOperationLister(index), Clusters: clusters}
+			if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: op.Name}}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

@@ -223,7 +223,7 @@ func (r *Kubeadm) Cleanup(ctx context.Context) error {
 		logger.Warnf("cluster addons %s failed: %v", v1.ActionInstall, err)
 	}
 
-	if err = r.Operator.ClusterWriter.DeleteCluster(ctx, clu.Name); err != nil {
+	if err = r.Operator.ClusterWriter.DeleteCluster(ctx, clu.Name, clu.UID); err != nil {
 		return errors.WithMessagef(err, "delete cluster  %s", clu.Name)
 	}
 

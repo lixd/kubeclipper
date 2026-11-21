@@ -379,31 +379,6 @@ func TestPreCheckCloudProviderRejectsUnsupportedType(t *testing.T) {
 	}
 }
 
-func TestCheckRecord(t *testing.T) {
-	tests := []struct {
-		name        string
-		parseRecord []v1.ParseRecord
-		wantError   bool
-	}{
-		{name: "empty records", wantError: true},
-		{name: "valid A record", parseRecord: []v1.ParseRecord{{Type: "A", IP: "192.0.2.10"}}},
-		{name: "valid AAAA record", parseRecord: []v1.ParseRecord{{Type: "AAAA", IP: "2001:db8::10"}}},
-		{name: "unsupported record type", parseRecord: []v1.ParseRecord{{Type: "TXT", IP: "192.0.2.10"}}, wantError: true},
-		{name: "invalid IPv4 address", parseRecord: []v1.ParseRecord{{Type: "A", IP: "not-an-ip"}}, wantError: true},
-		{name: "A record with IPv6 address", parseRecord: []v1.ParseRecord{{Type: "A", IP: "2001:db8::10"}}, wantError: true},
-		{name: "AAAA record with IPv4 address", parseRecord: []v1.ParseRecord{{Type: "AAAA", IP: "192.0.2.10"}}, wantError: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := checkRecord(&v1.Record{ParseRecord: tt.parseRecord})
-			if (err != nil) != tt.wantError {
-				t.Fatalf("checkRecord() error = %v, wantError %t", err, tt.wantError)
-			}
-		})
-	}
-}
-
 // fakeOperationStore serves the deletion-operation lookups of activeDeletionOp
 // from an in-memory map; missing names surface as real NotFound errors.
 type fakeOperationStore struct {

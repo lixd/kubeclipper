@@ -47,6 +47,8 @@ const (
 
 // Config defines everything needed for apiserver to deal with external services
 type Config struct {
+	DNSManagement           bool                               `json:"dnsManagement" yaml:"dnsManagement" mapstructure:"dnsManagement"`
+	DNSSyncPaused           bool                               `json:"dnsSyncPaused" yaml:"dnsSyncPaused" mapstructure:"dnsSyncPaused"`
 	GenericServerRunOptions *generic.ServerRunOptions          `json:"generic" yaml:"generic" mapstructure:"generic"`
 	EtcdOptions             *etcd.Options                      `json:"etcd,omitempty" yaml:"etcd,omitempty" mapstructure:"etcd"`
 	CacheOptions            *cache.Options                     `json:"cache,omitempty" yaml:"cache,omitempty" mapstructure:"cache"`
@@ -83,7 +85,9 @@ func (conf *Config) ToMap() map[string]bool {
 		if strings.HasPrefix(name, "-") {
 			continue
 		}
-		if c.Field(i).IsNil() {
+		if c.Field(i).Kind() == reflect.Bool {
+			result[name] = c.Field(i).Bool()
+		} else if c.Field(i).IsNil() {
 			result[name] = false
 		} else {
 			result[name] = true

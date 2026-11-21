@@ -16,7 +16,6 @@ import (
 	"github.com/onsi/ginkgo"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/common/expfmt"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
@@ -181,60 +180,67 @@ var _ = ginkgo.Describe("[OCI-DNSRecords] [Serial]", func() {
 				Expect(json.Unmarshal(data, out)).To(Succeed())
 			}
 		}
+		var current corev1.Domain
+		check(http.MethodPost, domains, map[string]string{"name": name, "description": "initial"}, http.StatusCreated, &current)
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			code, _, err := platformRequest(cleanup, f.Client, http.MethodDelete, path, nil)
+			code, data, err := platformRequest(cleanup, f.Client, http.MethodGet, path, nil)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(code).To(BeElementOf(http.StatusOK, http.StatusNotFound))
+			if code == http.StatusNotFound {
+				return
+			}
+			Expect(code).To(Equal(http.StatusOK))
+			var latest corev1.Domain
+			Expect(json.Unmarshal(data, &latest)).To(Succeed())
+			code, _, err = platformRequest(cleanup, f.Client, http.MethodDelete, path+"?resourceVersion="+latest.ResourceVersion, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).To(Equal(http.StatusAccepted))
 		}()
-		domain := corev1.Domain{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec:       corev1.DomainSpec{Description: "initial"},
-		}
-		var current corev1.Domain
-		check(http.MethodPost, domains, &domain, http.StatusOK, &current)
-		uid := current.UID
+		uid, previousVersion := current.UID, current.ResourceVersion
 		Expect(uid).NotTo(BeEmpty())
-		current.Spec.Description = "updated"
-		check(http.MethodPut, path, &current, http.StatusOK, nil)
-		check(http.MethodGet, path, nil, http.StatusOK, &current)
+		Expect(current.Status.SyncTargets).To(BeEmpty())
+		domainWrite := func() string { return path + "?resourceVersion=" + current.ResourceVersion }
+		check(http.MethodPut, domainWrite(), map[string]interface{}{"description": "updated", "clusterUIDs": []string{}}, http.StatusOK, &current)
 		Expect(current.UID).To(Equal(uid))
 		Expect(current.Spec.Description).To(Equal("updated"))
 
 		records := path + "/records"
-		recordPath := records + "/api." + name
-		original := corev1.Record{
-			Domain: name,
-			RR:     "api",
-			ParseRecord: []corev1.ParseRecord{
-				{Type: "A", IP: "192.0.2.10"},
-				{Type: "AAAA", IP: "2001:db8::10"},
-			},
+		recordPath := records + "/%40"
+		writeRecord := func() string { return recordPath + "?resourceVersion=" + current.ResourceVersion }
+		original := []corev1.ParseRecord{{Type: "A", IP: "192.0.2.10"}, {Type: "AAAA", IP: "2001:db8::10"}}
+		check(http.MethodPost, records+"?resourceVersion="+previousVersion, map[string]interface{}{"host": "@", "addresses": original}, http.StatusConflict, nil)
+		check(http.MethodPost, records+"?resourceVersion="+current.ResourceVersion, map[string]interface{}{"host": "@", "addresses": original}, http.StatusCreated, nil)
+		var record struct {
+			Host            string               `json:"host"`
+			Addresses       []corev1.ParseRecord `json:"addresses"`
+			ResourceVersion string               `json:"resourceVersion"`
 		}
-		check(http.MethodPost, records, &original, http.StatusOK, nil)
-		var record corev1.Record
 		check(http.MethodGet, recordPath, nil, http.StatusOK, &record)
-		Expect(record.ParseRecord).To(ConsistOf(original.ParseRecord))
-		record.ParseRecord = []corev1.ParseRecord{{Type: "A", IP: "192.0.2.20"}, {Type: "AAAA", IP: "2001:db8::20"}}
-		check(http.MethodPut, records, &record, http.StatusOK, nil)
-		expected := record.ParseRecord
+		Expect(record.Host).To(Equal("@"))
+		Expect(record.Addresses).To(ConsistOf(original))
+		current.ResourceVersion = record.ResourceVersion
+		expected := []corev1.ParseRecord{{Type: "A", IP: "192.0.2.20"}, {Type: "AAAA", IP: "2001:db8::20"}}
+		check(http.MethodPut, writeRecord(), map[string]interface{}{"addresses": expected}, http.StatusOK, &record)
+		current.ResourceVersion = record.ResourceVersion
 		for _, invalid := range []corev1.ParseRecord{
 			{Type: "A", IP: "invalid"},
 			{Type: "A", IP: "2001:db8::30"},
 			{Type: "AAAA", IP: "192.0.2.30"},
 			{Type: "TXT", IP: "192.0.2.30"},
 		} {
-			rejected := record
-			rejected.ParseRecord = []corev1.ParseRecord{invalid}
-			check(http.MethodPut, records, &rejected, http.StatusBadRequest, nil)
+			check(http.MethodPut, writeRecord(), map[string]interface{}{"addresses": []corev1.ParseRecord{invalid}}, http.StatusBadRequest, nil)
 			check(http.MethodGet, recordPath, nil, http.StatusOK, &record)
-			Expect(record.ParseRecord).To(ConsistOf(expected))
+			Expect(record.Addresses).To(ConsistOf(expected))
 		}
-		check(http.MethodDelete, recordPath, nil, http.StatusOK, nil)
+		check(http.MethodDelete, writeRecord(), nil, http.StatusNoContent, nil)
 		check(http.MethodGet, recordPath, nil, http.StatusNotFound, nil)
-		check(http.MethodDelete, path, nil, http.StatusOK, nil)
-		check(http.MethodGet, path, nil, http.StatusNotFound, nil)
+		check(http.MethodGet, path, nil, http.StatusOK, &current)
+		check(http.MethodDelete, domainWrite(), nil, http.StatusAccepted, nil)
+		Eventually(func() int {
+			code, _, _ := platformRequest(ctx, f.Client, http.MethodGet, path, nil)
+			return code
+		}, 15*time.Second, time.Second).Should(Equal(http.StatusNotFound))
 	})
 })
 

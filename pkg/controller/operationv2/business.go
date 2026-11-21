@@ -15,6 +15,7 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/controller-runtime/handler"
 	"github.com/kubeclipper/kubeclipper/pkg/controller-runtime/manager"
 	"github.com/kubeclipper/kubeclipper/pkg/controller-runtime/source"
+	"github.com/kubeclipper/kubeclipper/pkg/controller/dnscontroller"
 	"github.com/kubeclipper/kubeclipper/pkg/models/cluster"
 	operationbuilder "github.com/kubeclipper/kubeclipper/pkg/operationv2"
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
@@ -70,14 +71,21 @@ func (r *BusinessReconciler) Reconcile(ctx context.Context, request ctrl.Request
 	if projectVersion && op.Labels[common.LabelUpgradeVersion] == "" {
 		return ctrl.Result{}, fmt.Errorf("operation %q has no upgrade version", op.Name)
 	}
+	deleted := projectPhase && op.Spec.Action == corev1.OperationDeleteCluster && op.Status.Phase == operations.OperationSucceeded
 	clusterObject, err := r.Clusters.GetClusterEx(ctx, op.Spec.TargetRef.Name, "")
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			if deleted {
+				return ctrl.Result{}, dnscontroller.ForgetDestroyedTarget(ctx, r.Clusters, string(op.Spec.TargetRef.UID))
+			}
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
 	if clusterObject.UID != op.Spec.TargetRef.UID {
+		if deleted {
+			return ctrl.Result{}, dnscontroller.ForgetDestroyedTarget(ctx, r.Clusters, string(op.Spec.TargetRef.UID))
+		}
 		return ctrl.Result{}, fmt.Errorf("operation %q target Cluster UID changed", op.Name)
 	}
 	owner := clusterObject.Annotations[operationbuilder.ComponentOwnerAnnotation]
@@ -85,8 +93,15 @@ func (r *BusinessReconciler) Reconcile(ctx context.Context, request ctrl.Request
 		owner != operationbuilder.ComponentOwner(op.Name, op.Spec.RetryGeneration) {
 		return ctrl.Result{}, nil
 	}
-	if projectPhase && op.Spec.Action == corev1.OperationDeleteCluster && op.Status.Phase == operations.OperationSucceeded {
-		return ctrl.Result{}, r.Clusters.DeleteCluster(ctx, clusterObject.Name)
+	if deleted {
+		if err := dnscontroller.ForgetDestroyedTarget(ctx, r.Clusters, string(op.Spec.TargetRef.UID)); err != nil {
+			return ctrl.Result{}, err
+		}
+		err := r.Clusters.DeleteCluster(ctx, clusterObject.Name, op.Spec.TargetRef.UID)
+		if apierrors.IsNotFound(err) {
+			err = nil
+		}
+		return ctrl.Result{}, err
 	}
 	desired := failedClusterPhase(op.Spec.Action)
 	if op.Status.Phase == operations.OperationSucceeded {

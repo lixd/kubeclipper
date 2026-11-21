@@ -36,6 +36,7 @@ import (
 	"go.uber.org/zap"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/registry/rest"
 
@@ -138,11 +139,10 @@ func (c *clusterOperator) GetClusterEx(ctx context.Context, name string, resourc
 	return cluster.(*v1.Cluster), nil
 }
 
-func (c *clusterOperator) DeleteCluster(ctx context.Context, name string) error {
-	var err error
-	_, _, err = c.clusterStorage.Delete(ctx, name, func(ctx context.Context, obj runtime.Object) error {
-		return nil
-	}, &metav1.DeleteOptions{})
+func (c *clusterOperator) DeleteCluster(ctx context.Context, name string, uid types.UID) error {
+	_, _, err := c.clusterStorage.Delete(ctx, name, rest.ValidateAllObjectFunc, &metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid},
+	})
 	return err
 }
 
@@ -484,10 +484,10 @@ func (c *clusterOperator) UpdateDomain(ctx context.Context, domain *v1.Domain) (
 	return obj.(*v1.Domain), nil
 }
 
-func (c *clusterOperator) DeleteDomain(ctx context.Context, name string) error {
-	_, _, err := c.dnsStorage.Delete(ctx, name, func(ctx context.Context, obj runtime.Object) error {
-		return nil
-	}, &metav1.DeleteOptions{})
+func (c *clusterOperator) DeleteDomain(ctx context.Context, domain *v1.Domain) error {
+	_, _, err := c.dnsStorage.Delete(ctx, domain.Name, rest.ValidateAllObjectFunc, &metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &domain.UID, ResourceVersion: &domain.ResourceVersion},
+	})
 	return err
 }
 

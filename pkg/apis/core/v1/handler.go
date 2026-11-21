@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
-	"net"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -103,6 +102,7 @@ var (
 )
 
 type handler struct {
+	dnsEnabled       bool
 	authz            authorizer.Authorizer
 	genericConfig    *generic.ServerRunOptions
 	clusterOperator  cluster.Operator
@@ -605,7 +605,7 @@ func (h *handler) DeleteCluster(request *restful.Request, response *restful.Resp
 		// cannot be built or keeps failing.
 		logger.Warn("force delete cluster, skip uninstall operation", zap.String("cluster", name))
 		if !dryRun {
-			if err = h.clusterOperator.DeleteCluster(request.Request.Context(), name); err != nil {
+			if err = h.clusterOperator.DeleteCluster(request.Request.Context(), name, c.UID); err != nil {
 				restplus.HandleInternalError(response, request, err)
 				return
 			}
@@ -2502,6 +2502,9 @@ func (h *handler) ListDomains(request *restful.Request, response *restful.Respon
 			restplus.HandleInternalError(response, request, err)
 			return
 		}
+		for i := range result.Items {
+			result.Items[i] = *h.visibleDNSDomain(request.Request.Context(), &result.Items[i])
+		}
 		_ = response.WriteHeaderAndEntity(http.StatusOK, result)
 		return
 	}
@@ -2509,6 +2512,11 @@ func (h *handler) ListDomains(request *restful.Request, response *restful.Respon
 	if err != nil {
 		restplus.HandleInternalError(response, request, err)
 		return
+	}
+	for i, item := range result.Items {
+		if domain, ok := item.(*v1.Domain); ok {
+			result.Items[i] = h.visibleDNSDomain(request.Request.Context(), domain)
+		}
 	}
 	_ = response.WriteHeaderAndEntity(http.StatusOK, result)
 }
@@ -2521,401 +2529,16 @@ func (h *handler) watchDomain(req *restful.Request, resp *restful.Response, q *q
 		restplus.HandleInternalError(resp, req, err)
 		return
 	}
-	restplus.ServeWatch(watcher, v1.SchemeGroupVersion.WithKind("Domain"), req, resp, timeout)
-}
-
-func (h *handler) CheckDomainExists(request *restful.Request, response *restful.Response) {
-	q := query.ParseQueryParameter(request)
-	result, err := h.clusterOperator.ListDomainsEx(request.Request.Context(), q)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-
-	if len(result.Items) > 0 {
-		response.Header().Set(resourceExistCheckerHeader, "true")
-		response.WriteHeader(http.StatusOK)
-		return
-	}
-
-	// parse domain from selector ,e.g. metadata.name=github.com
-	spilt := strings.Split(q.FieldSelector, "=")
-	if len(spilt) != 2 {
-		restplus.HandleBadRequest(response, request, err)
-		response.WriteHeader(http.StatusOK)
-		return
-	}
-	checkDomain := spilt[1]
-
-	exists, err := h.checkDomain(request.Request.Context(), checkDomain)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	if exists {
-		response.Header().Set(resourceExistCheckerHeader, "true")
-		return
-	}
-	response.Header().Set(resourceExistCheckerHeader, "false")
-	response.WriteHeader(http.StatusOK)
-}
-
-func (h *handler) checkDomain(ctx context.Context, checkDomain string) (bool, error) {
-	checkDomain = strings.ToLower(checkDomain)
-	domains, err := h.clusterOperator.ListDomains(ctx, &query.Query{})
-	if err != nil {
-		return false, err
-	}
-	for _, domain := range domains.Items {
-		domain.Name = strings.ToLower(domain.Name)
-		// check a.example.com, exists example.com return true
-		// check example.com, exists a.example.com return true
-		if strings.Contains(checkDomain, "."+domain.Name) || strings.Contains(domain.Name, "."+checkDomain) {
-			return true, nil
+	filtered := watch.Filter(watcher, func(event watch.Event) (watch.Event, bool) {
+		if cached, ok := event.Object.(runtime.CacheableObject); ok {
+			event.Object = cached.GetObject()
 		}
-	}
-	return false, nil
-}
-
-func (h *handler) GetDomain(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-	result, err := h.clusterOperator.GetDomain(request.Request.Context(), name)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			restplus.HandleNotFound(response, request, err)
-			return
+		if domain, ok := event.Object.(*v1.Domain); ok {
+			event.Object = h.visibleDNSDomain(req.Request.Context(), domain)
 		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, result)
-}
-
-func (h *handler) CreateDomains(request *restful.Request, response *restful.Response) {
-	d := new(v1.Domain)
-	if err := request.ReadEntity(d); err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-
-	if errs := validation.ValidateDomain(d); len(errs) > 0 {
-		restplus.HandleBadRequest(response, request, errs.ToAggregate())
-		return
-	}
-
-	exists, err := h.checkDomain(request.Request.Context(), d.Name)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	err = h.checkSyncCluster(d.Spec.SyncCluster)
-	if err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-	if exists {
-		restplus.HandleBadRequest(response, request, fmt.Errorf("domain %s is already exist", d.Name))
-		return
-	}
-
-	createDomain, err := h.clusterOperator.CreateDomain(request.Request.Context(), d)
-	if err != nil {
-		if apimachineryErrors.IsAlreadyExists(err) {
-			restplus.HandleBadRequest(response, request, err)
-			return
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, createDomain)
-}
-
-func (h *handler) checkSyncCluster(syncCluster []string) error {
-	clusters, err := h.clusterOperator.ListClusters(context.Background(), &query.Query{
-		ResourceVersion:      "0",
-		ResourceVersionMatch: query.ResourceVersionMatchNotOlderThan,
+		return event, true
 	})
-	if err != nil {
-		return err
-	}
-	m := make(map[string]struct{}, len(clusters.Items))
-	for _, item := range clusters.Items {
-		m[item.Name] = struct{}{}
-	}
-
-	for _, clusterName := range syncCluster {
-		_, ok := m[clusterName]
-		if !ok {
-			return fmt.Errorf("cluster %s is not exist", clusterName)
-		}
-	}
-	return nil
-}
-
-func (h *handler) UpdateDomain(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-	d := new(v1.Domain)
-	if err := request.ReadEntity(d); err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-	if name != d.Name {
-		restplus.HandleBadRequest(response, request, fmt.Errorf("the name of the object (%s) does not match "+
-			"the name on the URL (%s)", d.Name, name))
-		return
-	}
-
-	err := h.checkSyncCluster(d.Spec.SyncCluster)
-	if err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-
-	updated, err := h.updateDomain(request.Request.Context(), d)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, updated)
-}
-
-func (h *handler) updateDomain(ctx context.Context, domain *v1.Domain) (*v1.Domain, error) {
-	d, err := h.clusterOperator.GetDomain(ctx, domain.Name)
-	if err != nil {
-		return nil, err
-	}
-	d.Spec.Description = domain.Spec.Description
-	d.Spec.SyncCluster = domain.Spec.SyncCluster
-	return h.clusterOperator.UpdateDomain(ctx, d)
-}
-
-func (h *handler) DeleteDomain(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-
-	_, err := h.clusterOperator.GetDomain(request.Request.Context(), name)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			logger.Debug("domain has already not exist when delete", zap.String("domain", name))
-			response.WriteHeader(http.StatusOK)
-			return
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-
-	err = h.clusterOperator.DeleteDomain(request.Request.Context(), name)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			logger.Debug("domain has already not exist when delete", zap.String("domain", name))
-			response.WriteHeader(http.StatusOK)
-			return
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	response.WriteHeader(http.StatusOK)
-}
-
-// ------- record
-
-func (h *handler) ListRecords(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-	subdomain := request.QueryParameter(query.ParameterSubDomain)
-	q := query.ParseQueryParameter(request)
-
-	result, err := h.clusterOperator.ListRecordsEx(request.Request.Context(), name, subdomain, q)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, result)
-}
-
-func (h *handler) GetRecord(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-	subdomain := request.PathParameter(query.ParameterSubDomain)
-	var (
-		result *v1.Domain
-		err    error
-	)
-	result, err = h.clusterOperator.GetDomain(request.Request.Context(), name)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	record, ok := result.Spec.Records[subdomain]
-	if !ok {
-		restplus.HandleNotFound(response, request, apimachineryErrors.NewNotFound(v1.Resource("record"), subdomain))
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, record)
-}
-
-func (h *handler) CreateRecords(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-
-	record := new(v1.Record)
-	if err := request.ReadEntity(record); err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-	if name != record.Domain {
-		restplus.HandleBadRequest(response, request, fmt.Errorf("the name of the object (%s) does not match "+
-			"the name on the URL (%s)", name, record.Domain))
-		return
-	}
-	err := checkRecord(record)
-	if err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-	getDomain, err := h.clusterOperator.GetDomain(request.Request.Context(), name)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			restplus.HandleNotFound(response, request, err)
-			return
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	key := record.RR + "." + getDomain.Name
-	_, ok := getDomain.Spec.Records[key]
-	if ok {
-		restplus.HandleBadRequest(response, request, fmt.Errorf("record %s already exists", key))
-		return
-	}
-	// ignore lower upper case
-	key = strings.ToLower(key)
-	for k := range getDomain.Spec.Records {
-		if key == strings.ToLower(k) {
-			restplus.HandleBadRequest(response, request, fmt.Errorf("record %s already exists", k))
-			return
-		}
-	}
-
-	createRecord, err := h.updateRecord(request.Request.Context(), getDomain, *record)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, createRecord)
-}
-
-func checkRecord(r *v1.Record) error {
-	if len(r.ParseRecord) == 0 {
-		return fmt.Errorf("resolve record cannot be empty")
-	}
-	for _, record := range r.ParseRecord {
-		ip := net.ParseIP(record.IP)
-		if ip == nil {
-			return fmt.Errorf("invalid IP address for %s record", record.Type)
-		}
-		switch strings.ToUpper(record.Type) {
-		case "A":
-			if ip.To4() == nil {
-				return fmt.Errorf("A record requires an IPv4 address")
-			}
-		case "AAAA":
-			if ip.To4() != nil {
-				return fmt.Errorf("AAAA record requires an IPv6 address")
-			}
-		default:
-			return fmt.Errorf("unsupported DNS record type %q", record.Type)
-		}
-	}
-	return nil
-}
-
-func (h *handler) UpdateRecord(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-	record := new(v1.Record)
-	if err := request.ReadEntity(record); err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-	if name != record.Domain {
-		restplus.HandleBadRequest(response, request, fmt.Errorf("the name of the object (%s) does not match "+
-			"the domain on the URL (%s)", record.Domain, name))
-		return
-	}
-
-	err := checkRecord(record)
-	if err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-
-	getDomain, err := h.clusterOperator.GetDomain(request.Request.Context(), name)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			restplus.HandleNotFound(response, request, err)
-			return
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	key := record.RR + "." + getDomain.Name
-	if _, ok := getDomain.Spec.Records[key]; !ok {
-		restplus.HandleNotFound(response, request, fmt.Errorf("record %s not found", key))
-		return
-	}
-
-	updated, err := h.updateRecord(request.Request.Context(), getDomain, *record)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, updated)
-}
-
-func (h *handler) updateRecord(ctx context.Context, domain *v1.Domain, record v1.Record) (*v1.Domain, error) {
-	if domain.Spec.Records == nil {
-		domain.Spec.Records = make(map[string]v1.Record)
-	}
-	key := record.RR + "." + record.Domain
-	//  新建时填充 createTime
-	if _, ok := domain.Spec.Records[key]; !ok {
-		record.CreateTime = metav1.NewTime(time.Now())
-	}
-
-	domain.Spec.Records[key] = record
-	return h.clusterOperator.UpdateDomain(ctx, domain)
-}
-
-func (h *handler) DeleteRecord(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-	subdomain := request.PathParameter(query.ParameterSubDomain)
-
-	domain, err := h.clusterOperator.GetDomain(request.Request.Context(), name)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			logger.Debug("domain has already not exist when delete", zap.String("domain", name))
-			response.WriteHeader(http.StatusOK)
-			return
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_, ok := domain.Spec.Records[subdomain]
-	if !ok {
-		restplus.HandleNotFound(response, request, fmt.Errorf("record %s not found", subdomain))
-		return
-	}
-	deleted, err := h.deleteRecord(request.Request.Context(), domain, subdomain)
-	if err != nil {
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, deleted)
-}
-
-func (h *handler) deleteRecord(ctx context.Context, domain *v1.Domain, subdomain string) (*v1.Domain, error) {
-	d, err := h.clusterOperator.GetDomain(ctx, domain.Name)
-	if err != nil {
-		return nil, err
-	}
-	delete(d.Spec.Records, subdomain)
-	return h.clusterOperator.UpdateDomain(ctx, d)
+	restplus.ServeWatch(filtered, v1.SchemeGroupVersion.WithKind("Domain"), req, resp, timeout)
 }
 
 var (

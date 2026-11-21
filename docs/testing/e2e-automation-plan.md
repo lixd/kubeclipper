@@ -123,7 +123,7 @@
 | `3-24`、`3-27`、`3-28`、`7-02` | 在 Fast 之前检查候选 CLI 的策略校验、部署模板、构建身份和 Bash/Zsh 补全输出。 |
 | `3-10` JSON 命名 watch | `[OCI-NamedWatch]` 用两个平台 ConfigMap 验证候选 CLI 只输出目标的真实变更，向进程发送 SIGINT 后须正常退出。YAML 及错误帧仍需专项。 |
 | `3-07`、`4-14` Registry 审计 | `[OCI-RegistryAudit]` 使用候选 CLI 和 API 创建、读取、更新、删除 Registry，拒绝无效 scheme，并在审计列表和详情核对更新事件的主体、动作、目标、时间及事件 ID。 |
-| `4-10` DNS 管理及同步 | `[OCI-DNSRecords]` 核对域名和 A、AAAA 记录 CRUD。错误类型和地址返回 400 且保持原记录。`[OCI-DNSSync]` 用两个域核对实际 CoreDNS 配置和 Pod 查询，删除其一后验证另一域仍可解析。OCI Console 当前未注册 DNS 管理菜单或页面路由，此项按 API 和集群内行为验收。 |
+| `4-10` DNS 管理及同步 | `[OCI-DNSRecords]` 核对新域、根记录 A/AAAA、版本冲突、非法地址和删除状态。`[OCI-DNSSync]` 在选定集群验证 Pod A/AAAA 查询、解绑后的解析及原 Corefile 和 Service 端口。候选 Server 需启用 `dnsManagement`。Console 的 `dns.cy.js` 在传入 `--env dnsManagement=true` 时执行完整 CRUD 与冲突处理。 |
 | `3-26`、`4-13`、`4-17` 健康分支 | `[OCI-PlatformDiagnostics]` 直连候选 kc-server 检查 healthz 和可解析的 Prometheus 样本，核对 Agent Ready、组件状态、候选 CLI 的 JSON 状态和配置 API 响应。doctor 和故障状态另验。 |
 | `3-20`、`3-21` | 导入 AIO 依赖后，对本轮 Registry 运行候选 CLI 的 `resource list/inspect`，核对筛选、实际 OCI manifest digest 和不存在版本的返回。 |
 | `2.6-08`、`2.6-09`、`3-23` 策略与可选版本 | `[OCI-DeliveryPolicy]` 对照初始 API 策略、CLI 模板与 Registry 派生的组件版本。验证 diff 和 validate 保持原状态，应用收窄策略后检查版本列表并恢复原策略。已有集群 plan 保持与真实建群准入另验。 |

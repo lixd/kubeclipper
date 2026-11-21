@@ -369,7 +369,7 @@ func (s *APIServer) installAPIs(stopCh <-chan struct{}) error {
 	s.controllerManager = ctrl
 
 	if setupErr := corev1.AddToContainer(s.container, clusterOperator, s.operationV2Store, platformOperator,
-		leaseOperator, coreOperator, tokenOperator, s.Config.GenericServerRunOptions, s.rbacAuthorizer); setupErr != nil {
+		leaseOperator, coreOperator, tokenOperator, s.Config.GenericServerRunOptions, s.rbacAuthorizer, s.Config.DNSManagement); setupErr != nil {
 		return setupErr
 	}
 	if err = proxy.AddToContainer(s.container, clusterOperator); err != nil {
@@ -578,12 +578,15 @@ func (s *APIServer) SetupController(
 	}).SetupWithManager(mgr, informerFactory); err != nil {
 		return err
 	}
-	if err = (&dnscontroller.DNSReconciler{
-		DomainLister:  informerFactory.Core().V1().Domains().Lister(),
-		DomainWriter:  clusterOperator,
-		ClusterLister: informerFactory.Core().V1().Clusters().Lister(),
-	}).SetupWithManager(mgr, informerFactory); err != nil {
-		return err
+	if s.Config.DNSManagement && !s.Config.DNSSyncPaused {
+		if err = (&dnscontroller.DNSReconciler{
+			DomainLister:  informerFactory.Core().V1().Domains().Lister(),
+			DomainReader:  clusterOperator,
+			DomainWriter:  clusterOperator,
+			ClusterReader: clusterOperator,
+		}).SetupWithManager(mgr, informerFactory); err != nil {
+			return err
+		}
 	}
 	if err = (&tokencontroller.TokenReconciler{
 		TokenLister: informerFactory.Iam().V1().Tokens().Lister(),
