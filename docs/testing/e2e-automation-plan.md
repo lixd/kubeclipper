@@ -98,10 +98,52 @@
 | 用例 | 当前可执行的检查 |
 | --- | --- |
 | `2.1-02`、`2.1-24`、`2.1-31` | 指定控制面和 Worker，查询 API Ready、节点角色与版本，在实际节点上调度 Pod，读取标记、访问 Service DNS。多节点还从实际 Pod 双向访问 Pod IP。 |
-| `2.1-04` | 对照本次选择的 K8s、containerd 和 Calico 版本，读取 API Server、各节点 kubelet 和运行时版本，检查 Calico DaemonSet 使用的镜像版本及全节点就绪。 |
+| `2.1-04`、`2.1-18` | 对照选定的 K8s、containerd 和 Calico 版本，核对 API Server、各节点的 kubelet 和运行时、Calico DaemonSet，以及实际 Pod 网段启用 VXLAN 且禁用 IP-in-IP 的 IPPool。多节点的双向 Pod 流量由生命周期探针验证。其他 Calico 模式分别取证。 |
+| `2.1-14` | 普通 AIO 场景验证无容忍 Pod 能在控制面运行。`[OCI-MasterScheduling]` 保留控制面 NoSchedule 污点，要求普通 Pod 的 FailedScheduling 事件明确指出未容忍污点，并验证带容忍的业务探针能在同节点运行。 |
+| `2.1-12` 外部 IP | `[OCI-ExternalControlPlane]` 配置 `KC_E2E_EXTERNAL_API_ENDPOINT` 提供测试机可达的控制面 IP 和端口。使用该 IP 的 TLS 身份写读真实 Kubernetes 对象，再用单独配置的 DNS SAN 验证同一端点并读回同一对象。此用例仅安装控制面，外部 DNS 地址变体另验。 |
+| `2.1-20` 双地址单节点 | `[OCI-NodeAddressDetection]` 读取 Agent 的管理地址与 Kubernetes 地址，再与集群中 kubelet 上报的 InternalIP 对照并运行工作负载探针。传入 `KC_E2E_EXPECT_MANAGEMENT_IP` 和 `KC_E2E_EXPECT_KUBE_NODE_IP`。跨节点变体另验。 |
+| `2.1-15` | `[OCI-DeferredCNI]` 用 `--only-install-kubernetes-component` 创建集群，校验 Operation 未下发 CNI 安装、节点因缺 CNI 未就绪。再从保存的 OCI 计划安装对应 Calico chart，复用完整的节点、Pod、Service 和 DNS 探针。运行机需要 Helm 和指向候选仓库的 `KC_PACKAGE_REGISTRY_CONFIG`。 |
+| `2.1-16` | `[OCI-CustomControlPlaneCA]` 生成临时根 CA，经候选 CLI 仅安装控制面，并用该 CA 和请求中的 SAN 校验实际 Kubernetes TLS。通过受信连接写读本次集群的标记，使用错误的 SAN 连接同一端点必须被拒绝。 |
+| `2.2-13` 实机 | `[OCI-RegionPlacement]` 使用同 Region 的 1M1W 和一台来自其他 Region 的空闲 Agent（`KC_E2E_OTHER_REGION_NODE`）。核对 Region 过滤、混合 Region 拒绝且无集群、Operation 或节点占用变更，再验证同 Region 集群运行及数据面。 |
+| `2.1-08` 实机 | `[OCI-ProxyIPVS]` 和 `[OCI-ProxyIPTables]` 串行使用同一对专用 1M1W Agent。向创建 API 指定模式，检查实时 kube-proxy 配置及就绪副本，从 Master 探针访问 Worker 上的后端，并检查双向 Pod IP、Service DNS、ClusterIP、标记写读和 Master 转发规则。用 `KC_E2E_PROXY_MASTER_SSH` 指定 Master 的 SSH 目标，要求非交互式登录且能通过 `sudo -n` 运行 `ipvsadm` 和 `iptables-save`。 |
+| `2.1-19` 实机 | `[OCI-CalicoBGP]`、`[OCI-CalicoIPIP]`、`[OCI-CalicoIPIPCrossSubnet]`、`[OCI-CalicoVXLANCrossSubnet]` 分别用 1M1W 冷建验证实际 IPPool、选定的节点地址、主机路由、双向 Pod 流量、ClusterIP 和 DNS。按 Master、Worker 顺序设置 `KC_E2E_CALICO_NODE_SSH` 和 `KC_E2E_CALICO_UNDERLAY_IPS`。跨子网变体必须使用可互通的不同 underlay 子网，并在两端经路由器访问对端。 |
+| `2.1-03` 实机 | `[OCI-KubernetesHA]` 冷建 3M0W，按 Agent UID 核对首台 init 和后两台 join 的执行结果。探针覆盖三个控制面，停活动 etcd leader 和同机 API Server 后，分别从存活的两个 API 写读，恢复后检查原三成员、数据和业务。用 `KC_E2E_DISPOSABLE_NODE=1` 和与 `KC_E2E_MASTERS` 同序的 `KC_E2E_KUBERNETES_HA_SSH` 指定专用节点。 |
+| `2.2-04` 实机 | `[OCI-ConvertNode]` 用 `kcctl cluster convert` 将 1M2W 的第二个 Worker 升为 Master，再降回 Worker。核对 Kubernetes 标签、污点、静态 Pod、etcd 身份、原 packagePlan 和保留 Worker 的实际 API 路由。直接调用 API 验证拒绝转换最后一个 Master，并核对无新增 Operation。按 Master、第一个 Worker、第二个 Worker 的顺序设置 `KC_E2E_CONVERT_NODE_SSH`。 |
+| `2.2-09`、`2.2-10` 实机 | `[OCI-MasterScale]` 从 1M1W 加入两个专用空闲 Agent 为 Master，核对新 API 能读回原有数据、etcd 三成员和 Worker 的 VIP 后端。普通移除一台后检查剩余两成员、移除节点的静态 Pod 和 Agent 释放，再验证 2→1 被拒且状态与 Operation 不变。用 `KC_E2E_SPARE_MASTERS` 指定两个空闲 Agent，`KC_E2E_MASTER_SCALE_SSH` 按原 Master、Worker、两个空闲 Agent 排列。 |
+| `4-01`、`4-20` 实机 | `[OCI-NFS]` 使用专用 1M1W Agent 和 NFS export。设置 `KC_E2E_NFS_EXPORT_SERVER`、`KC_E2E_NFS_EXPORT_ROOT`、`KC_E2E_NFS_EXPORT_SSH`，再按 Master、Worker 顺序设置 `KC_E2E_NFS_NODE_SSH`。测试在 export 下创建和清理每轮独立目录。节点镜像使用 `KC_E2E_NFS_IMAGE_MIRROR` 指定的镜像前缀，按 `KC_E2E_NFS_RELEASE_MANIFEST` 提供的架构 digest 核对。 |
+| `3-19` 实机 | `[OCI-RegistryLifecycle]` 在专用 Ubuntu VM 部署实际 Registry，通过 CLI 枚举并删除一个 tag，再用直接拉取核对保留 tag 的摘要和层。清理后核对服务、端口、目录及相邻对照文件。需 `KC_E2E_DISPOSABLE_REGISTRY=1`、`KC_E2E_REGISTRY_LIFECYCLE_NODE`、`KC_E2E_REGISTRY_LIFECYCLE_KEY` 和 `KC_E2E_REGISTRY_LIFECYCLE_PACKAGE_SOURCE`。目标 VM 需要 root SSH 和空闲 TCP 15678。HTTP 包仓库使用 `KC_PACKAGE_REGISTRY_CONFIG` 指定传输。 |
+| `2.1-21` 实机 | `[OCI-RegistrySources]` 使用独占测试平台和 `KC_E2E_PARALLEL_MASTERS` 中两个 AIO Agent。设置 `KC_E2E_DISPOSABLE_PLATFORM=1`、`KC_E2E_DEFAULT_IMAGE_REGISTRY`、`KC_E2E_IMAGE_REGISTRY`、`KC_E2E_PACKAGE_REGISTRY_PREFIX` 及按 Agent 顺序排列的 `KC_E2E_REGISTRY_NODE_SSH`。两处镜像前缀需提供候选系统镜像，第三处前缀提供 OCI 安装包。测试会短暂修改并恢复平台默认 Registry。非标准 Agent 缓存可设 `KC_E2E_REGISTRY_PACKAGE_CACHE`。 |
+| `2.1-22` 实机 | `[OCI-CRIRegistry]` 使用独占 AIO Agent。将 `KC_E2E_CRI_REGISTRY_SSH` 指向该节点，`KC_E2E_CRI_REGISTRY_FIXTURE` 指向权限为 `0600` 的 JSON 文件，字段为 `host`、`auth.username`、`auth.password`、`images`。Registry 必须启用 HTTPS 和认证，两端均需信任其证书，地址须与系统镜像仓库不同。提供四个不同的原生架构镜像摘要，镜像需有 `/bin/sh` 和 `sleep`，初始均未缓存。用例等待每轮配置 Operation 和 Agent Task，并从实际 Pod 拉取结果验证添加、换错口令、移除和恢复。 |
+| `2.1-29` 实机 | `[OCI-NodePreflight]` 使用一次性 AIO VM，设置 `KC_E2E_DISPOSABLE_NODE=1` 和 `KC_E2E_PREFLIGHT_NODE_SSH`。VM 需支持非交互式 sudo、Python 3 和正在同步的系统授时服务。用同一个安装 Operation 分别核对磁盘、授时、非法主机名和 API 端口占用的 Task 错误，逐次恢复 VM，最后确认安装及正常删除。 |
+| `1.2-02`、`1.2-05`、`1.3-01`、`1.3-04`、`1.3-05` 实机 | `[OCI-PlatformDeployAIO]` 验证缺 bootstrap 包、SSH 不可达和服务端口占用时部署被拒绝。解除故障后从同机 Server/Agent 冷部署，验证重复部署被拒且进程和数据保持原样，再 join 独立 Worker。`[OCI-PlatformDeploySplit]` 在单独的 Server 和两个 Agent 上直接部署。两个入口都验证平台写读、每个 Agent 的证书和按 UID 分发的真实任务。混部入口核对两个 etcd 监听和磁盘数据。使用候选 `kcctl`、`KC_E2E_DISPOSABLE_PLATFORM=1`、`KC_E2E_PLATFORM_AIO_CONFIG` 和 `KC_E2E_PLATFORM_JOIN_IP` 或 `KC_E2E_PLATFORM_SPLIT_CONFIG`。配置需指定测试 Registry 和 SSH，并让运行机能通过非交互 SSH 连接配置中的 IP。HTTP 测试仓库使用 `KC_PACKAGE_REGISTRY_CONFIG` 指定传输。同机预检使用 Python 3 和 systemd 临时监听端口。测试清理受管集群，测试平台留给夹具回收。 |
+| `1.3-02` 实机 | `[OCI-PlatformEtcdColdStart]` 在空数据目录的单节点平台上临时隔离 etcd 客户端端口，记录真实写探针失败和候选 deploy 重试，解除隔离后从同一次 deploy 核对 etcd 和平台 API 实际写读。使用 `KC_E2E_PLATFORM_ETCD_CONFIG`、`KC_E2E_DISPOSABLE_PLATFORM=1`，VM 需允许 SSH、非交互 sudo、iptables 和 systemd。通过后清理平台。 |
+| `1.2-03` 实机 | `[OCI-PlatformHA]` 使用 `KC_E2E_PLATFORM_HA_CONFIG` 描述三个干净的 Server 节点，设置 `KC_E2E_DISPOSABLE_PLATFORM=1`。通过每个候选 TLS API 写入 ConfigMap，再逐个停启 Server 和平台 etcd，覆盖活动 leader，验证存活入口在两分钟内可写、三个原成员恢复并读回所有标记。节点需允许非交互 SSH 和 sudo，测试保存 etcd endpoint health/status 及写入时序。 |
+| `6-09` 实机 | `[OCI-ReleaseLifecycle]` 通过 `KC_E2E_PLATFORM_RELEASE_CONFIG`、`KC_E2E_PLATFORM_RELEASE_JOIN_IP` 和 `KC_E2E_DISPOSABLE_PLATFORM=1` 使用两个干净节点。将当前候选的带摘要发布清单设为 `KC_E2E_RELEASE_MANIFEST`，同时提供同一发布的 `KC_E2E_RELEASE_KCCTL_SHA256` 及源 revision。设置 `KC_E2E_KUBERNETES_VERSION` 和 `KC_E2E_UPGRADE_VERSION` 为该发布的一组可升级版本。默认按 Ubuntu 24.04/amd64 验收，其他原生变体设 `KC_E2E_RELEASE_OS`（`ID:VERSION_ID`）和 `KC_E2E_RELEASE_ARCH`。用例核对实际进程、包清单与安装/升级固定摘要，检查工作负载和网络，再通过正常删除及 `kcctl clean --all` 回收测试平台。 |
+| `1.3-11` 实机 | `[OCI-PlatformSSH]` 使用 `KC_E2E_PLATFORM_SSH_KEY_CONFIG` 和 `KC_E2E_PLATFORM_SSH_PASSWORD_CONFIG` 在空白 VM 上分别 deploy 和 clean。前者只指定密钥，后者只指定非 root 用户的密码和自定义端口，账号须允许密码 sudo。两轮都核对候选版本、平台服务和实际注册的 Agent。设置 `KC_E2E_DISPOSABLE_PLATFORM=1`，并为运行机提供独立的非交互 SSH 检查入口。 |
+| `1.3-03`、`1.3-06` 实机 | `[OCI-PlatformClean]` 走在线 `kcctl clean --all`，`[OCI-PlatformForceClean]` 停止 Server 后用保存的部署清单执行 `--force`。两个入口都正常删除受管集群后才清理平台，核对端口、数据目录、CLI 配置和 SSH 进程，再在原主机上登录、join 并创建集群。使用专用双 VM、`KC_E2E_PLATFORM_CLEAN_CONFIG`、`KC_E2E_PLATFORM_CLEAN_JOIN_IP` 和 `KC_E2E_DISPOSABLE_PLATFORM=1`。两轮结束均清理平台。 |
+| `2.2-07` 实机 | `[OCI-AgentDrain]` 使用独占平台、一个 AIO Master 和一个待注销的空闲 Agent。设 `KC_E2E_DISPOSABLE_PLATFORM=1`、`KC_E2E_DRAIN_AGENT_IP` 和 `KC_E2E_DRAIN_AGENT_SSH`。平台必须由候选 `kcctl deploy` 部署并保留根 CA 与 SSH 私钥路径，Agent 使用标准 `kc-agent` 单元和日志目录。测试会将目标 Agent 加为 Worker、验证占用保护与取消，再释放、注销、重加并核对证书及新任务。 |
+| `7-03` 实机 | `[OCI-ParallelClusters]` 使用 `KC_E2E_PARALLEL_MASTERS` 指定两个空闲专用 Agent（空格分隔）。同时提交两个 AIO 建群请求，验证独立的集群和 Operation UID、两个成功终态以及重叠的运行时间窗。通过各自的 kubeconfig 检查节点、Pod、Service DNS、业务标记及探针命名空间隔离，最后回收两个集群。 |
+| `2.6-11` 实机 | `[OCI-ExtensionIsolation]` 复用两个 AIO 集群。用 `KC_E2E_EXTENSION_A_SSH` 和 `KC_E2E_EXTENSION_B_SSH` 指定对应主机，A 需要能通过 `sudo -n` 移动 Helm 文件。只对 A 运行 `kcctl cluster extension`，检查实际 Task 使用原版本、digest 和内容，恢复的 Helm 可以执行，B 的 Helm 文件与两个集群的 package plan 均保持一致。 |
+| `5-08` 实机 | `[OCI-OperationIsolation]` 复用两个 AIO 集群和上述 SSH 目标。在 A 的扩展 Task 待执行期间确认第二次请求被拒且只产生一个 Operation。对 B 写读真实业务对象并完成独立 FS 备份，通过时间窗及远端快照摘要核对，最后清理快照和两个集群。A 的 SSH 用户需能短暂停住并恢复专用 Agent，B 需能管理测试快照目录。 |
+| `1.1-07` | `[OCI-RegistryImport]` 用候选 CLI 在线导入和重复导入同一候选格式的测试制品，核对实际 index digest 和压缩 layer 内容。关闭源仓库后再从导出的大包导入，验证离线首导与重复导入，另测冲突参数和源 digest 不一致时的退出码。 |
+| `1.1-09` CLI | `[OCI-RegistryImport]` 检查所选源仓库缺少工件和停服时的实际退出码、错误原因和目标未写入，Agent 与 API 变体另验。 |
+| `3-22` | `[OCI-ResourceRefresh]` 在独立 HTTP OCI Registry 先后通过实际发布逻辑写入两份测试物料，运行候选 `kcctl resource refresh` 和 `inspect`，核对刷新计数及 Registry 返回的 digest。 |
 | `3-05`、`2.6-01` | CLI 发起建群，核对 API 持久化的节点、版本和镜像仓库引用，读取每个 OCI 槽位的 digest。 |
 | `4-12`、`5-01` | 直连和代理 kubeconfig 读取实际业务标记，按 Cluster UID 核对本轮受理和终态。 |
-| `4-12`、`4-08b` 授权边界 | `[OCI-ClusterAccess]` 用同一份真实数据验证直连与代理的交叉读写，并对照有效集群的只读身份、未授权下载和升级提交，以及不存在的集群。未就绪返回 503 的变体另验。 |
+| `5-02` 实机 | `[OCI-InstallDiagnostics]` 使用专用 1M1W，传入错误 CA 私钥让 Master 的 kubeadm 初始化失败，同时保留 Worker 上成功的准备任务。对照实际 Agent 名称、UID、管理 IP、Operation、步骤和 Task，并检查 `kcctl operation list/describe/logs` 中的结果及失败日志。 |
+| `2.4-01` 实机 | `[OCI-DeleteDuringSync]` 复用实际生成的 SyncKubeConfig 步骤，在专用 AIO 节点短暂停住 Agent。同步 Task 下发后通过候选 CLI 提交普通删除，验证删除排队时同步仍持锁。恢复 Agent，验证卸载、Task 回收、集群不复现和同名同节点重建。设置 `KC_E2E_DELETE_SYNC_MASTER_SSH`，要求 SSH 非交互登录及能通过 `sudo -n` 控制测试节点的 Agent 服务。 |
+| `5-04`、`5-09` 实机 | `[OCI-AgentTransportFaults]` 在专用 Agent 上通过本机 mTLS 代理注入真实 watch 断开、410 和 Task 终态已提交后丢回包。检查 Agent 重新 list/watch、后续任务到账、重启后相同终态可读且宿主只写一次。用 `go build ./test/e2e/oci/agentfaultproxy` 构建代理，将其放在 Agent 节点，设置 `KC_E2E_AGENT_FAULT_PROXY_BINARY` 和 `KC_E2E_DELETE_SYNC_MASTER_SSH`。服务默认 `kc-agent`，自定义夹具可设 `KC_E2E_AGENT_FAULT_SERVICE=kubeclipper-agent`。 |
+| `5-03`、`5-10` 实机 | `[OCI-AgentRestart]`、`[OCI-ServerRestart]` 使用专用 AIO。Runner 观察实际 Task 写入宿主计数后重启 Agent 或 Server；分别核对未知结果显式失败、确认结果成功、原任务身份及一次副作用。Agent 场景设置 `KC_E2E_RESTART_AGENT=1`，Server 场景设置 `KC_E2E_RESTART_SERVER_SSH` 和 `KC_E2E_RESTART_SERVER_UNIT`，两者都设置 `KC_E2E_DELETE_SYNC_MASTER_SSH`。 |
+| `2.2-11` 实机 | `[OCI-AgentIdentity]` 使用两台专用 AIO Agent 的证书。仅重新登记空闲的 A，并验证 Node、Task 的所有者限制、旧 UID 和旧 ResourceVersion 拒绝、管理员读到的保存结果。使用双 AIO SSH 夹具，通过 `KC_E2E_AGENT_AUTH_PKI_DIR` 指定 Agent 主机上的证书目录，私钥始终保留在专用主机上。Agent 服务默认是 `kc-agent`，自定义夹具可通过 `KC_E2E_AGENT_AUTH_SERVICE` 使用 `kubeclipper-agent`。 |
+| `2.3-02` 实机 | `[OCI-UpgradeRetry]` 用可互通的 1M1W 从 v1.36.4 升到 v1.37.0。为 Worker 的业务 Pod 建立 PDB，核对真实驱逐失败、Pod 保留与各节点版本。移除 PDB 后用候选 CLI 重试原 Operation，核对已成功 Task 保留、Worker 升级和业务恢复。 |
+| `2.3-06` 实机 | `[OCI-UpgradeRetryPinned]` 沿用 1M1W 的 PDB 场景。失败后读取原 Operation 的升级包 digest，将目标 tag 临时指向旧版包，确认固定 digest 仍可读。核对原 Operation 重试、成功 Task 保留及实际升级版本，最后还原 tag。设置 `KC_E2E_DISPOSABLE_REGISTRY=1` 和 `KC_E2E_UPGRADE_REGISTRY_CONFIG`，使用只服务本轮的可写 Package Registry。 |
+| `2.3-03` 实机 | `[OCI-UpgradeReset]` 用 v1.36.4 AIO 请求升到 v1.37.0，暂时移开专用节点上的 kubectl 使升级预检真实失败。恢复命令后，分别验证状态接口 dry-run 和实际重置，并检查原 Operation/Task、实际二进制版本、Kubernetes 节点和已有 Pod。在 AIO runner 设 `KC_E2E_UPGRADE_RESET=1`、`KC_E2E_DELETE_SYNC_MASTER_SSH`，并使用含两版本套件的仓库。 |
+| `2.6-03`、`2.6-04`、`2.6-05`、`2.6-06` 实机 | `[OCI-PackageCache]` 在专用 AIO Agent 使用独立缓存运行实际扩展安装。核对固定 manifest 和所有层的磁盘摘要，再从暖缓存和断网的原始层分别重装。损坏原始层时确认任务失败、未生成工具或快照，恢复仓库后重试原 Operation。设置 `KC_E2E_PACKAGE_CACHE=1` 和 `KC_E2E_DELETE_SYNC_MASTER_SSH`，套件仓库使用明确的 IPv4 地址和端口，测试 Agent 需要 systemd、iptables 和非交互 sudo。 |
+| `1.3-08` 正式部署夹具 | `[OCI-Doctor]` 使用经候选 deploy 配置的单 Server、单 Agent 和口令登录上下文。通过独立 SSH/API 检查健康基线、停 Agent 及 etcdctl 暂时不可用的配置，核对真实 doctor 结果和退出码。使用 `KC_E2E_DOCTOR_SERVER_SSH`、`KC_E2E_DOCTOR_AGENT_SSH` 和 `KC_E2E_DOCTOR_AGENT_ID`，SSH 需要非交互 sudo。 |
+| `2.4-03` 实机 | `[OCI-DeleteRetry]` 使用同一 AIO SSH 夹具。暂停 Agent 直到已受理的普通删除超时，验证重复 DELETE 没有创建另一次卸载、原任务未执行且集群进入 TerminateFailed。恢复后重试原 Operation，核对任务与节点释放、实际宿主机清理及同名同节点重建。 |
+| `2.2-06` 实机 | `[OCI-AgentRecovery]` 使用同一 AIO SSH 夹具。停止 Agent 服务跨过实际 Lease 窗口，要求 Ready 变为 Unknown，原 Lease 停止续约且已派发任务保持 Pending。重启后验证原 Agent 和 Lease 身份、原任务成功、业务探针通过。 |
+| `5-14` 实机 | `[OCI-OperationTimeouts]` 复用 AIO SSH 夹具。用候选 API 验证非法删除、插件 timeout 不创建 Operation；同一个真实同步步骤分别触发 Step 超时和 Operation 超时。检查 Task 与 Operation 的持久终态和失败原因，并验证同集群的后续任务及业务探针通过。组件发布中断另由组件状态测试覆盖。 |
+| `4-12`、`4-08b` 授权边界 | `[OCI-ClusterAccess]` 验证直连与代理交叉读写，以及经平台代理应用、观察更新和删除单份或多文档 YAML，核对真实对象和无权限、错方法、坏 YAML 的结果。直连 kubeconfig 在建群未就绪时须返回 503。双集群同名变体另验。 |
 | `2.3-01` 单节点 | 检查未确认维护的升级被拒且没有新 Operation，显式确认后核对 API、kubelet、PDB 对应 Pod 的替换和业务恢复。 |
 | `2.3-08` AIO、`3-11` 查询与日志 | `[OCI-UpgradeAdmission]` 在实际 v1.36.4 集群上验证同版本、降级、跨 minor、畸形版本和缺维护确认均为 400，核对没有升级 Operation、计划及 Pod 保持。同时对照本次建群的 API/Task 与候选 CLI list、describe、logs。低版本管理、多节点误用维护开关及失败操作的诊断和 retry 仍按各自环境补测。 |
 | `2.5-01`、`2.5-03`、`2.4-04` FS | 读取真实快照字节和摘要，对照恢复前的 A/B 读写，检查恢复后实际值与业务，并验证有备份时禁止删除集群。 |
@@ -109,6 +151,9 @@
 | `2.5-10` FS 写入故障 | `[OCI-BackupDeleteRetry]` 临时移走专用 FS 路径，检查实际备份 Task 失败，且没有可用快照或伪造的文件元数据。恢复路径后在同一集群继续执行真实备份。坏快照恢复和 S3 凭据变体另验。 |
 | `2.5-05`、`2.5-06`、`2.5-07`、`2.5-08` FS 定时备份 | `[OCI-CronBackup]` 在 AIO 上核对单次与周期计划生成的实际快照、暂停跨过触发窗口、恢复后新建快照、轮转删除文件及保留手动备份。 |
 | `2.1-11`、`2.2-05`、`3-14`、`4-12b` | `[OCI-ClusterSettings]` 覆盖 AIO 节点禁用与重新准入、自定义 Pod 与 Service 网段和 DNS 域、CLI 修改和清空外部端点字段，以及选择不同容器的实际 WebSocket 执行。外部地址的 TLS 连通和多节点变体另验。 |
+| `5-06` 安装中取消 | `[OCI-InstallCancellation]` 等一次真实安装进入运行中且 Agent 已开始 Task，调用候选 CLI 取消，核对原 Operation UID、Canceled 终态和控制面初始化 Task 未下发。 |
+| `5-07` Failed 变体 | `[OCI-InstallFailureCleanup]` 核对同代两次自动 attempt，调用候选 CLI 手动重试，验证同一 Operation UID、新一代 Task 和已成功步骤的原 Task。错误配置保留时重试仍须失败。TimedOut、Canceled 与拒绝变体另验。 |
+| `2.1-30`、`2.4-02` | `[OCI-InstallFailureCleanup]` 使用无法解析的临时 CA key 触发已受理的安装失败，按操作、步骤、Agent 和任务日志定位错误。普通删除后确认对象消失、原 Agent 释放，用原名称和节点重新建群并运行数据面探针。 |
 | `3-08` 普通删除 | CLI 发起，Watch 捕获本轮 DeleteCluster 终态，验证集群记录删除及 Agent 归还。 |
 | `2.4-05` 目标集群清理 | 普通删除后按 Cluster UID 查询残留 Operation，并按删除前各 Operation 以及 DeleteCluster 的 UID 查询残留 Task。双集群隔离变体仍需实测。 |
 | `2.2-01`、`2.2-02`、`2.2-08` | `[OCI-Worker]` 向运行中的集群加入空闲 Worker，验证 AddNodes 的目标 Task、实际调度、网络和原 plan 保持。通过普通移除验证 RemoveNodes、Pod 驱逐、节点释放和剩余业务。配好 1M1W 和一台空闲 Agent 时可跑 1M1W → 1M2W → 1M1W。PDB 阻塞、失联移除、Registry tag 变化和实际拉取摘要还需专项。 |
@@ -116,12 +161,14 @@
 | `5-13` | `[OCI-BackupReplay]` 向真实 API 并发重放同 key 请求，核对同一 Backup UID、Operation、快照实物。同 key 的不同请求须返回 409。此入口覆盖单集群 FS，跨集群 key 作用域和 S3 仍需实测。 |
 | `3-25`、`4-08b` | `[OCI-Access]` 使用两个临时账号验证候选 CLI 登录及错误口令后的上下文。通过实际 API 对照管理员、平台查看者、无角色和匿名身份。确认查看者无法删除测试用户，拒绝后用户的 UID 和资源版本保持一致，管理员可正常删除同一用户。 |
 | `4-08d` | `[OCI-Tokens]` 验证一次真实签发、刷新、退出后的 access/refresh token 撤销，以及退出后管理员仍可访问。过期和多设备变体需另跑。 |
-| `4-08` | `[OCI-Accounts]` 由候选 CLI 创建、删除临时角色和账号，检查授权后的实际 API 访问、改密、禁用、启用以及成功和失败的登录记录。 |
+| `4-08c` | `[OCI-MFA]` 在候选 Server 所在的专用节点运行，使用已登录的管理上下文。启动时启用 `fake_sms`，设置 `KC_E2E_DISPOSABLE_PLATFORM=1`、`KC_E2E_MFA_UNIT` 为 Server 的 systemd 单元，`KC_E2E_MFA_CODE_TTL` 与该 provider 的配置一致（10–60 秒）。运行身份需要读取该单元的 journal。套件创建并清理临时用户，验证真实访问、错码、发送限流、消费和验证码及挑战分别到期。测试需约 15 分钟。 |
+| `4-08` | `[OCI-Accounts]` 由候选 CLI 创建、删除临时角色和账号，检查授权后的 API 访问、改密、禁用、启用以及登录记录。 `[OCI-AccountExistence]` 验证账号与角色的 HEAD 请求对存在和不存在的名称返回正确结果。 |
+| `4-09` | `[OCI-ClusterTemplate]` 在 AIO 从临时模板创建真实集群，核对来源、更新模板不改既有集群、未知引用被拒，以及有引用时禁止删除、删群后可删除。按候选 ComponentMeta 选择对应的 containerd 和 Calico 版本。 |
 | `2.5-11`、`4-18`、`5-05` 契约 | 在 `make test` 中验证快照描述更新保留元数据，登录失败计数按账号隔离且到期后可继续登录，多目标步骤等齐任务才推进并传递输出。 |
 | `2.1-26`、`2.1-28`、`2.2-13`、`6-12` 契约 | `TestClusterCreateRejectsInvalidRequestsBeforeWriting` 将错误的节点、Region、CIDR 与已退役的 CRI 输入发给建群 HTTP handler，验证 400 和对应原因，并确保未进入写路径。 |
 | `2.1-17`、`5-12` 契约 | 验证 kubeadm 的节点注册配置只包含指定预检豁免项，使用两个真实 Task 文件验证 UTF-8 分页与独立字节游标。 |
 | `3-24`、`3-27`、`3-28`、`7-02` | 在 Fast 之前检查候选 CLI 的策略校验、部署模板、构建身份和 Bash/Zsh 补全输出。 |
-| `3-10` JSON 命名 watch | `[OCI-NamedWatch]` 用两个平台 ConfigMap 验证候选 CLI 只输出目标的真实变更，向进程发送 SIGINT 后须正常退出。YAML 及错误帧仍需专项。 |
+| `3-10` JSON / YAML 命名 watch | `[OCI-NamedWatch]` 用两个平台 ConfigMap 验证候选 CLI 只输出目标的真实变更，SIGINT 后正常退出。对照对象验证更新和删除的 dry run 不持久化，实际删除仅移除目标。错误帧由 CLI Watch 解码契约用例验证。 |
 | `3-07`、`4-14` Registry 审计 | `[OCI-RegistryAudit]` 使用候选 CLI 和 API 创建、读取、更新、删除 Registry，拒绝无效 scheme，并在审计列表和详情核对更新事件的主体、动作、目标、时间及事件 ID。 |
 | `4-10` DNS 管理及同步 | `[OCI-DNSRecords]` 核对新域、根记录 A/AAAA、版本冲突、非法地址和删除状态。`[OCI-DNSSync]` 在选定集群验证 Pod A/AAAA 查询、解绑后的解析及原 Corefile 和 Service 端口。候选 Server 需启用 `dnsManagement`。Console 的 `dns.cy.js` 在传入 `--env dnsManagement=true` 时执行完整 CRUD 与冲突处理。 |
 | `3-26`、`4-13`、`4-17` 健康分支 | `[OCI-PlatformDiagnostics]` 直连候选 kc-server 检查 healthz 和可解析的 Prometheus 样本，核对 Agent Ready、组件状态、候选 CLI 的 JSON 状态和配置 API 响应。doctor 和故障状态另验。 |
@@ -131,13 +178,47 @@
 
 当前入口的覆盖范围以此表为准。完整的多节点扩缩容及滚动升级、HA 多数派、独立包源验证、S3 和 NFS、故障注入、权限与专项 Browser 流程仍按上方用例台账和执行规格追踪。
 
+### 验证初始管理员
+
+`[OCI-InitialAdmin]`（`1.3-12`）用临时目录在本机回环地址启动真实 etcd 和候选 Server。验证配置的初始密码能登录并访问管理员 API，并检查默认和错误密码均被拒绝。设置 `KC_E2E_SERVER_BINARY`、`KC_E2E_ETCD_BINARY` 的绝对路径和 `KC_E2E_BACKEND_REVISION`，在没有系统级 kc-server 配置的运行机执行。
+
+```bash
+./e2e.test -ginkgo.focus='\[OCI-InitialAdmin\]'
+```
+
 ### 在已部署的候选上运行
 
 先用本轮 `kcctl` 登录独立测试平台。将对应的已注册 Agent ID、候选提交、版本、Registry 资源名和 BusyBox 探针镜像传给 Ginkgo。AIO 设置一个 Master。1M1W 在 `KC_E2E_WORKERS` 中提供另外一个 Agent ID，多个 ID 用空格分隔。删除会卸载这些专用 Agent 上的 Kubernetes。FS 检查设置 `KC_E2E_FS_BACKUP=1`，并在这台 AIO Agent 上以能读快照的用户运行。升级检查设置 `KC_E2E_UPGRADE_VERSION`，使用支持单节点维护的 AIO。
 
+在 1M1W 环境设置 `KC_E2E_PROXY_MASTER_SSH` 后，可用同一个候选测试二进制串行跑两个代理模式，JUnit 中应有两项结果。
+
+```bash
+KC_E2E_JUNIT=proxy-modes.xml ./e2e.test -ginkgo.noColor -ginkgo.v \
+  -ginkgo.focus='\[OCI-Proxy(IPVS|IPTables)\]'
+```
+
+NFS 场景沿用 1M1W 参数，另需可从两个节点访问的专用 NFS export。镜像仓库应包含架构摘要已锁定的 NFS CSI 镜像。测试需要非交互式 SSH，export 主机须允许测试账号以 `sudo -n` 创建和清理本轮子目录。
+
+```bash
+KC_E2E_NFS_NODE_SSH="$master_ssh $worker_ssh" \
+KC_E2E_NFS_EXPORT_SSH="$export_ssh" KC_E2E_NFS_EXPORT_SERVER="$export_host" \
+KC_E2E_NFS_EXPORT_ROOT="$export_path" KC_E2E_NFS_IMAGE_MIRROR="$image_prefix" \
+KC_E2E_NFS_RELEASE_MANIFEST="$release_manifest" KC_E2E_JUNIT=nfs.xml \
+  ./e2e.test -ginkgo.noColor -ginkgo.v -ginkgo.focus='\[OCI-NFS\]'
+```
+
 多网卡环境可用 `KC_E2E_CALICO_IPV4_DETECTION=interface=^网卡名$` 指定各节点互通的网卡，探针仍会检查跨节点 Pod IP 和 Service DNS。
 
-权限、Token、账号和命名 watch 套件只需测试平台、候选 CLI 和管理员登录上下文。`KC_E2E_BACKEND_REVISION="$backend_revision" ./dist/e2e.test -ginkgo.focus='\[OCI-(Access|Tokens|Accounts|NamedWatch)\]'` 使用随机命名的账号或 ConfigMap 执行检查和清理。
+Calico 的 BGP 和 IPIP 全封装变体可共用同一对专用 Agent。跨子网变体另用具备双向路由的两个 underlay 子网，对应将 focus 改为 `\[OCI-Calico(IPIP|VXLAN)CrossSubnet\]` 并传入该拓扑的节点地址。
+
+```bash
+KC_E2E_CALICO_NODE_SSH="$master_ssh $worker_ssh" \
+KC_E2E_CALICO_UNDERLAY_IPS="$master_calico_ip $worker_calico_ip" \
+KC_E2E_JUNIT=calico-modes.xml ./e2e.test -ginkgo.noColor -ginkgo.v \
+  -ginkgo.focus='\[OCI-Calico(BGP|IPIP)\]'
+```
+
+权限、Token、账号和命名 watch 套件只需测试平台、候选 CLI 和管理员登录上下文。`KC_E2E_BACKEND_REVISION="$backend_revision" ./dist/e2e.test -ginkgo.focus='\[OCI-(Access|Tokens|Accounts|AccountExistence|NamedWatch)\]'` 使用随机命名的账号或 ConfigMap 执行检查和清理。
 
 三个新增集群入口复用下方通用集群参数，通过各自的 Ginkgo focus 运行。Worker 场景额外设置 `KC_E2E_SPARE_WORKER` 为未分配的 Agent ID。证书和备份重放场景使用 AIO。证书场景设置 `KC_E2E_CONTROL_PLANE_CA_FILE` 为专用控制面节点的公开 CA 文件，默认 kubeadm 路径为 `/etc/kubernetes/pki/ca.crt`。备份重放在分配的 AIO Agent 上运行，测试用户须能读取实际快照。
 
@@ -164,4 +245,4 @@ KC_E2E_JUNIT="$PWD/dist/oci-lifecycle.xml" \
 
 `e2e-aio-test` 可通过工作流输入或仓库变量 `KC_E2E_DEPENDENCY_MANIFEST_URL`、`KC_E2E_DEPENDENCY_MANIFEST_SHA256` 导入已发布的 AMD64 组件和运行镜像，并构建本次后端和固定 revision 的 Console。两项输入均为空时运行既有 Fast smoke。启用完整 AIO 时，固定的 Console revision 需要包含 `test:e2e:oci`。工作流保留选用的依赖清单摘要、两边 Git SHA、Ginkgo JUnit 及 Cypress 报告。
 
-手动触发工作流时设置 `extended_ginkgo=true`，可在 AIO 主流程之后串行执行扩展用例。也可在已登录的专用 AIO 环境运行 `bash test/e2e/oci/run-aio-ginkgo.sh ./dist/e2e.test dist/oci-evidence`。每条 spec 保留独立日志、JUnit 和退出码。
+手动触发工作流时设置 `extended_ginkgo=true`，可在 AIO 主流程之后串行执行扩展用例。也可在已登录的专用 AIO 环境运行 `bash test/e2e/oci/run-aio-ginkgo.sh ./dist/e2e.test dist/oci-evidence`。每条 spec 保留独立日志、JUnit 和退出码。冷缓存或慢磁盘的专用测试机可设置 `KC_E2E_CLUSTER_INSTALL_TIMEOUT=50m`，直接运行测试二进制时使用 `-cluster-install-timeout=50m`。

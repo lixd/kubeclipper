@@ -60,6 +60,7 @@ type TaskClient interface {
 
 type TaskLog interface {
 	CreateOperationDir(string) error
+	GetOperationDir(string) (string, error)
 	CreateStepLogFile(string, string) (*os.File, error)
 }
 
@@ -209,6 +210,9 @@ func (w *Worker) sync(ctx context.Context) error {
 	if err != nil || live == nil {
 		return err
 	}
+	if live.Spec.Executor == CommandStepExecutorName && live.Status.Phase == operations.TaskRunning {
+		return w.recoverCommandOutcome(ctx, live)
+	}
 	live, err = w.startPendingTask(ctx, live)
 	if err != nil {
 		return err
@@ -326,6 +330,11 @@ func selectTask(tasks []*operations.OperationTask) (*operations.OperationTask, e
 
 func (w *Worker) execute(parent context.Context, task *operations.OperationTask) error {
 	if err := w.oplog.CreateOperationDir(string(task.UID)); err != nil {
+		if task.Spec.Executor == CommandStepExecutorName {
+			return w.finish(parent, task, operations.TaskFailed, operations.TaskResult{
+				Reason: operations.TaskReasonExecutionFailed, Message: taskResultMessage("cannot prepare local command execution state", err),
+			})
+		}
 		logger.Errorf("create Task log directory for %s: %v", task.Name, err)
 	}
 	logWriter, logErr := w.oplog.CreateStepLogFile(string(task.UID), "task")
@@ -341,12 +350,16 @@ func (w *Worker) execute(parent context.Context, task *operations.OperationTask)
 	if logWriter != nil {
 		writer = logWriter
 	}
+	publish := w.finish
+	if task.Spec.Executor == CommandStepExecutorName {
+		publish = w.recordCommandOutcome
+	}
 	finishFailure := func(ctx context.Context, phase operations.TaskPhase, reason operations.TaskResultReason, message string) error {
 		if _, err := fmt.Fprintf(writer, "[%s] ERROR: %s\n", time.Now().Format(time.RFC3339), message); err != nil {
 			logger.Errorf("write Task failure log for %s: %v", task.Name, err)
 			logErr = err
 		}
-		return w.finish(ctx, task, phase, operations.TaskResult{
+		return publish(ctx, task, phase, operations.TaskResult{
 			Reason:  reason,
 			Message: taskResultMessage(message, logErr),
 		})
@@ -380,7 +393,7 @@ func (w *Worker) execute(parent context.Context, task *operations.OperationTask)
 	defer func() { <-watchDone }()
 	defer close(stopWatch)
 	result, reconcileErr := executor.Reconcile(ctx, task.DeepCopy(), writer)
-	if parent.Err() != nil {
+	if parent.Err() != nil && (task.Spec.Executor != CommandStepExecutorName || reconcileErr != nil) {
 		return parent.Err()
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(reconcileErr, context.DeadlineExceeded) {
@@ -397,7 +410,7 @@ func (w *Worker) execute(parent context.Context, task *operations.OperationTask)
 	// The server-side log read would 404 without an explanation; surface the
 	// reason through the task result regardless of executor outcome.
 	result.Message = taskResultMessage(result.Message, logErr)
-	return w.finish(parent, task, operations.TaskSucceeded, result)
+	return publish(parent, task, operations.TaskSucceeded, result)
 }
 
 func (w *Worker) finish(

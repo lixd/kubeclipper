@@ -135,6 +135,10 @@ func (h *handler) SendVerificationCode(req *restful.Request, response *restful.R
 			restplus.HandleTooManyRequests(response, req, err)
 			return
 		}
+		if cache.IsNotExists(err) {
+			restplus.HandleNotFound(response, req, fmt.Errorf("MFA challenge not found"))
+			return
+		}
 		restplus.HandleInternalError(response, req, err)
 		return
 	}
@@ -161,9 +165,8 @@ func (h *handler) passwordGrant(username string, password string, req *restful.R
 			restplus.HandleUnauthorized(response, req, formatErr)
 			return
 		case auth.ErrIncorrectPassword:
-			err = h.rateLimiterCounter(username)
-			if err != nil && err.Error() == auth.ErrRateLimitExceeded.Error() {
-				formatErr = err
+			if limitErr := h.rateLimiterCounter(username); errors.Is(limitErr, auth.ErrRateLimitExceeded) {
+				formatErr = limitErr
 			}
 			h.recordLogin(username, iamv1.TokenLogin, provider, netutil.GetRequestIP(req.Request), req.Request.UserAgent(), err)
 			restplus.HandleUnauthorized(response, req, formatErr)

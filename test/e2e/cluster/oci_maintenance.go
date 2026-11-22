@@ -19,6 +19,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -38,6 +39,7 @@ import (
 	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -54,7 +56,8 @@ import (
 
 func checkOCIClusterAccess(ctx context.Context, admin *kc.Client, direct *kubernetes.Clientset, config *rest.Config, target *corev1.Cluster, _ map[string]corev1.Node, probe ociWorkload, _ func(func())) {
 	ginkgo.By("[4-12] Writing and reading the same object via both downloaded kubeconfigs")
-	proxyConfig, err := loadOCIKubeconfig(ctx, admin, target.Name, true)
+	proxyConfig, cleanupIssuer, err := loadOCIProxyKubeconfig(ctx, admin, target.Name)
+	defer cleanupIssuer()
 	Expect(err).NotTo(HaveOccurred())
 	Expect(proxyConfig.Host != config.Host).To(BeTrue(), "direct and proxy downloads must use different endpoints")
 	proxy, err := kubernetes.NewForConfig(proxyConfig)
@@ -117,6 +120,114 @@ func checkOCIClusterAccess(ctx context.Context, admin *kc.Client, direct *kubern
 	for _, op := range ops.Items {
 		Expect(op.Spec.Action).NotTo(Equal(corev1.OperationUpgradeCluster))
 	}
+	checkOCIManifestProxy(ctx, proxyConfig, token.AccessToken, direct, proxy, probe.namespace)
+}
+
+// Downloading a proxy kubeconfig issues a new token and can revoke the issuer's previous session.
+func loadOCIProxyKubeconfig(ctx context.Context, admin *kc.Client, clusterName string) (*rest.Config, func(), error) {
+	name := "oci-proxy-" + string(uuid.NewUUID())[:8]
+	password := "Kc7-" + string(uuid.NewUUID())[:8]
+	_, err := admin.CreateUser(ctx, &iamv1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{common.RoleAnnotation: "platform-admin"}},
+		Spec:       iamv1.UserSpec{Email: name + "@example.test", EncryptedPassword: password},
+	})
+	if err != nil {
+		return nil, func() {}, err
+	}
+	cleanup := func() {
+		cleanupCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
+		defer done()
+		Expect(admin.DeleteUser(cleanupCtx, name)).To(Succeed(), "delete temporary proxy identity")
+	}
+	token, err := admin.Login(ctx, kc.LoginRequest{Username: name, Password: password})
+	if err != nil {
+		return nil, cleanup, err
+	}
+	issuer, err := kc.NewClientWithOpts(kc.WithEndpoint(admin.Scheme()+"://"+admin.Host()), kc.WithBearerAuth(token.AccessToken), kc.WithHTTPClient(admin.HTTPClient()))
+	if err != nil {
+		return nil, cleanup, err
+	}
+	config, err := loadOCIKubeconfig(ctx, issuer, clusterName, true)
+	return config, cleanup, err
+}
+
+func checkOCIManifestProxy(ctx context.Context, config *rest.Config, viewerToken string, direct, proxy *kubernetes.Clientset, namespace string) {
+	ginkgo.By("[4-12] Applying and deleting a manifest through the platform proxy and observing the actual object")
+	name := "manifest-" + string(uuid.NewUUID())[:8]
+	companion := name + "-second"
+	manifest := func(name, value string) []byte {
+		return []byte(fmt.Sprintf("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: %s\n  namespace: %s\ndata:\n  value: %s\n", name, namespace, value))
+	}
+	transport, err := rest.TransportFor(config)
+	Expect(err).NotTo(HaveOccurred())
+	client := &http.Client{Transport: transport}
+	endpoint := strings.TrimRight(config.Host, "/")
+	request := func(httpClient *http.Client, method, action string, body []byte) int {
+		req, err := http.NewRequestWithContext(ctx, method, endpoint+"/kubectl-"+action, bytes.NewReader(body))
+		Expect(err).NotTo(HaveOccurred())
+		req.Header.Set("Content-Type", "application/yaml")
+		resp, err := httpClient.Do(req)
+		Expect(err).NotTo(HaveOccurred())
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	objects := direct.CoreV1().ConfigMaps(namespace)
+	Expect(request(client, http.MethodGet, "apply", nil)).To(Equal(http.StatusMethodNotAllowed))
+	Expect(request(client, http.MethodPost, "apply", []byte("metadata: {"))).To(Equal(http.StatusInternalServerError))
+	_, err = objects.Get(ctx, name, metav1.GetOptions{})
+	Expect(kubeerrors.IsNotFound(err)).To(BeTrue())
+
+	Expect(request(client, http.MethodPost, "apply", manifest(name, "first"))).To(Equal(http.StatusOK))
+	first, err := objects.Get(ctx, name, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(first.Data).To(HaveKeyWithValue("value", "first"))
+	proxied := proxy.CoreV1().ConfigMaps(namespace)
+	viaProxy, err := proxied.Get(ctx, name, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(viaProxy.UID).To(Equal(first.UID))
+	stream, err := proxied.Watch(ctx, metav1.ListOptions{
+		FieldSelector:   "metadata.name=" + name,
+		ResourceVersion: viaProxy.ResourceVersion,
+	})
+	Expect(err).NotTo(HaveOccurred())
+	defer stream.Stop()
+
+	documents := append(manifest(name, "changed"), []byte("---\n")...)
+	documents = append(documents, manifest(companion, "second-document")...)
+	Expect(request(client, http.MethodPost, "apply", documents)).To(Equal(http.StatusOK))
+	var event watch.Event
+	Eventually(stream.ResultChan(), 15*time.Second).Should(Receive(&event))
+	Expect(event.Type).To(Equal(watch.Modified))
+	observed, ok := event.Object.(*kubev1.ConfigMap)
+	Expect(ok).To(BeTrue())
+	Expect(observed.UID).To(Equal(first.UID))
+	Expect(observed.Data).To(HaveKeyWithValue("value", "changed"))
+	saved, err := objects.Get(ctx, name, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(saved.ResourceVersion).To(Equal(observed.ResourceVersion))
+	Expect(saved.Data).To(Equal(observed.Data))
+
+	second, err := objects.Get(ctx, companion, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(second.Data).To(HaveKeyWithValue("value", "second-document"))
+
+	Expect(request(client, http.MethodPost, "delete", documents)).To(Equal(http.StatusOK))
+	for _, deleted := range []string{name, companion} {
+		_, err = objects.Get(ctx, deleted, metav1.GetOptions{})
+		Expect(kubeerrors.IsNotFound(err)).To(BeTrue(), "delete both manifest documents")
+	}
+
+	ginkgo.By("Checking that a viewer cannot persist an object through the manifest proxy")
+	viewerConfig := rest.AnonymousClientConfig(config)
+	viewerConfig.BearerToken = viewerToken
+	viewerTransport, err := rest.TransportFor(viewerConfig)
+	Expect(err).NotTo(HaveOccurred())
+	viewer := &http.Client{Transport: viewerTransport}
+	status := request(viewer, http.MethodPost, "apply", manifest(name, "unauthorized"))
+	_, err = objects.Get(ctx, name, metav1.GetOptions{})
+	Expect(status).To(Equal(http.StatusForbidden), "viewer apply persisted the test object: %t", err == nil)
+	Expect(kubeerrors.IsNotFound(err)).To(BeTrue())
 }
 
 func checkOCIUpgradeAdmission(ctx context.Context, client *kc.Client, k8s *kubernetes.Clientset, config *rest.Config, target *corev1.Cluster, nodes map[string]corev1.Node, probe ociWorkload, _ func(func())) {
@@ -193,7 +304,7 @@ func checkOCIUpgradeAdmission(ctx context.Context, client *kc.Client, k8s *kuber
 	Expect(actual.Items[0].Status.Phase).To(Equal(corev1.ClusterRunning))
 	Expect(actual.Items[0].Status.PackagePlan).NotTo(BeNil())
 	Expect(actual.Items[0].Status.PackagePlan.Raw).To(MatchJSON(target.Status.PackagePlan.Raw))
-	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version)
+	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version, true)
 	Expect(probe.readyPod(ctx, k8s, "probe-0").UID).To(Equal(pod.UID))
 	probe.check(ctx, k8s, config, "before")
 }
@@ -238,7 +349,7 @@ func checkOCIWorkerLifecycle(ctx context.Context, client *kc.Client, k8s *kubern
 	Expect(current.Status.PackagePlan.Raw).To(MatchJSON(target.Status.PackagePlan.Raw), "expansion must preserve the stored plan")
 
 	nodes[id] = spare
-	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version)
+	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version, true)
 	checkOCICalico(ctx, k8s, target.CNI.Namespace, target.CNI.Version, len(nodes))
 	name := probe.add(ctx, k8s, os.Getenv("KC_E2E_PROBE_IMAGE"), host, false)
 	pod := probe.readyPod(ctx, k8s, name)
@@ -331,6 +442,6 @@ func checkOCICertificates(ctx context.Context, client *kc.Client, k8s *kubernete
 		fmt.Fprintf(ginkgo.GinkgoWriter, "verified new leaf with the original CA: expiration %s -> %s\n", before.NotAfter.UTC(), after.NotAfter.UTC())
 		return nil
 	}, timeout.CommonTimeout, 2*time.Second).Should(Succeed())
-	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version)
+	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version, true)
 	probe.check(ctx, k8s, config, "before")
 }

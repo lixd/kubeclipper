@@ -563,7 +563,7 @@ func (stepper *ControlPlane) Install(ctx context.Context, opts component.Options
 		logger.Warnf("clean init node env error: %s", err.Error())
 	}
 
-	err = stepper.externalCa(ctx, opts)
+	err = stepper.externalCa(filepath.Join(K8SDefaultConfigDir, "pki"), opts.DryRun)
 	if err != nil {
 		return nil, err
 	}
@@ -618,31 +618,44 @@ func (stepper *ControlPlane) Install(ctx context.Context, opts component.Options
 	return []byte(fmt.Sprintf("%s,%s", joinControlPlaneCMD, joinWorkerCMD)), nil
 }
 
-func (stepper *ControlPlane) externalCa(ctx context.Context, opts component.Options) error {
-	if stepper.ExternalCaCert != "" && stepper.ExternalCaKey != "" {
-		certBytes, err := base64.StdEncoding.DecodeString(stepper.ExternalCaCert)
-		if err != nil {
-			return fmt.Errorf("external ca-cert file decode failed: %v", err)
-		}
-		keyBytes, err := base64.StdEncoding.DecodeString(stepper.ExternalCaKey)
-		if err != nil {
-			return fmt.Errorf("external ca-key file decode failed: %v", err)
-		}
-
-		caDir := fmt.Sprintf("%s/pki", K8SDefaultConfigDir)
-		cmdList := []string{
-			fmt.Sprintf("mkdir -p %s", caDir),
-			fmt.Sprintf(`echo "%s" > %s/ca.crt`, string(certBytes), caDir),
-			fmt.Sprintf(`echo "%s" > %s/ca.key`, string(keyBytes), caDir),
-		}
-		for _, cmd := range cmdList {
-			_, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", cmd)
-			if err != nil {
-				return err
-			}
-		}
+func (stepper *ControlPlane) externalCa(directory string, dryRun bool) error {
+	if stepper.ExternalCaCert == "" || stepper.ExternalCaKey == "" {
+		return nil
 	}
-
+	cert, err := base64.StdEncoding.DecodeString(stepper.ExternalCaCert)
+	if err != nil {
+		return fmt.Errorf("decode external CA certificate: %w", err)
+	}
+	key, err := base64.StdEncoding.DecodeString(stepper.ExternalCaKey)
+	if err != nil {
+		return fmt.Errorf("decode external CA key: %w", err)
+	}
+	if dryRun {
+		return nil
+	}
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return fmt.Errorf("create external CA directory: %w", err)
+	}
+	// Shell command arguments are recorded in Operation logs.
+	// Write the private key directly and restrict the mode before replacing its contents.
+	keyPath := filepath.Join(directory, "ca.key")
+	f, err := os.OpenFile(keyPath, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("open external CA key: %w", err)
+	}
+	defer f.Close()
+	if err := f.Chmod(0600); err != nil {
+		return fmt.Errorf("secure external CA key: %w", err)
+	}
+	if err := f.Truncate(0); err != nil {
+		return fmt.Errorf("truncate external CA key: %w", err)
+	}
+	if _, err := f.Write(key); err != nil {
+		return fmt.Errorf("write external CA key: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "ca.crt"), cert, 0644); err != nil {
+		return fmt.Errorf("write external CA certificate: %w", err)
+	}
 	return nil
 }
 
@@ -1010,11 +1023,30 @@ func (*KubeConfigToken) Install(ctx context.Context, _ component.Options) ([]byt
 	if err != nil {
 		return nil, fmt.Errorf("build kube clientset: %w", err)
 	}
-	secret, err := clientset.CoreV1().Secrets("kube-system").Get(ctx, "kc-server-secret", metav1.GetOptions{})
+	return waitForKubeConfigToken(ctx, func(ctx context.Context) (*corev1.Secret, error) {
+		return clientset.CoreV1().Secrets("kube-system").Get(ctx, "kc-server-secret", metav1.GetOptions{})
+	})
+}
+
+func waitForKubeConfigToken(ctx context.Context, getSecret func(context.Context) (*corev1.Secret, error)) ([]byte, error) {
+	var token []byte
+	var tokenErr error
+	err := wait.PollImmediateUntilWithContext(ctx, 500*time.Millisecond, func(ctx context.Context) (bool, error) {
+		secret, err := getSecret(ctx)
+		if err != nil {
+			return false, fmt.Errorf("get kc-server ServiceAccount secret: %w", err)
+		}
+		// The token controller populates the existing Secret asynchronously.
+		token, tokenErr = kubeConfigTokenFromSecret(secret)
+		return tokenErr == nil, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("get kc-server ServiceAccount secret: %w", err)
+		if tokenErr != nil && ctx.Err() != nil {
+			return nil, fmt.Errorf("wait for kc-server ServiceAccount token: %v: %w", tokenErr, ctx.Err())
+		}
+		return nil, err
 	}
-	return kubeConfigTokenFromSecret(secret)
+	return token, nil
 }
 
 func kubeConfigTokenFromSecret(secret *corev1.Secret) ([]byte, error) {

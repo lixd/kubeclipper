@@ -20,11 +20,17 @@ package k8s
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -104,6 +110,36 @@ func TestKubeConfigTokenFromSecret(t *testing.T) {
 	if _, err := kubeConfigTokenFromSecret(&corev1.Secret{}); err == nil {
 		t.Fatal("missing token must fail")
 	}
+}
+
+func TestWaitForKubeConfigToken(t *testing.T) {
+	t.Run("waits for token controller", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		calls := 0
+		token, err := waitForKubeConfigToken(ctx, func(context.Context) (*corev1.Secret, error) {
+			calls++
+			if calls == 1 {
+				return &corev1.Secret{}, nil
+			}
+			return &corev1.Secret{Data: map[string][]byte{"token": []byte("cluster-token")}}, nil
+		})
+		if err != nil || string(token) != "cluster-token" || calls != 2 {
+			t.Fatalf("expected the populated token on the second read, got calls=%d error=%v", calls, err)
+		}
+	})
+
+	t.Run("respects task cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, err := waitForKubeConfigToken(ctx, func(context.Context) (*corev1.Secret, error) {
+			cancel()
+			return &corev1.Secret{}, nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected task cancellation while waiting on the empty secret, got %v", err)
+		}
+	})
 }
 
 func TestAddedNodesReadyStepTargetsOnlyRequestedNodes(t *testing.T) {
@@ -603,5 +639,50 @@ func TestUpgradePreservesRepositoryPrefix(t *testing.T) {
 	stepper.InitStepper(&component.ExtraMetadata{ImageRegistry: repo}, c)
 	if stepper.Kubeadm.ImageRegistry != repo {
 		t.Fatal("upgrade image prefix lost")
+	}
+}
+
+func TestExternalCAWritesExactBytesAndProtectsExistingKey(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "pki")
+	cert := []byte("fixture certificate\n")
+	key := []byte("fixture private key\n")
+	controlPlane := ControlPlane{}
+	controlPlane.ExternalCaCert = base64.StdEncoding.EncodeToString(cert)
+	controlPlane.ExternalCaKey = base64.StdEncoding.EncodeToString(key)
+
+	if err := controlPlane.externalCa(directory, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(directory); !os.IsNotExist(err) {
+		t.Fatalf("external CA dry run created the PKI directory: %v", err)
+	}
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(directory, "ca.key")
+	if err := os.WriteFile(keyPath, []byte("old key with bytes that must be truncated"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := controlPlane.externalCa(directory, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct {
+		name string
+		want []byte
+	}{{"ca.crt", cert}, {"ca.key", key}} {
+		actual, err := os.ReadFile(filepath.Join(directory, file.name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(actual, file.want) {
+			t.Errorf("%s does not contain the exact supplied bytes", file.name)
+		}
+	}
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("CA key mode is %o, want 0600", info.Mode().Perm())
 	}
 }

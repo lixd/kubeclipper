@@ -208,6 +208,48 @@ var _ = ginkgo.Describe("[OCI-Tokens] [Serial]", func() {
 	})
 })
 
+var _ = ginkgo.Describe("[OCI-AccountExistence] [Serial]", func() {
+	f := framework.NewDefaultFramework("oci-account-existence")
+
+	ginkgo.It("[4-08] checks existing and absent IAM user and role names", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		revision := os.Getenv("KC_E2E_BACKEND_REVISION")
+		Expect(revision).To(MatchRegexp("^[0-9a-f]{40}$"))
+		version, err := f.Client.Version(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(version.GitCommit).To(Equal(revision))
+
+		users, err := f.Client.ListUsers(ctx, kc.Queries{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(users.Items).NotTo(BeEmpty())
+		roles, err := f.Client.ListRoles(ctx, kc.Queries{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(roles.Items).NotTo(BeEmpty())
+
+		endpoint := f.Client.Scheme() + "://" + f.Client.Host()
+		missing := "oci-missing-" + string(uuid.NewUUID())[:8]
+		ginkgo.By("Checking the real IAM collection HEAD responses for existing and absent names")
+		for _, resource := range []struct{ kind, name string }{{"users", users.Items[0].Name}, {"roles", roles.Items[0].Name}} {
+			for _, want := range []string{"true", "false"} {
+				name := resource.name
+				if want == "false" {
+					name = missing
+				}
+				query := url.Values{"fieldSelector": {"metadata.name=" + name}}
+				req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint+"/api/iam.kubeclipper.io/v1/"+resource.kind+"?"+query.Encode(), nil)
+				Expect(err).NotTo(HaveOccurred())
+				req.Header.Set("Authorization", "Bearer "+f.Client.Token())
+				res, err := f.Client.HTTPClient().Do(req)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.Body.Close()).To(Succeed())
+				Expect(res.StatusCode).To(Equal(http.StatusOK), "HEAD %s for %s", resource.kind, name)
+				Expect(res.Header.Get("X-CHECK-EXIST")).To(Equal(want), "HEAD %s for %s", resource.kind, name)
+			}
+		}
+	})
+})
+
 var _ = ginkgo.Describe("[OCI-Accounts] [Serial]", func() {
 	f := framework.NewDefaultFramework("oci-accounts")
 

@@ -58,6 +58,11 @@ func (h *handler) withResolvedArtifactPlan(ctx context.Context, extra *component
 	if err != nil {
 		return nil, err
 	}
+	if action == v1.ActionInstall {
+		if err := completeClusterComponentVersions(cluster, plan); err != nil {
+			return nil, err
+		}
+	}
 	rawPlan, err := deliveryapis.EncodeResolvedArtifactPlan(plan)
 	if err != nil {
 		return nil, err
@@ -68,6 +73,35 @@ func (h *handler) withResolvedArtifactPlan(ctx context.Context, extra *component
 	// architecture.
 	cluster.Status.PackagePlan = rawPlan
 	return component.WithResolvedArtifactPlan(ctx, plan), nil
+}
+
+// Step builders and later uninstall operations use the persisted Cluster
+// versions. When the resolver selected defaults, persist those exact versions.
+func completeClusterComponentVersions(cluster *v1.Cluster, plan *deliveryapis.ResolvedArtifactPlan) error {
+	for _, component := range []struct {
+		slot, name string
+		version    *string
+	}{
+		{"cri", cluster.ContainerRuntime.Type, &cluster.ContainerRuntime.Version},
+		{"cni", cluster.CNI.Type, &cluster.CNI.Version},
+	} {
+		if component.name == "" || *component.version != "" {
+			continue
+		}
+		for _, selected := range plan.Components {
+			if selected.Slot == component.slot && selected.Name == component.name {
+				*component.version = selected.Version
+				break
+			}
+		}
+		if *component.version == "" {
+			return &deliveryapis.ResolverError{
+				Code:    deliveryapis.ErrUnsupportedComponentChoice,
+				Message: fmt.Sprintf("no default version for %s %q in the resolved plan", component.slot, component.name),
+			}
+		}
+	}
+	return nil
 }
 
 func singleTargetArch(extra *component.ExtraMetadata) (string, bool) {

@@ -211,7 +211,7 @@ func (s *APIServer) Run(stopCh <-chan struct{}) (err error) {
 
 func (s *APIServer) buildHandlerChain(stopCh <-chan struct{}) error {
 	infoFactory := &request.InfoFactory{
-		APIPrefixes: sets.New("api", "cluster"),
+		APIPrefixes: sets.New("api", request.ClusterProxyPrefix),
 	}
 	s.container.Filter(filters.WithRequestInfo(infoFactory))
 

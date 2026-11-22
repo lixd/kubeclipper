@@ -27,8 +27,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -50,6 +50,7 @@ type fakeTaskClient struct {
 	task                 *operations.OperationTask
 	phases               []operations.TaskPhase
 	loseTerminalResponse bool
+	rejectTerminalUpdate bool
 	// purgeOnTerminal models a server that finalizes the operation and
 	// purges its task history right after the terminal status is recorded:
 	// every later Get returns NotFound (R7/N8 incident).
@@ -86,6 +87,9 @@ func (f *fakeTaskClient) UpdateStatus(
 	defer f.mu.Unlock()
 	if task.UID != f.task.UID || task.ResourceVersion != f.task.ResourceVersion {
 		return nil, errors.New("conflict")
+	}
+	if f.rejectTerminalUpdate && task.Status.Phase.IsTerminal() {
+		return nil, errors.New("server unavailable")
 	}
 	f.task.Status = *task.Status.DeepCopy()
 	f.phases = append(f.phases, task.Status.Phase)
@@ -139,7 +143,9 @@ func newTestWorker(t *testing.T, client TaskClient, executor Executor) *Worker {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed, ok := client.(interface{ seedTask() *operations.OperationTask })
+	seed, ok := client.(interface {
+		seedTask() *operations.OperationTask
+	})
 	if !ok {
 		t.Fatalf("client %T must expose its seed task", client)
 	}
@@ -205,6 +211,77 @@ func TestWorkerAcceptsPersistedTerminalAfterLostResponse(t *testing.T) {
 	}
 	if client.task.Status.Phase != operations.TaskSucceeded {
 		t.Fatalf("task phase = %s, want Succeeded", client.task.Status.Phase)
+	}
+}
+
+func TestWorkerDoesNotReplayRunningCommandWithoutOutcome(t *testing.T) {
+	client := &fakeTaskClient{task: newTestTask(operations.TaskRunning)}
+	client.task.Spec.Executor = CommandStepExecutorName
+	executor := executorFunc(func(context.Context, *operations.OperationTask, io.Writer) (operations.TaskResult, error) {
+		t.Fatal("the command must not run without a known outcome")
+		return operations.TaskResult{}, nil
+	})
+	worker := newTestWorker(t, client, executor)
+	defer worker.Close()
+	if err := worker.registry.Register(CommandStepExecutorName, executor); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if status := client.task.Status; status.Phase != operations.TaskFailed || status.Result == nil ||
+		status.Result.Reason != operations.TaskReasonExecutionFailed || !strings.Contains(status.Result.Message, "could not be confirmed") {
+		t.Fatalf("unconfirmed outcome was not reported: %#v", status)
+	}
+}
+
+func TestWorkerReplaysOnlyRecordedResultAfterRestart(t *testing.T) {
+	client := &fakeTaskClient{task: newTestTask(operations.TaskPending), rejectTerminalUpdate: true}
+	client.task.Spec.Executor = CommandStepExecutorName
+	executions := 0
+	executor := executorFunc(func(context.Context, *operations.OperationTask, io.Writer) (operations.TaskResult, error) {
+		executions++
+		return operations.TaskResult{Outputs: map[string]string{"response": "confirmed output"}}, nil
+	})
+	before := newTestWorker(t, client, executor)
+	if err := before.registry.Register(CommandStepExecutorName, executor); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.sync(context.Background()); err == nil {
+		t.Fatal("expected the terminal write to fail before it was stored by the server")
+	}
+	before.Close()
+	if client.task.Status.Phase != operations.TaskRunning || executions != 1 {
+		t.Fatalf("phase=%s executions=%d, want Running and one execution", client.task.Status.Phase, executions)
+	}
+	path, err := before.commandOutcomePath(client.task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("outcome mode=%o, want 0600", info.Mode().Perm())
+	}
+
+	client.rejectTerminalUpdate = false
+	after := newTestWorker(t, client, executor)
+	defer after.Close()
+	after.oplog = before.oplog
+	if err := after.registry.Register(CommandStepExecutorName, executor); err != nil {
+		t.Fatal(err)
+	}
+	if err := after.sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if status := client.task.Status; status.Phase != operations.TaskSucceeded || status.Result == nil ||
+		status.Result.Outputs["response"] != "confirmed output" || executions != 1 {
+		t.Fatalf("phase=%s result=%#v executions=%d, want the saved success and one execution", status.Phase, status.Result, executions)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("acknowledged outcome should have been removed, stat=%v", err)
 	}
 }
 
@@ -429,7 +506,8 @@ func TestSyncDropsStaleSelectedTaskAndDispatchesNext(t *testing.T) {
 	}
 }
 
-func TestSelectTaskFailsClosedWithMultipleRunning(t *testing.T) {	first := newTestTask(operations.TaskRunning)
+func TestSelectTaskFailsClosedWithMultipleRunning(t *testing.T) {
+	first := newTestTask(operations.TaskRunning)
 	second := newTestTask(operations.TaskRunning)
 	second.Name = "task-2"
 	second.UID = types.UID("task-uid-2")

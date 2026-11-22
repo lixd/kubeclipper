@@ -51,7 +51,7 @@ type ociWorkload struct {
 	hosts     map[string]string // Probe label to Kubernetes node name.
 }
 
-func startOCIWorkload(ctx context.Context, k8s *kubernetes.Clientset, namespace, image, domain string, nodes map[string]corev1.Node, primaryMaster string, workers []string) ociWorkload {
+func startOCIWorkload(ctx context.Context, k8s *kubernetes.Clientset, namespace, image, domain string, nodes map[string]corev1.Node, primaryMaster string, workers []string, tolerateControlPlane bool) ociWorkload {
 	_, err := k8s.CoreV1().Namespaces().Create(ctx, &kubev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: namespace},
 	}, metav1.CreateOptions{})
@@ -67,7 +67,7 @@ func startOCIWorkload(ctx context.Context, k8s *kubernetes.Clientset, namespace,
 	probe := ociWorkload{namespace: namespace, dnsDomain: domain, hosts: make(map[string]string)}
 	ids := append(append([]string{}, workers...), primaryMaster)
 	for _, id := range ids {
-		probe.add(ctx, k8s, image, nodes[id].Status.NodeInfo.Hostname, id == primaryMaster && len(nodes) > 1)
+		probe.add(ctx, k8s, image, nodes[id].Status.NodeInfo.Hostname, id == primaryMaster && tolerateControlPlane)
 	}
 	_, err = k8s.CoreV1().Services(namespace).Create(ctx, &kubev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "echo"},
@@ -204,25 +204,7 @@ func (probe ociWorkload) http(ctx context.Context, k8s *kubernetes.Clientset, co
 func upgradeOCICluster(ctx context.Context, client *kc.Client, k8s *kubernetes.Clientset, config *rest.Config, target *corev1.Cluster, probe ociWorkload, nodes map[string]corev1.Node, masterIDs []string, version string, timeout time.Duration) {
 	ginkgo.By("[2.3-01] Verifying explicit single-node maintenance and post-upgrade workload recovery")
 	pod := probe.readyPod(ctx, k8s, "probe-0")
-	one := intstr.FromInt(1)
-	_, err := k8s.PolicyV1().PodDisruptionBudgets(probe.namespace).Create(ctx, &policyv1.PodDisruptionBudget{
-		ObjectMeta: metav1.ObjectMeta{Name: "keep-probe"},
-		Spec: policyv1.PodDisruptionBudgetSpec{
-			MinAvailable: &one,
-			Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"probe": "probe-0"}},
-		},
-	}, metav1.CreateOptions{})
-	Expect(err).NotTo(HaveOccurred())
-	Eventually(func() error {
-		pdb, err := k8s.PolicyV1().PodDisruptionBudgets(probe.namespace).Get(ctx, "keep-probe", metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if pdb.Status.ObservedGeneration != pdb.Generation || pdb.Status.CurrentHealthy != 1 || pdb.Status.DisruptionsAllowed != 0 {
-			return fmt.Errorf("test PDB does not yet protect the only replica")
-		}
-		return nil
-	}, time.Minute, 2*time.Second).Should(Succeed())
+	createOCIProtectingPDB(ctx, k8s, probe.namespace, "probe-0")
 
 	args := []string{"cluster", "upgrade", "--cluster-name", target.Name, "--version", version}
 	callCtx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -239,7 +221,30 @@ func upgradeOCICluster(ctx context.Context, client *kc.Client, k8s *kubernetes.C
 	runOCICommand(ctx, append(args, "--single-node-maintenance")...)
 	waitForOCIOperation(ctx, client, target.UID, corev1.OperationUpgradeCluster, "", timeout)
 	waitForOCIClusterRunning(ctx, client, target.Name, version, time.Minute)
-	checkOCINodes(ctx, k8s, nodes, masterIDs, version, target.ContainerRuntime.Version)
+	checkOCINodes(ctx, k8s, nodes, masterIDs, version, target.ContainerRuntime.Version, true)
 	Expect(probe.readyPod(ctx, k8s, "probe-0").UID).NotTo(Equal(pod.UID), "protected Pod must be replaced during single-node maintenance")
 	probe.check(ctx, k8s, config, "before")
+}
+
+func createOCIProtectingPDB(ctx context.Context, k8s *kubernetes.Clientset, namespace, podLabel string) {
+	one := intstr.FromInt(1)
+	_, err := k8s.PolicyV1().PodDisruptionBudgets(namespace).Create(ctx, &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "keep-probe"},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			MinAvailable: &one,
+			Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"probe": podLabel}},
+		},
+	}, metav1.CreateOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	Eventually(func() error {
+		pdb, err := k8s.PolicyV1().PodDisruptionBudgets(namespace).Get(ctx, "keep-probe", metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if pdb.Status.ObservedGeneration != pdb.Generation || pdb.Status.CurrentHealthy != 1 || pdb.Status.DisruptionsAllowed != 0 {
+			return fmt.Errorf("test PDB does not yet protect the only replica")
+		}
+		return nil
+	}, time.Minute, 2*time.Second).Should(Succeed())
+
 }

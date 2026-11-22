@@ -11,12 +11,22 @@
 package oauth
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/emicklei/go-restful"
+	"github.com/golang/mock/gomock"
+	"k8s.io/apiserver/pkg/authentication/user"
+
 	"github.com/kubeclipper/kubeclipper/pkg/authentication/auth"
 	"github.com/kubeclipper/kubeclipper/pkg/authentication/options"
+	mockiam "github.com/kubeclipper/kubeclipper/pkg/models/iam/mock"
+	iamv1 "github.com/kubeclipper/kubeclipper/pkg/scheme/iam/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/cache"
 )
 
@@ -163,5 +173,38 @@ func TestRateLimiterFallsBackWhenDurationNonPositive(t *testing.T) {
 	}
 	if got := h.rateLimitTTL(); got != defaultRateLimiterDuration {
 		t.Fatalf("rateLimitTTL() = %s, want %s (also used in the 429 message)", got, defaultRateLimiterDuration)
+	}
+}
+
+type rejectedPassword struct{}
+
+func (rejectedPassword) Authenticate(_, _ string) (user.Info, string, error) {
+	return nil, "local", auth.ErrIncorrectPassword
+}
+
+func TestWrongPasswordRecordsFailureBelowRateLimit(t *testing.T) {
+	op := mockiam.NewMockOperator(gomock.NewController(t))
+	op.EXPECT().CreateLoginRecord(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, record *iamv1.LoginRecord) (*iamv1.LoginRecord, error) {
+			if record.Spec.Success || record.Spec.Reason != auth.ErrIncorrectPassword.Error() {
+				t.Errorf("wrong-password login recorded as success=%t, reason=%q", record.Spec.Success, record.Spec.Reason)
+			}
+			return record, nil
+		})
+	container := restful.NewContainer()
+	authOptions := &options.AuthenticationOptions{
+		AuthenticateRateLimiterMaxTries: 3,
+		AuthenticateRateLimiterDuration: time.Minute,
+	}
+	if err := AddToContainer(container, op, nil, rejectedPassword{}, nil, nil, authOptions, newCaptureCache()); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/oauth/login", strings.NewReader(`{"username":"test-user","password":"wrong-password"}`))
+	req.Header.Set("Content-Type", restful.MIME_JSON)
+	req.Header.Set("Accept", restful.MIME_JSON)
+	container.ServeHTTP(response, req)
+	if response.Code != http.StatusUnauthorized {
+		t.Errorf("wrong-password login returned %d, want %d", response.Code, http.StatusUnauthorized)
 	}
 }
