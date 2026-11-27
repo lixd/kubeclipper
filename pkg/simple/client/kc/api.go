@@ -32,6 +32,7 @@ import (
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 	"github.com/kubeclipper/kubeclipper/pkg/oplog"
 	"github.com/kubeclipper/kubeclipper/pkg/platformstatus"
+	"github.com/kubeclipper/kubeclipper/pkg/query"
 
 	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	iamv1 "github.com/kubeclipper/kubeclipper/pkg/scheme/iam/v1"
@@ -294,7 +295,19 @@ func (cli *Client) Version(ctx context.Context) (*apimachineryversion.Info, erro
 }
 
 func (cli *Client) CreateCluster(ctx context.Context, cluster *v1.Cluster) (*ClustersList, error) {
-	serverResp, err := cli.post(ctx, clustersPath, nil, cluster, nil)
+	return cli.createCluster(ctx, cluster, nil)
+}
+
+func (cli *Client) PreflightCluster(ctx context.Context, cluster *v1.Cluster) (*deliveryapis.ResolvedArtifactPlan, error) {
+	response, err := cli.createCluster(ctx, cluster, url.Values{query.ParamDryRun: {"true"}})
+	if err != nil {
+		return nil, err
+	}
+	return deliveryapis.DecodeResolvedArtifactPlan(response.Items[0].Status.PackagePlan)
+}
+
+func (cli *Client) createCluster(ctx context.Context, cluster *v1.Cluster, params url.Values) (*ClustersList, error) {
+	serverResp, err := cli.post(ctx, clustersPath, params, cluster, nil)
 	defer ensureReaderClosed(serverResp)
 	if err != nil {
 		return nil, err

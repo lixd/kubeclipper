@@ -171,9 +171,25 @@ func TestNewClusterDefaultTaintIsControlPlane(t *testing.T) {
 func TestCreateClusterReportsSubmissionWithoutPollutingJSON(t *testing.T) {
 	for _, format := range []string{"table", "json", "yaml"} {
 		t.Run(format, func(t *testing.T) {
+			type clusterRequest struct {
+				query string
+				body  json.RawMessage
+			}
+			requests := make(chan clusterRequest, 4)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost {
-					t.Errorf("unexpected method %s", r.Method)
+				if r.Method != http.MethodPost || r.URL.Path != "/api/core.kubeclipper.io/v1/clusters" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				var body json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("invalid cluster request: %v", err)
+				}
+				requests <- clusterRequest{query: r.URL.RawQuery, body: body}
+				if r.URL.Query().Get("dryRun") == "true" {
+					fmt.Fprint(w, `{"metadata":{"name":"alpha"},"status":{"packagePlan":{
+						"arch":"amd64","components":[{"name":"k8s","version":"v1.37.0"},{"name":"containerd","version":"2.2.4","arch":"arm64"}]
+					}}}`)
+					return
 				}
 				fmt.Fprint(w, `{"metadata":{"name":"alpha"},"status":{"phase":"Installing"}}`)
 			}))
@@ -195,7 +211,27 @@ func TestCreateClusterReportsSubmissionWithoutPollutingJSON(t *testing.T) {
 			if err := o.RunCreate(); err != nil {
 				t.Fatal(err)
 			}
+			if len(requests) != 2 {
+				t.Fatalf("got %d requests, want preflight and create", len(requests))
+			}
+			preflight, create := <-requests, <-requests
+			if preflight.query != "dryRun=true" || create.query != "" {
+				t.Fatalf("queries = %q then %q, want dry-run then create", preflight.query, create.query)
+			}
+			if !bytes.Equal(preflight.body, create.body) {
+				t.Fatal("preflight and create used different cluster configurations")
+			}
 			if format == "table" {
+				output := out.String()
+				if !strings.HasPrefix(output, "Server preflight passed.\n") ||
+					!strings.Contains(output, "Node pulls are checked during installation.") {
+					t.Fatalf("missing preflight summary: %s", output)
+				}
+				for _, row := range []string{"k8s v1.37.0 amd64", "containerd 2.2.4 arm64"} {
+					if !strings.Contains(strings.Join(strings.Fields(output), " "), row) {
+						t.Fatalf("missing component row %q: %s", row, output)
+					}
+				}
 				if !strings.Contains(out.String(), "creation requested") || !strings.Contains(out.String(), "operation list --cluster alpha") {
 					t.Fatalf("missing progress guidance: %s", out.String())
 				}
@@ -207,10 +243,38 @@ func TestCreateClusterReportsSubmissionWithoutPollutingJSON(t *testing.T) {
 				if object["status"].(map[string]any)["phase"] != "Installing" {
 					t.Fatalf("lost asynchronous phase: %s", out.String())
 				}
-			} else if strings.Contains(out.String(), "creation requested") {
-				t.Fatalf("YAML polluted by progress guidance: %s", out.String())
+			} else if strings.Contains(out.String(), "creation requested") || strings.Contains(out.String(), "Server preflight passed") {
+				t.Fatalf("YAML polluted by human-readable output: %s", out.String())
 			}
 		})
+	}
+}
+
+func TestCreateClusterStopsWhenPreflightFails(t *testing.T) {
+	requests := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.RawQuery
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"code":400,"message":"cluster must have one master node"}`)
+	}))
+	defer server.Close()
+
+	var out bytes.Buffer
+	o := NewCreateClusterOptions(options.IOStreams{Out: &out})
+	client, err := kc.NewClientWithOpts(kc.WithEndpoint(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Client = client
+	err = o.RunCreate()
+	if err == nil || !strings.Contains(err.Error(), "cluster preflight failed: cluster must have one master node") {
+		t.Fatalf("expected the preflight error with the server reason, got %v", err)
+	}
+	if len(requests) != 1 || <-requests != "dryRun=true" {
+		t.Fatal("expected only the preflight request")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("failed preflight produced output: %s", out.String())
 	}
 }
 

@@ -23,13 +23,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/kubeclipper/kubeclipper/pkg/constatns"
+	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/autodetection"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/netutil"
 
@@ -57,7 +60,7 @@ import (
 const (
 	annotationValTrue      = "true"
 	clusterLongDescription = `
-  Create cluster using command line`
+  Validate the cluster configuration on the server, then submit the cluster for creation.`
 	createClusterExample = `
   # Create cluster using the platform default image registry.
   kcctl create cluster --name demo --master 192.168.10.123
@@ -542,8 +545,17 @@ func (l *CreateClusterOptions) RunCreate() error {
 		return err
 	}
 	c := l.newCluster()
-	// TODO: check node exist
-	resp, err := l.Client.CreateCluster(context.TODO(), c)
+	ctx := context.TODO()
+	plan, err := l.Client.PreflightCluster(ctx, c)
+	if err != nil {
+		return fmt.Errorf("cluster preflight failed: %w", err)
+	}
+	if l.PrintFlags.Format() == "table" {
+		if err := printClusterPreflight(l.Out, plan); err != nil {
+			return err
+		}
+	}
+	resp, err := l.Client.CreateCluster(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -554,6 +566,24 @@ func (l *CreateClusterOptions) RunCreate() error {
 		_, err = fmt.Fprintf(l.Out, "cluster %s creation requested; view progress with: kcctl operation list --cluster %s\n", l.Name, l.Name)
 	}
 	return err
+}
+
+func printClusterPreflight(out io.Writer, plan *deliveryapis.ResolvedArtifactPlan) error {
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "Server preflight passed.")
+	if plan != nil && len(plan.Components) > 0 {
+		fmt.Fprintln(w, "COMPONENT\tVERSION\tARCH")
+		for _, component := range plan.Components {
+			arch := component.Arch
+			if arch == "" {
+				arch = plan.Arch
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\n", component.Name, component.Version, arch)
+		}
+	}
+	fmt.Fprintln(w, "Node pulls are checked during installation.")
+	fmt.Fprintln(w)
+	return w.Flush()
 }
 
 func (l *CreateClusterOptions) transformNodeIP() error {
