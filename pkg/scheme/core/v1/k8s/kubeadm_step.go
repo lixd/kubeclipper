@@ -1423,11 +1423,21 @@ func (d *KubeadmConfigUpdater) NewInstance() component.ObjectMeta {
 	return new(KubeadmConfigUpdater)
 }
 
+// NodeReadinessPaths returns the filesystems touched when installing Kubernetes.
+func NodeReadinessPaths(c *v1.Cluster) []string {
+	return []string{
+		"/usr/local",
+		"/tmp",
+		strutil.StringDefaultIfEmpty(EtcdDefaultDataDir, c.Etcd.DataDir),
+		strutil.StringDefaultIfEmpty(KubeletDefaultDataDir, c.Kubelet.RootDir),
+		strutil.StringDefaultIfEmpty("/var/lib/containerd", c.ContainerRuntime.DataRootDir),
+	}
+}
+
 // nodeReadinessStep runs before environment changes and package installation.
 func nodeReadinessStep(nodes []v1.StepNode, c *v1.Cluster) v1.Step {
-	paths := []string{"/usr/local", "/tmp", strutil.StringDefaultIfEmpty(EtcdDefaultDataDir, c.Etcd.DataDir), strutil.StringDefaultIfEmpty(KubeletDefaultDataDir, c.Kubelet.RootDir), strutil.StringDefaultIfEmpty("/var/lib/containerd", c.ContainerRuntime.DataRootDir)}
 	// TimeSyncCommand exits its shell; run it in a subshell so hostname is checked.
-	script := "set -e\n" + preflight.DiskCommand(paths...) + "(\n" + preflight.TimeSyncCommand + ")\n"
+	script := "set -e\n" + preflight.DiskCommand(NodeReadinessPaths(c)...) + "(\n" + preflight.TimeSyncCommand + ")\n"
 	if !c.Kubelet.IPAsName {
 		script += `
 name=$(hostname | tr '[:upper:]' '[:lower:]')

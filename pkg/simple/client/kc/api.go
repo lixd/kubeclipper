@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"time"
 
 	apimachineryversion "k8s.io/apimachinery/pkg/version"
 
@@ -295,29 +296,42 @@ func (cli *Client) Version(ctx context.Context) (*apimachineryversion.Info, erro
 }
 
 func (cli *Client) CreateCluster(ctx context.Context, cluster *v1.Cluster) (*ClustersList, error) {
-	return cli.createCluster(ctx, cluster, nil)
+	return cli.CreateClusterWithPreflightWarnings(ctx, cluster, false)
 }
 
-func (cli *Client) PreflightCluster(ctx context.Context, cluster *v1.Cluster) (*deliveryapis.ResolvedArtifactPlan, error) {
-	response, err := cli.createCluster(ctx, cluster, url.Values{query.ParamDryRun: {"true"}})
-	if err != nil {
+func (cli *Client) CreateClusterWithPreflightWarnings(
+	ctx context.Context, cluster *v1.Cluster, acceptWarnings bool,
+) (*ClustersList, error) {
+	params := url.Values{}
+	if acceptWarnings {
+		params.Set(v1.AcceptPreflightWarningsParam, "true")
+	}
+	var created v1.Cluster
+	if err := cli.postCluster(ctx, cluster, params, &created); err != nil {
 		return nil, err
 	}
-	return deliveryapis.DecodeResolvedArtifactPlan(response.Items[0].Status.PackagePlan)
+	return &ClustersList{Items: []v1.Cluster{created}}, nil
 }
 
-func (cli *Client) createCluster(ctx context.Context, cluster *v1.Cluster, params url.Values) (*ClustersList, error) {
-	serverResp, err := cli.post(ctx, clustersPath, params, cluster, nil)
-	defer ensureReaderClosed(serverResp)
-	if err != nil {
+func (cli *Client) PreflightCluster(ctx context.Context, cluster *v1.Cluster) (*v1.ClusterCreatePreview, error) {
+	var preview v1.ClusterCreatePreview
+	if err := cli.postCluster(ctx, cluster, url.Values{query.ParamDryRun: {"true"}}, &preview); err != nil {
 		return nil, err
 	}
-	v := v1.Cluster{}
-	err = json.NewDecoder(serverResp.body).Decode(&v)
-	clusters := ClustersList{
-		Items: []v1.Cluster{v},
+	return &preview, nil
+}
+
+func (cli *Client) postCluster(ctx context.Context, cluster *v1.Cluster, params url.Values, target any) error {
+	clusterClient := *cli
+	httpClient := *cli.HTTPClient()
+	httpClient.Timeout = max(httpClient.Timeout, v1.ClusterPreflightTimeout+10*time.Second)
+	clusterClient.client = &httpClient
+	response, err := clusterClient.post(ctx, clustersPath, params, cluster, nil)
+	defer ensureReaderClosed(response)
+	if err != nil {
+		return err
 	}
-	return &clusters, err
+	return json.NewDecoder(response.body).Decode(target)
 }
 
 func (cli *Client) UpdateCluster(ctx context.Context, cluster *v1.Cluster) error {

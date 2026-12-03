@@ -106,7 +106,7 @@ func validateSpec(apiSpec []byte) error {
 func generateSwaggerJSON() ([]byte, error) {
 
 	container := restful.NewContainer()
-	urlruntime.Must(corev1.AddToContainer(container, nil, nil, nil, nil, nil, nil, nil, nil))
+	container.Add(corev1.SetupWebService(nil))
 	container.Add(operationsv1alpha1.SetupWebService(nil))
 	urlruntime.Must(iamv1.AddToContainer(container, nil, nil, nil))
 	urlruntime.Must(configv1.AddToContainer(container, nil, nil, nil, nil))

@@ -47,6 +47,7 @@ import (
 	operationv2 "github.com/kubeclipper/kubeclipper/pkg/models/operationv2"
 	"github.com/kubeclipper/kubeclipper/pkg/query"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
+	agentclient "github.com/kubeclipper/kubeclipper/pkg/simple/client/agent"
 )
 
 var GroupVersion = schema.GroupVersion{Group: corev1.GroupName, Version: "v1"}
@@ -129,9 +130,11 @@ func SetupWebService(h *handler) *restful.WebService {
 		Metadata(restfulspec.KeyOpenAPITags, []string{CoreClusterTag}).
 		Doc("Create clusters.").
 		Reads(corev1.Cluster{}).
-		Param(webservice.QueryParameter(query.ParamDryRun, "dry run create clusters").
+		Param(webservice.QueryParameter(query.ParamDryRun, "preview OCI artifacts and node preflight without creating the cluster").
 			Required(false).DataType("boolean")).
-		Returns(http.StatusOK, http.StatusText(http.StatusOK), corev1.Cluster{}))
+		Param(webservice.QueryParameter(corev1.AcceptPreflightWarningsParam, "accept cluster preflight warnings").
+			Required(false).DataType("boolean")).
+		Returns(http.StatusOK, http.StatusText(http.StatusOK), corev1.ClusterCreatePreview{}))
 
 	webservice.Route(webservice.PUT("/clusters/{name}").
 		To(h.UpdateClusters).
@@ -551,7 +554,7 @@ func SetupWebService(h *handler) *restful.WebService {
 		Returns(http.StatusExpectationFailed, http.StatusText(http.StatusExpectationFailed), errors.HTTPError{}).
 		Returns(http.StatusNotFound, http.StatusText(http.StatusNotFound), errors.HTTPError{}))
 
-	if h.dnsEnabled {
+	if h != nil && h.dnsEnabled {
 		webservice.Route(webservice.GET("/domains").
 			To(h.ListDomains).
 			Metadata(restfulspec.KeyOpenAPITags, []string{CoreClusterTag}).
@@ -1077,6 +1080,11 @@ func AddToContainer(c *restful.Container, clusterOperator cluster.Operator,
 	coreOperator core.Operator, tokenOperator auth.TokenManagementInterface,
 	conf *generic.ServerRunOptions, authz authorizer.Authorizer, dnsEnabled bool) error {
 	h := newHandler(conf, clusterOperator, leaseOperator, operationV2Store, platformOperator, coreOperator, tokenOperator)
+	var err error
+	h.preflightClient, err = agentclient.NewClient(conf.CACertFile, conf.TLSCertFile, conf.TLSPrivateKey, corev1.ClusterPreflightTimeout)
+	if err != nil {
+		return err
+	}
 	h.authz = authz
 	h.dnsEnabled = dnsEnabled
 	webservice := SetupWebService(h)

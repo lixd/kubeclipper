@@ -1,0 +1,217 @@
+/*
+ * Copyright KubeClipper Authors.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package v1
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/emicklei/go-restful"
+	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/kubeclipper/kubeclipper/pkg/constatns"
+	delivery "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/models/core"
+	operationstore "github.com/kubeclipper/kubeclipper/pkg/models/operationv2"
+	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
+	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
+	operations "github.com/kubeclipper/kubeclipper/pkg/scheme/operations/v1alpha1"
+	agentclient "github.com/kubeclipper/kubeclipper/pkg/simple/client/agent"
+	"github.com/kubeclipper/kubeclipper/pkg/simple/generic"
+)
+
+func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
+	const registryHost, kubeVersion, criVersion = "registry.example.invalid", "v1.36.4", "2.2.4"
+	node := checkNodeFixture("node-a", "192.168.4.11")
+	node.UID = "node-uid"
+	node.Status.Ipv4DefaultIP = node.Status.NodeIpv4DefaultIP
+	node.Status.NodeInfo.Arch = "amd64"
+	node.Status.NodeInfo.Hostname = node.Name
+	h, operator := newCheckHandler(t, []v1.Node{node})
+	h.genericConfig = &generic.ServerRunOptions{}
+	operator.EXPECT().GetRegistry(gomock.Any(), "kc-package-registry").Return(&v1.Registry{
+		RegistrySpec: v1.RegistrySpec{Host: registryHost, Scheme: "https"},
+	}, nil).AnyTimes()
+	operator.EXPECT().GetNodeEx(gomock.Any(), node.Name, "0").Return(&node, nil).AnyTimes()
+
+	cri := configurePreflightTestDelivery(t, h, registryHost, kubeVersion, criVersion)
+	writes := &preflightOperationStore{}
+	h.operationV2Store = writes
+
+	cluster := checkClusterFixture([]string{"172.25.0.0/16"}, []string{"10.96.0.0/12"}, node.Name)
+	cluster.KubernetesVersion = kubeVersion
+	cluster.Annotations = map[string]string{common.AnnotationOnlyInstallKubernetesComp: "true"}
+	cluster.ContainerRuntime.DataRootDir = "/srv/containerd"
+	body, err := json.Marshal(cluster)
+	require.NoError(t, err)
+	ws := new(restful.WebService).Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON)
+	ws.Route(ws.POST("/clusters").To(h.CreateClusters))
+	api := restful.NewContainer()
+	api.Add(ws)
+
+	tests := []struct {
+		query  string
+		status v1.PreflightStatus
+		http   int
+	}{
+		{"?dryRun=true", v1.PreflightWarning, http.StatusOK},
+		{"?acceptPreflightWarnings=true", v1.PreflightFailed, http.StatusUnprocessableEntity},
+		{"?acceptPreflightWarnings=true", v1.PreflightUnverified, http.StatusUnprocessableEntity},
+		{"", v1.PreflightWarning, http.StatusUnprocessableEntity},
+		{"?acceptPreflightWarnings=true", v1.PreflightWarning, http.StatusOK},
+	}
+	for i, tc := range tests {
+		probes := 0
+		h.preflightClient = &http.Client{Transport: preflightRoundTripper(func(request *http.Request) (*http.Response, error) {
+			probes++
+			var input agentclient.NodePreflightRequest
+			assert.Equal(t, v1.AgentClusterPreflightPath, request.URL.Path)
+			if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+				return nil, err
+			}
+			if input.Containerd == nil {
+				return nil, fmt.Errorf("missing containerd selection")
+			}
+			assert.Equal(t, cri.Transport, input.Containerd.Transport)
+			assert.Equal(t, criVersion, input.Containerd.Version)
+			assert.True(t, input.ControlPlane)
+			assert.Contains(t, input.DataPaths, "/srv/containerd")
+			checks := []v1.PreflightCheck{
+				{Name: "cpu", Status: v1.PreflightPassed}, {Name: "memory", Status: v1.PreflightPassed},
+				{Name: "ports", Status: v1.PreflightPassed}, {Name: "glibc", Status: tc.status, Reason: "containerd compatibility"},
+			}
+			for _, path := range input.DataPaths {
+				checks = append(checks, v1.PreflightCheck{Name: "disk", Path: path, Status: v1.PreflightPassed})
+			}
+			data, err := json.Marshal(checks)
+			if err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data))}, nil
+		})}
+
+		creates := 0
+		if i == len(tests)-1 {
+			operator.EXPECT().GetNodeEx(gomock.Any(), node.Name, "").Return(&node, nil)
+			operator.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c *v1.Cluster) (*v1.Cluster, error) {
+				creates++
+				require.Equal(t, 1, probes, "a fresh probe must precede persistence")
+				c.UID = "cluster-uid"
+				return c, nil
+			})
+		}
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/clusters"+tc.query, bytes.NewReader(body))
+		request.Header.Set("Content-Type", restful.MIME_JSON)
+		response := httptest.NewRecorder()
+		api.ServeHTTP(response, request)
+		require.Equal(t, tc.http, response.Code, response.Body.String())
+		require.Equal(t, 1, probes)
+		require.Equal(t, creates, writes.created)
+		if creates == 0 {
+			var preview v1.ClusterCreatePreview
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &preview))
+			require.NotNil(t, preview.Preflight)
+			require.Equal(t, tc.status, preview.Preflight.Status)
+			require.Contains(t, response.Body.String(), cri.Transport.Digest)
+		} else {
+			require.Contains(t, response.Body.String(), string(v1.ClusterInstalling))
+		}
+	}
+	require.Equal(t, 1, writes.created)
+}
+
+func configurePreflightTestDelivery(t *testing.T, h *handler, registryHost, kubeVersion, criVersion string) delivery.PackageEntry {
+	t.Helper()
+	policy := delivery.NewSupportPolicy("test")
+	policy.Spec.Policies = []delivery.KubernetesSupportPolicy{{
+		Name: "test", Match: delivery.PolicyMatch{KubernetesVersion: "v1.36.*"},
+		ComponentSlots: []delivery.ComponentSlotRule{{
+			Slot: "cri", Selection: delivery.SelectionOneOf, Required: true,
+			Default: delivery.ComponentChoice{Name: "containerd", Version: criVersion},
+			Options: []delivery.ComponentOption{{Name: "containerd", Kind: "cri", AllowedVersions: []string{criVersion}}},
+		}, {
+			Slot: "k8s-extension", Selection: delivery.SelectionOneOf, Required: true,
+			Default: delivery.ComponentChoice{Name: "k8s-extension", Version: "v1"},
+			Options: []delivery.ComponentOption{{Name: "k8s-extension", Kind: "k8s-extension", AllowedVersions: []string{"v1"}}},
+		}},
+	}}
+	policyData, err := json.Marshal(policy)
+	require.NoError(t, err)
+	h.coreOperator = preflightConfigMaps{
+		configs: map[string]v1.ConfigMap{
+			constatns.DeployConfigConfigMapName:  {Data: map[string]string{constatns.DeployConfigConfigMapKey: "packageRegistry: " + registryHost}},
+			delivery.DeliveryPolicyConfigMapName: {Data: map[string]string{delivery.DeliveryPolicyConfigMapKey: string(policyData)}},
+		},
+	}
+	inventory := delivery.NewPackageInventory("test")
+	component := func(kind, name, version, profile, hexDigit string) delivery.PackageEntry {
+		return delivery.PackageEntry{
+			Kind: kind, Name: name, Version: version, Arch: "amd64", OS: "linux", ContentProfile: profile,
+			Transport: delivery.TransportRef{Type: delivery.TransportOCI,
+				Ref:    registryHost + "/" + delivery.PackageRepository(kind, name) + ":" + version,
+				Digest: "sha256:" + strings.Repeat(hexDigit, 64)},
+			Contents: delivery.ContentsForProfile(profile),
+		}
+	}
+	cri := component("cri", "containerd", criVersion, delivery.ContentProfileRuntime, "c")
+	inventory.Spec.Packages = []delivery.PackageEntry{
+		component("k8s", "k8s", kubeVersion, delivery.ContentProfileK8s, "a"), cri,
+		component("k8s-extension", "k8s-extension", "v1", delivery.ContentProfileExtension, "b"),
+	}
+	h.deliveryIndexer = preflightInventory{inventory}
+	return cri
+}
+
+type preflightConfigMaps struct {
+	core.Operator
+	configs map[string]v1.ConfigMap
+}
+
+func (s preflightConfigMaps) GetConfigMap(_ context.Context, name string) (*v1.ConfigMap, error) {
+	cm := s.configs[name]
+	return &cm, nil
+}
+
+type preflightInventory struct{ inventory *delivery.PackageInventory }
+
+func (s preflightInventory) Index(context.Context, string) (*delivery.PackageInventory, error) {
+	return s.inventory, nil
+}
+
+type preflightRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f preflightRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+type preflightOperationStore struct {
+	operationstore.Store
+	created int
+}
+
+func (s *preflightOperationStore) CreateOperation(_ context.Context, op *operations.Operation) (*operations.Operation, error) {
+	s.created++
+	return op, nil
+}

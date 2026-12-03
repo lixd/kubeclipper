@@ -105,6 +105,7 @@ type handler struct {
 	dnsEnabled       bool
 	authz            authorizer.Authorizer
 	genericConfig    *generic.ServerRunOptions
+	preflightClient  *http.Client
 	clusterOperator  cluster.Operator
 	leaseOperator    lease.Operator
 	operationV2Store operationv2store.Store
@@ -723,34 +724,47 @@ func (h *handler) CreateClusters(request *restful.Request, response *restful.Res
 		return
 	}
 
-	// TODO: make dry run path to etcd
-	if !dryRun {
-		c.Status.Phase = v1.ClusterInstalling
-		_, err = h.clusterOperator.CreateCluster(context.TODO(), &c)
-		if err != nil {
-			restplus.HandleInternalError(response, request, err)
-			return
+	input, err := nodePreflightPlan(&c)
+	if err != nil {
+		restplus.HandleInternalError(response, request, err)
+		return
+	}
+	report := h.runClusterPreflight(request.Request.Context(), input, extraMeta)
+	if dryRun {
+		if writeErr := response.WriteHeaderAndEntity(http.StatusOK, v1.ClusterCreatePreview{Cluster: c, Preflight: &report}); writeErr != nil {
+			logger.Errorf("write cluster preflight preview: %v", writeErr)
 		}
+		return
+	}
+	acceptWarnings := query.GetBoolValueWithDefault(request, v1.AcceptPreflightWarningsParam, false)
+	if !report.AllowsCreate(acceptWarnings) {
+		rejectClusterPreflight(response, report, c.Status.PackagePlan)
+		return
+	}
+
+	c.Status.Phase = v1.ClusterInstalling
+	_, err = h.clusterOperator.CreateCluster(context.TODO(), &c)
+	if err != nil {
+		restplus.HandleInternalError(response, request, err)
+		return
 	}
 
 	op.Labels[common.LabelTimeoutSeconds] = timeoutSecs
 	op.Labels[common.LabelOperationAction] = v1.OperationCreateCluster
 	op.Labels[common.LabelOperationSponsor] = buildOperationSponsor(h.genericConfig)
-	if !dryRun {
-		err = h.createOperationV2(context.TODO(), &c, op)
-		if err != nil {
-			// The cluster object is already persisted. Leaving it Installing
-			// would make it undeletable (Installing is not an allowed delete
-			// status); mark it failed so the user can delete the leftovers.
-			// Re-read on each attempt: the cluster controller may have updated
-			// the object (e.g. adding the finalizer) in between.
-			if updErr := h.markClusterInstallFailed(context.TODO(), c.Name); updErr != nil {
-				logger.Error("compensate cluster phase to InstallFailed failed",
-					zap.String("cluster", c.Name), zap.Error(updErr))
-			}
-			restplus.HandleInternalError(response, request, err)
-			return
+	err = h.createOperationV2(context.TODO(), &c, op)
+	if err != nil {
+		// The cluster object is already persisted. Leaving it Installing
+		// would make it undeletable (Installing is not an allowed delete
+		// status); mark it failed so the user can delete the leftovers.
+		// Re-read on each attempt: the cluster controller may have updated
+		// the object (e.g. adding the finalizer) in between.
+		if updErr := h.markClusterInstallFailed(context.TODO(), c.Name); updErr != nil {
+			logger.Error("compensate cluster phase to InstallFailed failed",
+				zap.String("cluster", c.Name), zap.Error(updErr))
 		}
+		restplus.HandleInternalError(response, request, err)
+		return
 	}
 
 	_ = response.WriteHeaderAndEntity(http.StatusOK, c)

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/require"
 
 	"github.com/kubeclipper/kubeclipper/pkg/cli/printer"
 
@@ -188,7 +189,7 @@ func TestCreateClusterReportsSubmissionWithoutPollutingJSON(t *testing.T) {
 				if r.URL.Query().Get("dryRun") == "true" {
 					fmt.Fprint(w, `{"metadata":{"name":"alpha"},"status":{"packagePlan":{
 						"arch":"amd64","components":[{"name":"k8s","version":"v1.37.0"},{"name":"containerd","version":"2.2.4","arch":"arm64"}]
-					}}}`)
+					}}, "preflight":{"status":"passed","nodes":[{"id":"node-a","checks":[{"name":"ports","status":"passed"}]}]}}`)
 					return
 				}
 				fmt.Fprint(w, `{"metadata":{"name":"alpha"},"status":{"phase":"Installing"}}`)
@@ -223,8 +224,8 @@ func TestCreateClusterReportsSubmissionWithoutPollutingJSON(t *testing.T) {
 			}
 			if format == "table" {
 				output := out.String()
-				if !strings.HasPrefix(output, "Server preflight passed.\n") ||
-					!strings.Contains(output, "Node pulls are checked during installation.") {
+				if !strings.HasPrefix(output, "OCI artifact plan\n") ||
+					!strings.Contains(output, "node-a") {
 					t.Fatalf("missing preflight summary: %s", output)
 				}
 				for _, row := range []string{"k8s v1.37.0 amd64", "containerd 2.2.4 arm64"} {
@@ -243,7 +244,7 @@ func TestCreateClusterReportsSubmissionWithoutPollutingJSON(t *testing.T) {
 				if object["status"].(map[string]any)["phase"] != "Installing" {
 					t.Fatalf("lost asynchronous phase: %s", out.String())
 				}
-			} else if strings.Contains(out.String(), "creation requested") || strings.Contains(out.String(), "Server preflight passed") {
+			} else if strings.Contains(out.String(), "creation requested") || strings.Contains(out.String(), "OCI artifact plan") {
 				t.Fatalf("YAML polluted by human-readable output: %s", out.String())
 			}
 		})
@@ -275,6 +276,63 @@ func TestCreateClusterStopsWhenPreflightFails(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("failed preflight produced output: %s", out.String())
+	}
+}
+
+func TestCreateClusterDryRunAndWarningConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		dryRun, accept bool
+		wantCreate     bool
+		wantError      string
+	}{
+		{name: "JSON dry run", dryRun: true},
+		{name: "warning requires confirmation", wantError: "--accept-preflight-warnings"},
+		{name: "server recheck blocks accepted warning", accept: true, wantCreate: true, wantError: "6443"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := make(chan string, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.URL.RawQuery
+				if r.URL.Query().Get("dryRun") == "true" {
+					_, _ = fmt.Fprint(w, `{"status":{"packagePlan":{"components":[]}},"preflight":{"status":"warning"}}`)
+					return
+				}
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = fmt.Fprint(w, `{"code":422,"message":"Cluster preflight did not pass","reason":"TCP port 6443 is occupied","preflight":{"status":"failed"}}`)
+			}))
+			defer server.Close()
+
+			var out bytes.Buffer
+			o := NewCreateClusterOptions(options.IOStreams{Out: &out})
+			o.DryRun, o.AcceptPreflightWarnings = tc.dryRun, tc.accept
+			client, err := kc.NewClientWithOpts(kc.WithEndpoint(server.URL))
+			require.NoError(t, err)
+			o.Client = client
+			cmd := &cobra.Command{}
+			o.PrintFlags.AddFlags(cmd)
+			require.NoError(t, cmd.Flags().Set("output", "json"))
+			err = o.RunCreate()
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.wantError)
+			}
+			require.NotEmpty(t, requests, "expected a preview")
+			require.Equal(t, "dryRun=true", <-requests)
+			if tc.wantCreate {
+				require.NotEmpty(t, requests, "expected explicit warning confirmation")
+				require.Equal(t, "acceptPreflightWarnings=true", <-requests)
+			}
+			require.Empty(t, requests, "unexpected create request")
+			if tc.dryRun {
+				var report preflightPrinter
+				require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+				require.NotNil(t, report.PackagePlan)
+				require.Equal(t, v1.PreflightWarning, report.Preflight.Status)
+			}
+		})
 	}
 }
 

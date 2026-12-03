@@ -143,7 +143,9 @@ IP_AUTODETECTION_METHOD=can-reach=www.google.com
 IP6_AUTODETECTION_METHOD=can-reach=www.google.com`
 
 type CreateClusterOptions struct {
-	componentMetadata *kc.ComponentMeta
+	DryRun                  bool
+	AcceptPreflightWarnings bool
+	componentMetadata       *kc.ComponentMeta
 	BaseOptions
 	Masters                          []string
 	Workers                          []string
@@ -225,6 +227,9 @@ func NewCmdCreateCluster(streams options.IOStreams) *cobra.Command {
 			return o.RunCreate()
 		},
 	}
+	cmd.Flags().BoolVar(&o.DryRun, "dry-run", false, "show the OCI artifact plan and node checks without creating the cluster")
+	cmd.Flags().BoolVar(&o.AcceptPreflightWarnings, "accept-preflight-warnings", false,
+		"allow cluster creation when node preflight reports only warnings")
 	cmd.Flags().StringVar(&o.Name, "name", "", "k8s cluster name")
 	cmd.Flags().StringSliceVarP(&o.Masters, "master", "m", o.Masters, "k8s master node id or ip")
 	cmd.Flags().StringSliceVar(&o.Workers, "worker", o.Workers, "k8s worker node id or ip")
@@ -546,17 +551,45 @@ func (l *CreateClusterOptions) RunCreate() error {
 	}
 	c := l.newCluster()
 	ctx := context.TODO()
-	plan, err := l.Client.PreflightCluster(ctx, c)
+	preview, err := l.Client.PreflightCluster(ctx, c)
 	if err != nil {
 		return fmt.Errorf("cluster preflight failed: %w", err)
 	}
-	if l.PrintFlags.Format() == "table" {
-		if err := printClusterPreflight(l.Out, plan); err != nil {
-			return err
-		}
+	if preview.Preflight == nil {
+		return fmt.Errorf("server did not return a node preflight report")
 	}
-	resp, err := l.Client.CreateCluster(ctx, c)
+	plan, err := deliveryapis.DecodeResolvedArtifactPlan(preview.Status.PackagePlan)
 	if err != nil {
+		return err
+	}
+	report := preflightPrinter{Preflight: *preview.Preflight, PackagePlan: plan}
+	if l.PrintFlags.Format() == "table" {
+		if printErr := printClusterPreflight(l.Out, plan); printErr != nil {
+			return printErr
+		}
+		if printErr := l.PrintFlags.Print(report, l.Out); printErr != nil {
+			return printErr
+		}
+	} else if l.DryRun {
+		return l.PrintFlags.Print(report, l.Out)
+	}
+	if l.DryRun {
+		return nil
+	}
+	if !preview.Preflight.AllowsCreate(l.AcceptPreflightWarnings) {
+		if preview.Preflight.Status == v1.PreflightWarning {
+			return fmt.Errorf("node preflight warnings require --accept-preflight-warnings")
+		}
+		return fmt.Errorf("node preflight %s; run with --dry-run to see the node report", preview.Preflight.Status)
+	}
+	resp, err := l.Client.CreateClusterWithPreflightWarnings(ctx, c, l.AcceptPreflightWarnings)
+	if err != nil {
+		var preflightErr *kc.ClusterPreflightError
+		if errors.As(err, &preflightErr) && l.PrintFlags.Format() == "table" {
+			if printErr := l.PrintFlags.Print(preflightPrinter{Preflight: preflightErr.Report}, l.Out); printErr != nil {
+				return errors.Join(err, printErr)
+			}
+		}
 		return err
 	}
 	if err := l.PrintFlags.Print(resp, l.IOStreams.Out); err != nil {
@@ -570,7 +603,7 @@ func (l *CreateClusterOptions) RunCreate() error {
 
 func printClusterPreflight(out io.Writer, plan *deliveryapis.ResolvedArtifactPlan) error {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "Server preflight passed.")
+	fmt.Fprintln(w, "OCI artifact plan")
 	if plan != nil && len(plan.Components) > 0 {
 		fmt.Fprintln(w, "COMPONENT\tVERSION\tARCH")
 		for _, component := range plan.Components {
@@ -581,7 +614,6 @@ func printClusterPreflight(out io.Writer, plan *deliveryapis.ResolvedArtifactPla
 			fmt.Fprintf(w, "%s\t%s\t%s\n", component.Name, component.Version, arch)
 		}
 	}
-	fmt.Fprintln(w, "Node pulls are checked during installation.")
 	fmt.Fprintln(w)
 	return w.Flush()
 }
