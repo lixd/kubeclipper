@@ -20,6 +20,7 @@ package options
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -69,6 +70,7 @@ const (
 const (
 	DefaultPath                = ".kc"
 	DefaultDeployConfig        = "deploy-config.yaml"
+	configDirMode              = 0700
 	DefaultConfig              = "config"
 	DefaultCaPath              = "pki"
 	DefaultKcctlPKIPath        = "pki/kcctl"
@@ -441,8 +443,22 @@ func (c *DeployConfig) Write() error {
 	if err != nil {
 		return fmt.Errorf("dump config failed due to %s", err.Error())
 	}
-	if err = utils.WriteToFile(path, b); err != nil {
-		return fmt.Errorf("dump config to %s failed due to %s", path, err.Error())
+	dir := filepath.Dir(path)
+	if err = os.MkdirAll(dir, configDirMode); err != nil {
+		return fmt.Errorf("create deploy config directory %s: %w", dir, err)
+	}
+	file, err := os.CreateTemp(dir, ".deploy-config-*")
+	if err != nil {
+		return fmt.Errorf("create temporary deploy config for %s: %w", path, err)
+	}
+	defer os.Remove(file.Name())
+
+	_, writeErr := file.Write(b)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return fmt.Errorf("write deploy config %s: %w", path, err)
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("replace deploy config %s: %w", path, err)
 	}
 	return nil
 }

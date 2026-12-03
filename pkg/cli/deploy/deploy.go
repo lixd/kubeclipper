@@ -80,8 +80,9 @@ import (
 
 	"github.com/kubeclipper/kubeclipper/pkg/cli/logger"
 
-	apierrors "github.com/kubeclipper/kubeclipper/pkg/errors"
 	"github.com/spf13/cobra"
+
+	apierrors "github.com/kubeclipper/kubeclipper/pkg/errors"
 
 	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
@@ -367,7 +368,6 @@ func (d *DeployOptions) preRun() {
 		}
 		d.servers[sip] = hostname
 	}
-	d.dumpConfig()
 }
 
 type precheckFunc func(sshConfig *sshutils.SSH, host string) error
@@ -724,6 +724,9 @@ func (d *DeployOptions) preCheck() error {
 }
 
 func (d *DeployOptions) RunDeploy() error {
+	if err := writeLocalDeployConfig(d.deployConfig); err != nil {
+		return fmt.Errorf("save deployment recovery config: %w", err)
+	}
 	if err := d.generateAndSendCerts(); err != nil {
 		return err
 	}
@@ -748,8 +751,6 @@ func (d *DeployOptions) RunDeploy() error {
 	d.deployKcConsole()
 	logger.Infof("------ Delete intermediate files ------")
 	d.removeTempFile()
-	logger.Infof("------ Dump configs ------")
-	d.dumpConfig()
 	logger.Infof("------ Upload configs ------")
 	if err := d.waitEtcdReady(); err != nil {
 		return err
@@ -1407,13 +1408,6 @@ func (d *DeployOptions) removeTempFile() {
 			logger.Errorf("remove temp file filed due to %s", err.Error())
 		}
 	}
-}
-
-func (d *DeployOptions) dumpConfig() {
-	if err := d.deployConfig.Write(); err != nil {
-		logger.Fatal(err)
-	}
-	logger.V(2).Infof("dump config to %s", options.DefaultDeployConfigPath)
 }
 
 func (d *DeployOptions) sendCertAndKey(contents []certutils.Config, pki string) error {
