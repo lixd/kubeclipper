@@ -570,29 +570,21 @@ func (r *ClusterReconciler) updateCRIRegistries(ctx context.Context, c *v1.Clust
 		logger.Infof("【cluster-controller】 updateCRIRegistries skip: cluster %s is being deleted", c.Name)
 		return nil
 	}
-	registries, err := r.getClusterCRIRegistries(c)
+	desired := c.DeepCopy()
+	registries, err := utils.ReconcileClusterCRIRegistries(ctx, desired, r.ClusterOperator)
 	if err != nil {
 		return err
 	}
+	refsRemoved := len(desired.ContainerRuntime.Registries) != len(c.ContainerRuntime.Registries)
+	desired.Status.Registries = registries
 
 	logger.Debugf("cluster-controller】 updateCRIRegistries registries:%#v", registries)
-	switch c.Status.Phase {
-	case v1.ClusterInstalling:
-		if !registriesEqual(c.Status.Registries, registries) {
-			newSpec, err := r.ClusterWriter.UpdateCluster(ctx, c)
-			if err != nil {
-				return fmt.Errorf("update cluster:%w", err)
-			}
-			*c = *newSpec
-		}
-		return nil
-	case v1.ClusterRunning:
-		break
-	default:
+	configurationChanged := !registriesEqual(c.Status.Registries, registries)
+	if c.Status.Phase != v1.ClusterInstalling && c.Status.Phase != v1.ClusterRunning {
 		return nil
 	}
 
-	if !registriesEqual(c.Status.Registries, registries) {
+	if configurationChanged && c.Status.Phase == v1.ClusterRunning {
 		// Only one in-flight CRI-registry operation per cluster: if the
 		// previous one cannot finish (agent gone, node stale), creating
 		// another on every reconcile would pile up operations until the
@@ -603,7 +595,6 @@ func (r *ClusterReconciler) updateCRIRegistries(ctx context.Context, c *v1.Clust
 			logger.Infof("【cluster-controller】 updateCRIRegistries skip: cluster %s already has an active CRI registry operation", c.Name)
 			return nil
 		}
-		c.Status.Registries = registries
 
 		clusterSelector, err := labels.NewRequirement(common.LabelClusterName, selection.Equals, []string{c.Name})
 		if err != nil {
@@ -614,17 +605,19 @@ func (r *ClusterReconciler) updateCRIRegistries(ctx context.Context, c *v1.Clust
 			return fmt.Errorf("list")
 		}
 
-		step, err := criRegistryUpdateStep(c, registries, nodes)
+		step, err := criRegistryUpdateStep(desired, registries, nodes)
 		if err != nil {
 			return fmt.Errorf("criRegistryUpdateOperation:%w", err)
 		}
 		plan := &v1.Operation{ObjectMeta: metav1.ObjectMeta{Name: uuid.New().String(), Labels: map[string]string{
 			common.LabelClusterName: c.Name, common.LabelOperationAction: v1.OperationInstallComponents,
 		}}, Steps: []v1.Step{*step}}
-		if _, err = operationv2builder.CreateFromCore(ctx, r.OperationStore, r.ClusterOperator, c, plan); err != nil {
+		if _, err = operationv2builder.CreateFromCore(ctx, r.OperationStore, r.ClusterOperator, desired, plan); err != nil {
 			return fmt.Errorf("create CRI registry Operation:%w", err)
 		}
-		newSpec, err := r.ClusterWriter.UpdateCluster(ctx, c)
+	}
+	if configurationChanged || refsRemoved {
+		newSpec, err := r.ClusterWriter.UpdateCluster(ctx, desired)
 		if err != nil {
 			return fmt.Errorf("update cluster:%w", err)
 		}
@@ -647,10 +640,6 @@ func (r *ClusterReconciler) hasActiveCRIRegistryOperation(ctx context.Context, t
 		}
 	}
 	return false, nil
-}
-
-func (r *ClusterReconciler) getClusterCRIRegistries(c *v1.Cluster) ([]v1.RegistrySpec, error) {
-	return utils.GetClusterCRIRegistries(c, r.ClusterOperator)
 }
 
 func CRIRegistryUpdateStep(cluster *v1.Cluster, registries []v1.RegistrySpec, nodes []*v1.Node) (*v1.Step, error) {

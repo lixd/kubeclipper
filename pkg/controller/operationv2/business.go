@@ -6,6 +6,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/kubeclipper/kubeclipper/pkg/client/informers"
@@ -177,8 +178,10 @@ func (r *BusinessReconciler) updateCluster(ctx context.Context, op *operations.O
 			}
 		}
 
+		upgradePlan := op.Annotations[common.AnnotationUpgradePackagePlan]
+		planChanged := upgradePlan != "" && (clusterObject.Status.PackagePlan == nil || string(clusterObject.Status.PackagePlan.Raw) != upgradePlan)
 		if (!projectPhase || clusterObject.Status.Phase == desired) &&
-			(!projectVersion || clusterObject.KubernetesVersion == op.Labels[common.LabelUpgradeVersion]) {
+			(!projectVersion || (clusterObject.KubernetesVersion == op.Labels[common.LabelUpgradeVersion] && !planChanged)) {
 			return nil
 		}
 		clusterObject = clusterObject.DeepCopy()
@@ -192,6 +195,9 @@ func (r *BusinessReconciler) updateCluster(ctx context.Context, op *operations.O
 		}
 		if projectVersion {
 			clusterObject.KubernetesVersion = op.Labels[common.LabelUpgradeVersion]
+			if planChanged {
+				clusterObject.Status.PackagePlan = &runtime.RawExtension{Raw: []byte(upgradePlan)}
+			}
 		}
 		_, err = r.Clusters.UpdateCluster(ctx, clusterObject)
 		return err

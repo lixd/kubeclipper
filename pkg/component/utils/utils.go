@@ -28,6 +28,7 @@ import (
 
 	"github.com/kubeclipper/kubeclipper/pkg/models/cluster"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -112,6 +113,16 @@ func GetClusterCRIRegistries(c *v1.Cluster, op cluster.Operator) ([]v1.RegistryS
 }
 
 func GetClusterCRIRegistriesWithContext(ctx context.Context, c *v1.Cluster, op cluster.Operator) ([]v1.RegistrySpec, error) {
+	return resolveClusterCRIRegistries(ctx, c, op, false)
+}
+
+// ReconcileClusterCRIRegistries removes deleted optional Registry references
+// from the supplied cluster copy and returns the desired node configuration.
+func ReconcileClusterCRIRegistries(ctx context.Context, c *v1.Cluster, op cluster.Operator) ([]v1.RegistrySpec, error) {
+	return resolveClusterCRIRegistries(ctx, c, op, true)
+}
+
+func resolveClusterCRIRegistries(ctx context.Context, c *v1.Cluster, op cluster.Operator, pruneDeleted bool) ([]v1.RegistrySpec, error) {
 	imageRegistry, err := ResolveImageRegistry(ctx, c.ImageRegistry, op)
 	if err != nil {
 		return nil, err
@@ -123,11 +134,15 @@ func GetClusterCRIRegistriesWithContext(ctx context.Context, c *v1.Cluster, op c
 		registries = append(registries, imageRegistry)
 	}
 	explicitHosts := make(map[string]v1.RegistrySpec)
+	var retained []v1.CRIRegistry
 	for _, ref := range c.ContainerRuntime.Registries {
 		if ref.RegistryRef == nil || strings.TrimSpace(*ref.RegistryRef) == "" {
 			return nil, fmt.Errorf("container runtime registryRef must not be empty")
 		}
 		registry, err := op.GetRegistry(ctx, *ref.RegistryRef)
+		if pruneDeleted && apierrors.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("get cri registry %s: %w", *ref.RegistryRef, err)
 		}
@@ -136,6 +151,7 @@ func GetClusterCRIRegistriesWithContext(ctx context.Context, c *v1.Cluster, op c
 			return nil, fmt.Errorf("cri registry %s: %w", *ref.RegistryRef, err)
 		}
 		spec.RepositoryPrefix = ""
+		retained = append(retained, ref)
 		if existing, ok := explicitHosts[spec.Host]; ok {
 			if !reflect.DeepEqual(existing, spec) {
 				return nil, fmt.Errorf("cri registry %s: registry host %s has conflicting configuration", *ref.RegistryRef, spec.Host)
@@ -155,6 +171,9 @@ func GetClusterCRIRegistriesWithContext(ctx context.Context, c *v1.Cluster, op c
 	sort.Slice(registries, func(i, j int) bool {
 		return registries[i].Host < registries[j].Host
 	})
+	if pruneDeleted && len(retained) != len(c.ContainerRuntime.Registries) {
+		c.ContainerRuntime.Registries = retained
+	}
 	return registries, nil
 }
 

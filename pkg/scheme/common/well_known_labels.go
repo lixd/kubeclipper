@@ -110,3 +110,5 @@ const (
 )
 
 const OperationIntent = "termination"
+
+const AnnotationUpgradePackagePlan = "kubeclipper.io/upgrade-package-plan"

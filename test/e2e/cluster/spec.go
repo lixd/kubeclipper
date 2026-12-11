@@ -22,13 +22,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
-	"time"
+	"reflect"
 
 	"github.com/kubeclipper/kubeclipper/pkg/clusteroperation"
 
 	"github.com/onsi/ginkgo"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"github.com/onsi/gomega"
 
 	apiv1 "github.com/kubeclipper/kubeclipper/pkg/apis/core/v1"
 	apierror "github.com/kubeclipper/kubeclipper/pkg/errors"
@@ -121,9 +120,12 @@ var _ = SIGDescribe("[Serial]", func() {
 		framework.ExpectNoError(err)
 
 		ginkgo.By(" create backup ")
-		backupName = backup
-		_, err = f.Client.CreateBackup(context.TODO(), clusterName, initBackup(&nodeLists.Items[0], backup, bp))
+		created, err := f.Client.CreateBackup(context.TODO(), clusterName, initBackup(&nodeLists.Items[0], backup, bp))
 		framework.ExpectNoError(err)
+		gomega.Expect(created.Items).To(gomega.HaveLen(1))
+		backup = created.Items[0].Name
+		gomega.Expect(backup).NotTo(gomega.BeEmpty())
+		backupName = backup
 
 		ginkgo.By(" check if the backup was available ")
 		err = cluster.WaitForBackupAvailable(f.Client, clusterName, backup, f.Timeouts.CommonTimeout)
@@ -285,6 +287,7 @@ var _ = SIGDescribe("[Serial]", func() {
 		framework.ExpectNoError(err)
 
 		clu = &clus.Items[0]
+		originalRegistries := clu.Status.Registries
 
 		clu.ContainerRuntime.Registries = criRegistries
 
@@ -298,12 +301,12 @@ var _ = SIGDescribe("[Serial]", func() {
 
 		ginkgo.By("delete registries")
 		for _, reg := range registries {
-			_ = f.Client.DeleteRegistry(ctx, reg.Name)
+			framework.ExpectNoError(f.Client.DeleteRegistry(ctx, reg.Name))
 		}
 
 		ginkgo.By("check whether the cluster registries is automatically removed after registries are deleted")
 		err = cluster.WaitForClusterCondition(f.Client, clu.Name, "delete cluster registries successful", f.Timeouts.CommonTimeout, func(clu *corev1.Cluster) (bool, error) {
-			return clu.Status.Registries == nil, nil
+			return len(clu.ContainerRuntime.Registries) == 0 && reflect.DeepEqual(clu.Status.Registries, originalRegistries), nil
 		}, true)
 		framework.ExpectNoError(err)
 	})
@@ -315,27 +318,15 @@ var _ = SIGDescribe("[Serial]", func() {
 		ginkgo.By("create aio cluster")
 		beforeEachCreateCluster(f, baseCluster)()
 
-		ginkgo.By("wait for cert init")
-		err := cluster.WaitForCertInit(f.Client, clusterName, f.Timeouts.CommonTimeout)
+		ctx := context.Background()
+		clusters, err := f.Client.DescribeCluster(ctx, clusterName)
 		framework.ExpectNoError(err)
-
-		ginkgo.By("get cert expiration time")
-		t, err := GetCertExpirationTime(f, clusterName)
-		framework.ExpectNoError(err)
-
-		framework.Logf("current cert expiration time: %v", t.Format(time.RFC3339))
-		ginkgo.By("update cert")
-		err = UpdateCert(f, clusterName)
-		framework.ExpectNoError(err)
-
-		ginkgo.By("wait for cert update")
-		err = cluster.WaitForCertUpdated(f.Client, clusterName, *t, f.Timeouts.CommonTimeout)
-		framework.ExpectNoError(err)
+		gomega.Expect(clusters.Items).To(gomega.HaveLen(1))
+		kube, config := ociKubernetesClient(ctx, f.Client, clusterName, f.Timeouts.CommonTimeout)
+		checkOCICertificates(ctx, f.Client, kube, config, &clusters.Items[0], nil, ociWorkload{}, nil)
 	})
 
-	// TODO: spoilt, need fix
-	ginkgo.It("[Slow] [AIO] [Storage] [Spoilt] should Install/Uninstall nfs addon", func() {
-	})
+	// NFS install and uninstall are covered by the OCI-NFS lifecycle spec.
 
 	ginkgo.It("[Slow] [HA] [Node] should Add/Remove worker node in aio cluster", func() {
 		clusterName = "e2e-aio-node"
@@ -421,27 +412,6 @@ var _ = SIGDescribe("[Serial]", func() {
 	})
 
 })
-
-func UpdateCert(f *framework.Framework, clusterName string) error {
-	_, err := f.Client.UpdateCert(context.TODO(), clusterName)
-	return err
-}
-
-func GetCertExpirationTime(f *framework.Framework, clusterName string) (*metav1.Time, error) {
-	describeCluster, err := f.Client.DescribeCluster(context.TODO(), clusterName)
-	if err != nil {
-		return nil, err
-	}
-	if len(describeCluster.Items) == 0 {
-		return nil, fmt.Errorf("unexpected problem, cluster %s not found", clusterName)
-	}
-	for _, certification := range describeCluster.Items[0].Status.Certifications {
-		if !strings.Contains(certification.Name, "ca") {
-			return &certification.ExpirationTime, nil
-		}
-	}
-	return nil, fmt.Errorf("unexpected problem, cluster %s ca expiration time not exist", clusterName)
-}
 
 func initPatchNode(operation clusteroperation.NodesPatchOperation, node string) *clusteroperation.PatchNodes {
 	return &clusteroperation.PatchNodes{

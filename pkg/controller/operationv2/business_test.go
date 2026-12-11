@@ -270,7 +270,8 @@ func TestBusinessReconcileRejectsMissingUpgradeVersion(t *testing.T) {
 }
 
 func TestBusinessReconcileRestoresUpgradeVersionWithoutReplayingPhase(t *testing.T) {
-	op := &operations.Operation{ObjectMeta: metav1.ObjectMeta{Name: "upgrade", UID: "upgrade", CreationTimestamp: metav1.NewTime(time.Unix(1, 0)), Labels: map[string]string{common.LabelUpgradeVersion: "v1.37.0"}}, Spec: operations.OperationSpec{Action: corev1.OperationUpgradeCluster, TargetRef: operations.ObjectReference{Name: "cluster", UID: "cluster"}}, Status: operations.OperationStatus{Phase: operations.OperationSucceeded}}
+	const plan = `{"kubernetesVersion":"v1.37.0"}`
+	op := &operations.Operation{ObjectMeta: metav1.ObjectMeta{Name: "upgrade", UID: "upgrade", Annotations: map[string]string{common.AnnotationUpgradePackagePlan: plan}, CreationTimestamp: metav1.NewTime(time.Unix(1, 0)), Labels: map[string]string{common.LabelUpgradeVersion: "v1.37.0"}}, Spec: operations.OperationSpec{Action: corev1.OperationUpgradeCluster, TargetRef: operations.ObjectReference{Name: "cluster", UID: "cluster"}}, Status: operations.OperationStatus{Phase: operations.OperationSucceeded}}
 	newer := &operations.Operation{ObjectMeta: metav1.ObjectMeta{Name: "newer", UID: "newer", CreationTimestamp: metav1.NewTime(time.Unix(2, 0))}, Spec: operations.OperationSpec{Action: corev1.OperationDeleteCluster, TargetRef: operations.ObjectReference{UID: "cluster"}}, Status: operations.OperationStatus{Phase: operations.OperationRunning}}
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	for _, item := range []*operations.Operation{op, newer} {
@@ -284,6 +285,9 @@ func TestBusinessReconcileRestoresUpgradeVersionWithoutReplayingPhase(t *testing
 	clusters.EXPECT().UpdateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *corev1.Cluster) (*corev1.Cluster, error) {
 		if got.KubernetesVersion != "v1.37.0" || got.Status.Phase != corev1.ClusterTerminating {
 			t.Fatalf("projection version=%q phase=%s", got.KubernetesVersion, got.Status.Phase)
+		}
+		if got.Status.PackagePlan == nil || string(got.Status.PackagePlan.Raw) != plan {
+			t.Fatalf("projection package plan = %v", got.Status.PackagePlan)
 		}
 		return got, nil
 	})

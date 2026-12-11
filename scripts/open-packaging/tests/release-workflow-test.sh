@@ -161,14 +161,15 @@ if name == "sudo":
     if args[:2] == ["kcctl", "clean"]:
         sys.exit(int(os.environ["CLEAN_EXIT"]))
     assert args[0] in ("cp", "rm", "chpasswd", "mkdir")
-if name == "docker":
-    if args[:2] == ["container", "ls"]:
-        print(os.environ["REGISTRY_ID"])
-        sys.exit(int(os.environ["REGISTRY_QUERY_EXIT"]))
-    assert args[:2] == ["rm", "--force"]
+if name == "ps":
+    assert args == ["-p", "43210", "-o", "args="]
+    print(os.environ["REGISTRY_PROCESS"])
+    sys.exit(int(os.environ["REGISTRY_QUERY_EXIT"]))
+if name == "record-kill":
+    assert args == ["43210"]
     sys.exit(int(os.environ["REGISTRY_REMOVE_EXIT"]))
 '''
-    for name in ("ip", "sudo", "docker"):
+    for name in ("ip", "sudo", "ps", "record-kill"):
         tool = dest / name
         tool.write_text(recording_tool)
         tool.chmod(0o755)
@@ -176,7 +177,7 @@ if name == "docker":
                ROUTES="[]", ROUTE_EXIT="0", DEPLOY_EXIT="0", HAS_CONFIG="0", CLEAN_EXIT="0",
                SSHD_CONFIG="passwordauthentication yes\npermitrootlogin yes\n",
                SSH_RESTART_EXIT="0", SSHD_EFFECTIVE_EXIT="0",
-               REGISTRY_ID="", REGISTRY_QUERY_EXIT="0", REGISTRY_REMOVE_EXIT="0")
+               RUNNER_TEMP=str(dest), REGISTRY_PROCESS="", REGISTRY_QUERY_EXIT="0", REGISTRY_REMOVE_EXIT="0")
 
     def run_aio_step(command, **settings):
         log.write_text("")
@@ -215,12 +216,22 @@ if name == "docker":
         result, commands = run_aio_step(aio_clean["run"], HAS_CONFIG=has_config, CLEAN_EXIT=clean_exit)
         assert (result.returncode == 0) == (has_config == "0" or clean_exit == "0"), result.stderr
         assert any(command[:3] == ["sudo", "kcctl", "clean"] for command in commands) == (has_config == "1")
-    for registry_id, query_exit, remove_exit in (("", "0", "0"), ("fixture-registry", "0", "0"),
-                                                ("fixture-registry", "1", "0"), ("fixture-registry", "0", "1")):
-        result, commands = run_aio_step(aio_registry_clean["run"], REGISTRY_ID=registry_id,
+    registry_pid = dest / "kc-registry.pid"
+    registry_process = str(dest / "kc-e2e-registry")
+    registry_cleanup = 'kill() { record-kill "$@"; }\n' + aio_registry_clean["run"]
+    for pid, process, query_exit, remove_exit, expect_kill in (
+        ("", registry_process, "0", "0", False),
+        ("43210", registry_process, "0", "0", True),
+        ("43210", "unrelated process", "0", "0", False),
+        ("43210", "", "1", "0", False),
+        ("43210", registry_process, "0", "1", True),
+    ):
+        registry_pid.write_text(pid)
+        result, commands = run_aio_step(registry_cleanup, REGISTRY_PROCESS=process,
                                         REGISTRY_QUERY_EXIT=query_exit, REGISTRY_REMOVE_EXIT=remove_exit)
-        assert (result.returncode == 0) == (query_exit == "0" and (not registry_id or remove_exit == "0")), result.stderr
-        assert any(command[:3] == ["docker", "rm", "--force"] for command in commands) == (bool(registry_id) and query_exit == "0")
+        assert (result.returncode == 0) == (not expect_kill or remove_exit == "0"), result.stderr
+        assert any(command[0] == "record-kill" for command in commands) == expect_kill
+
 with tempfile.TemporaryDirectory() as tmp:
     checkout = Path(tmp)
     inventory = checkout / "pkg/delivery/releasemanifest/embedded"

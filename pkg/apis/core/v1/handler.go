@@ -2314,6 +2314,7 @@ func (h *handler) UpgradeCluster(request *restful.Request, response *restful.Res
 		return
 	}
 
+	installedPackagePlan := clu.Status.PackagePlan
 	upgradeCtx := component.WithExtraMetadata(request.Request.Context(), *extraMeta)
 	upgradeCtx, err = h.withResolvedArtifactPlan(upgradeCtx, extraMeta, clu, v1.ActionUpgrade)
 	if err != nil {
@@ -2360,6 +2361,9 @@ func (h *handler) UpgradeCluster(request *restful.Request, response *restful.Res
 			restplus.HandleInternalError(response, request, err)
 			return
 		}
+		// The operation owns the target plan until it successfully upgrades the
+		// cluster. Keep the installed plan available during failures and resets.
+		clu.Status.PackagePlan = installedPackagePlan
 		clu.Status.Phase = v1.ClusterUpgrading
 		if _, err = h.clusterOperator.UpdateCluster(request.Request.Context(), clu); err != nil {
 			restplus.HandleInternalError(response, request, err)

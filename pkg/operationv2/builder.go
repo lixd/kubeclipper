@@ -161,7 +161,7 @@ func newOperation(
 	timeout time.Duration,
 	steps []operations.OperationStep,
 ) *operations.Operation {
-	return &operations.Operation{
+	op := &operations.Operation{
 		TypeMeta:   metav1.TypeMeta{APIVersion: operations.SchemeGroupVersion.String(), Kind: operations.KindOperation},
 		ObjectMeta: metav1.ObjectMeta{Name: plan.Name, Labels: labels},
 		Spec: operations.OperationSpec{
@@ -171,4 +171,8 @@ func newOperation(
 		},
 		Status: operations.OperationStatus{Phase: operations.OperationPending},
 	}
+	if op.Spec.Action == corev1.OperationUpgradeCluster && cluster.Status.PackagePlan != nil {
+		op.Annotations = map[string]string{common.AnnotationUpgradePackagePlan: string(cluster.Status.PackagePlan.Raw)}
+	}
+	return op
 }

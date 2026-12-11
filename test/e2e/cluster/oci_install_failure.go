@@ -124,10 +124,18 @@ func checkOCIInstallDiagnostics(ctx context.Context, client *kc.Client, target *
 	Expect(log.Content).To(MatchRegexp(keyError))
 
 	ginkgo.By("[5-02] Comparing kcctl operation list, describe and logs with the API evidence")
-	var listed operations.Operation
+	// The CLI prints one object for a single result and an envelope otherwise.
+	var listed struct {
+		operations.Operation
+		Items []operations.Operation `json:"items"`
+	}
 	Expect(json.Unmarshal([]byte(runOCICommand(ctx, "operation", "list", "--cluster", target.Name, "--output=json")), &listed)).To(Succeed())
-	Expect(listed.UID).To(Equal(op.UID))
-	Expect(listed.Status.Phase).To(Equal(operations.OperationFailed))
+	if listed.UID != "" {
+		listed.Items = []operations.Operation{listed.Operation}
+	}
+	index := slices.IndexFunc(listed.Items, func(item operations.Operation) bool { return item.UID == op.UID })
+	Expect(index).To(BeNumerically(">=", 0), "kcctl list must include the failed operation")
+	Expect(listed.Items[index].Status.Phase).To(Equal(operations.OperationFailed))
 	detail := runOCICommand(ctx, "operation", "describe", op.Name)
 	Expect(detail).To(ContainSubstring(initStepID))
 	Expect(detail).To(ContainSubstring(fmt.Sprintf("Failed %s (%s)", master.Name, master.UID)))
