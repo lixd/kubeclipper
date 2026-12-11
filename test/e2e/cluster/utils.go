@@ -23,7 +23,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo"
@@ -236,11 +239,17 @@ func beforeEachCheckNodeEnough(f *framework.Framework, min int) []string {
 		LabelSelector: "!kubeclipper.io/nodeRole",
 	})
 	framework.ExpectNoError(err)
-	framework.ExpectEqual(len(nodes.Items) >= min, true, fmt.Sprintf("node count must more than %d", min))
 	var ids []string
 	for _, node := range nodes.Items {
 		ids = append(ids, node.Name)
 	}
+	if assigned := strings.Fields(os.Getenv("KC_E2E_LEGACY_NODES")); len(assigned) != 0 {
+		for _, id := range assigned {
+			framework.ExpectEqual(slices.Contains(ids, id), true, fmt.Sprintf("assigned Agent %s is unavailable", id))
+		}
+		ids = assigned
+	}
+	framework.ExpectEqual(len(ids) >= min, true, fmt.Sprintf("at least %d available Agents are required", min))
 	return ids
 }
 
