@@ -5,6 +5,11 @@ set -euo pipefail
 KC_RESOURCE_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$KC_RESOURCE_COMMON_DIR/../../.." && pwd)"
 
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
 # Mirror the bootstrap packaging flow: publish from a git checkout records
 # the checked-out commit as the package source revision unless the caller
 # pinned one explicitly.
@@ -14,11 +19,6 @@ if [[ -z "${KC_SOURCE_REVISION:-}" ]]; then
   fi
   export KC_SOURCE_REVISION
 fi
-
-die() {
-  echo "error: $*" >&2
-  exit 1
-}
 
 need_value() {
   [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value"
