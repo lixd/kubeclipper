@@ -2,8 +2,10 @@ package operationv2
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -105,6 +107,34 @@ func admissionFixture(t *testing.T) (*corev1.Backup, *admissionStorage) {
 		t.Fatal(err)
 	}
 	return b, &admissionStorage{cluster: &corev1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", UID: "cluster-uid", ResourceVersion: "1"}, Status: corev1.ClusterStatus{Phase: corev1.ClusterRunning}}, ops: map[string]*operations.Operation{}}
+}
+
+func TestBackupAdmissionRecoversLongBackupName(t *testing.T) {
+	backup, store := admissionFixture(t)
+	backup.Name = strings.Repeat("a", 70)
+	var legacyPlan operations.Operation
+	if err := json.Unmarshal([]byte(backup.Annotations[BackupPlanAnnotation]), &legacyPlan); err != nil {
+		t.Fatal(err)
+	}
+	legacyPlan.Labels[common.LabelBackupName] = backup.Name
+	data, err := json.Marshal(&legacyPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup.Annotations[BackupPlanAnnotation] = string(data)
+
+	for range 2 {
+		op, err := EnsureBackupOperation(context.Background(), backup, store, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op.Annotations[backupNameAnnotation] != backup.Name || op.Labels[common.LabelBackupName] != "" {
+			t.Fatalf("backup name wasn't stored in a valid operation: %v %v", op.Labels, op.Annotations)
+		}
+	}
+	if store.creates != 1 {
+		t.Fatalf("created %d operations for one admitted snapshot", store.creates)
+	}
 }
 
 func TestBackupAdmissionRestartAtEachWriteBoundary(t *testing.T) {

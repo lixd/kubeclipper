@@ -7,6 +7,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	labelvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
@@ -19,7 +20,29 @@ const (
 	BackupPlanAnnotation    = "kubeclipper.io/backup-operation-plan"
 	BackupRequestAnnotation = "kubeclipper.io/backup-request-digest"
 	BackupOwnerAnnotation   = "kubeclipper.io/backup-owner-uid"
+	backupNameAnnotation    = "kubeclipper.io/backup-name"
 )
+
+// Keep short backup names selectable by their existing label. A generated
+// backup name can exceed the label value limit.
+func normalizeBackupReference(op *operations.Operation) {
+	name := op.Labels[common.LabelBackupName]
+	if len(name) <= labelvalidation.LabelValueMaxLength {
+		return
+	}
+	if op.Annotations == nil {
+		op.Annotations = make(map[string]string)
+	}
+	op.Annotations[backupNameAnnotation] = name
+	delete(op.Labels, common.LabelBackupName)
+}
+
+func backupReference(op *operations.Operation) string {
+	if name := op.Annotations[backupNameAnnotation]; name != "" {
+		return name
+	}
+	return op.Labels[common.LabelBackupName]
+}
 
 type BackupClusters interface {
 	GetClusterEx(context.Context, string, string) (*corev1.Cluster, error)
@@ -58,9 +81,10 @@ func admittedBackupPlan(b *corev1.Backup) (*operations.Operation, error) {
 	}
 	if b.UID == "" || plan.Name != b.Labels[common.LabelOperationName] ||
 		plan.Spec.Action != corev1.OperationBackupCluster || plan.Spec.TargetRef.Name != b.Labels[common.LabelClusterName] ||
-		plan.Labels[common.LabelBackupName] != b.Name {
+		backupReference(&plan) != b.Name {
 		return nil, fmt.Errorf("backup %q has inconsistent admission identity", b.Name)
 	}
+	normalizeBackupReference(&plan)
 	if errs := validation.ValidateOperation(&plan); len(errs) > 0 {
 		return nil, errs.ToAggregate()
 	}
@@ -83,7 +107,7 @@ func findAdmittedBackupOperation(ctx context.Context, store BackupOperations, pl
 			continue
 		}
 		if op.Spec.TargetRef != plan.Spec.TargetRef || op.Spec.Action != plan.Spec.Action ||
-			op.Labels[common.LabelBackupName] != plan.Labels[common.LabelBackupName] ||
+			backupReference(op) != backupReference(plan) ||
 			op.Annotations[BackupOwnerAnnotation] != plan.Annotations[BackupOwnerAnnotation] {
 			return nil, fmt.Errorf("operation %q belongs to another backup", plan.Name)
 		}

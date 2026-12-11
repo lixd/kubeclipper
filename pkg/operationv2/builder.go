@@ -64,7 +64,9 @@ func FromCoreOperation(
 	}
 	labels := make(map[string]string, len(plan.Labels))
 	maps.Copy(labels, plan.Labels)
-	return newOperation(plan, cluster, labels, timeout, steps), nil
+	op := newOperation(plan, cluster, labels, timeout, steps)
+	normalizeBackupReference(op)
+	return op, nil
 }
 
 func validateConversionInputs(plan *corev1.Operation, cluster *corev1.Cluster) error {
