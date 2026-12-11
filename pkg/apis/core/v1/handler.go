@@ -2692,6 +2692,12 @@ func (h *handler) SSHToNode(request *restful.Request, response *restful.Response
 	}
 	defer wsConn.Close()
 
+	closeWithReason := func(code int, reason string) {
+		message := websocket.FormatCloseMessage(code, reason)
+		if err := wsConn.WriteControl(websocket.CloseMessage, message, time.Now().Add(time.Second)); err != nil {
+			logger.Debugf("write SSH terminal close frame: %v", err)
+		}
+	}
 	err = wsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	if err != nil {
 		logger.Errorf("%s", err)
@@ -2703,54 +2709,54 @@ func (h *handler) SSHToNode(request *restful.Request, response *restful.Response
 
 	node, err := h.clusterOperator.GetNodeEx(request.Request.Context(), nodeName, "0")
 	if err != nil {
-		_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+		closeWithReason(4000, "BadRequest: parameter error")
 		return
 	}
 	credential, err := decodeMsgToSSH(msg)
 	if err != nil {
-		_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+		closeWithReason(4000, "BadRequest: parameter error")
 		return
 	}
 	setting, err = h.platformOperator.GetPlatformSetting(request.Request.Context())
 	if err != nil {
-		_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+		closeWithReason(4000, "BadRequest: parameter error")
 		return
 	}
 	if setting == nil {
-		_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+		closeWithReason(4000, "BadRequest: parameter error")
 		return
 	}
 	if setting.Terminal.PrivateKey != "" {
 		priKey, err = base64.StdEncoding.DecodeString(setting.Terminal.PrivateKey)
 		if err != nil {
-			_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+			closeWithReason(4000, "BadRequest: parameter error")
 			return
 		}
 	} else {
-		_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+		closeWithReason(4000, "BadRequest: parameter error")
 		return
 	}
 
 	credential.Username, err = certs.RsaDecrypt(credential.Username, priKey)
 	if err != nil {
-		_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+		closeWithReason(4000, "BadRequest: parameter error")
 		return
 	}
 	credential.Password, err = certs.RsaDecrypt(credential.Password, priKey)
 	if err != nil {
-		_ = wsConn.CloseHandler()(4000, "BadRequest: parameter error")
+		closeWithReason(4000, "BadRequest: parameter error")
 		return
 	}
 	sshClient, err := sshutils.NewSSHClient(string(credential.Username), string(credential.Password), node.Status.Ipv4DefaultIP, credential.Port)
 	if err != nil {
-		_ = wsConn.CloseHandler()(4001, "username or password incorrect")
+		closeWithReason(4001, "username or password incorrect")
 		return
 	}
 	defer sshClient.Close()
 
 	sshConn, err := sshutils.NewLoginSSHWSSession(cols, rows, sshClient, wsConn)
 	if err != nil {
-		_ = wsConn.CloseHandler()(4002, "ssh connection failed")
+		closeWithReason(4002, "ssh connection failed")
 		return
 	}
 	defer sshConn.Close()
