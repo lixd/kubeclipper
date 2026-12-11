@@ -392,6 +392,12 @@ func checkOCIWorkerLifecycle(ctx context.Context, client *kc.Client, k8s *kubern
 }
 
 func checkOCICertificates(ctx context.Context, client *kc.Client, k8s *kubernetes.Clientset, config *rest.Config, target *corev1.Cluster, nodes map[string]corev1.Node, probe ociWorkload, _ func(func())) {
+	renewOCICertificate(ctx, client, config, target)
+	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version, true)
+	probe.check(ctx, k8s, config, "before")
+}
+
+func renewOCICertificate(ctx context.Context, client *kc.Client, config *rest.Config, target *corev1.Cluster) {
 	endpoint, err := url.Parse(config.Host)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(endpoint.Scheme).To(Equal("https"))
@@ -400,10 +406,11 @@ func checkOCICertificates(ctx context.Context, client *kc.Client, k8s *kubernete
 		port = "443"
 	}
 	address := net.JoinHostPort(endpoint.Hostname(), port)
-	caFile := os.Getenv("KC_E2E_CONTROL_PLANE_CA_FILE")
-	Expect(caFile).NotTo(BeEmpty(), "set KC_E2E_CONTROL_PLANE_CA_FILE to the test control plane's public CA file")
-	ca, err := os.ReadFile(caFile)
-	Expect(err).NotTo(HaveOccurred())
+	ca := config.CAData
+	if caFile := os.Getenv("KC_E2E_CONTROL_PLANE_CA_FILE"); caFile != "" {
+		ca, err = os.ReadFile(caFile)
+		Expect(err).NotTo(HaveOccurred())
+	}
 	roots := x509.NewCertPool()
 	Expect(roots.AppendCertsFromPEM(ca)).To(BeTrue(), "the control plane CA must contain a PEM certificate")
 	dialer := tls.Dialer{
@@ -442,6 +449,4 @@ func checkOCICertificates(ctx context.Context, client *kc.Client, k8s *kubernete
 		fmt.Fprintf(ginkgo.GinkgoWriter, "verified new leaf with the original CA: expiration %s -> %s\n", before.NotAfter.UTC(), after.NotAfter.UTC())
 		return nil
 	}, timeout.CommonTimeout, 2*time.Second).Should(Succeed())
-	checkOCINodes(ctx, k8s, nodes, target.Masters.GetNodeIDs(), target.KubernetesVersion, target.ContainerRuntime.Version, true)
-	probe.check(ctx, k8s, config, "before")
 }

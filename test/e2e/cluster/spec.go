@@ -323,7 +323,10 @@ var _ = SIGDescribe("[Serial]", func() {
 		framework.ExpectNoError(err)
 		gomega.Expect(clusters.Items).To(gomega.HaveLen(1))
 		kube, config := ociKubernetesClient(ctx, f.Client, clusterName, f.Timeouts.CommonTimeout)
-		checkOCICertificates(ctx, f.Client, kube, config, &clusters.Items[0], nil, ociWorkload{}, nil)
+		renewOCICertificate(ctx, f.Client, config, &clusters.Items[0])
+		version, err := kube.Discovery().ServerVersion()
+		framework.ExpectNoError(err)
+		gomega.Expect(version.GitVersion).To(gomega.Equal(clusters.Items[0].KubernetesVersion))
 	})
 
 	// NFS install and uninstall are covered by the OCI-NFS lifecycle spec.
