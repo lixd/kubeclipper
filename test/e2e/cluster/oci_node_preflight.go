@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -81,8 +82,14 @@ func assertOCIAdmissionRejection(ctx context.Context, client *kc.Client, request
 	Expect(node.Checks[index].Status).To(Equal(corev1.PreflightFailed))
 	Expect(node.Checks[index].Reason).To(ContainSubstring(reason))
 	_, err = client.CreateClusterWithPreflightWarnings(ctx, request, true)
-	Expect(apierror.CodeForError(err)).To(Equal(int32(http.StatusUnprocessableEntity)))
-	Expect(err.Error()).To(ContainSubstring(agent.Name))
+	var rejected *kc.ClusterPreflightError
+	Expect(errors.As(err, &rejected)).To(BeTrue(), "expected the server's structured rejection, got %v", err)
+	Expect(rejected.StatusError.Code).To(Equal(int32(http.StatusUnprocessableEntity)))
+	Expect(rejected.Report.Status).To(Equal(corev1.PreflightFailed))
+	Expect(rejected.Report.Nodes).To(HaveLen(1))
+	Expect(rejected.Report.Nodes[0].ID).To(Equal(agent.Name))
+	Expect(rejected.Report.Nodes[0].Checks).To(ContainElement(node.Checks[index]))
+	Expect(rejected.Error()).To(ContainSubstring(agent.Name))
 	_, err = client.DescribeCluster(ctx, request.Name)
 	Expect(apierror.IsNotFound(err)).To(BeTrue())
 	operations, err := client.ListOperations(ctx, kc.OperationListOptions{LabelSelector: common.LabelClusterName + "=" + request.Name})
