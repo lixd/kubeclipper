@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,22 +13,88 @@ import (
 	. "github.com/onsi/gomega"
 
 	agentoperation "github.com/kubeclipper/kubeclipper/pkg/agent/operationv2"
+	apierror "github.com/kubeclipper/kubeclipper/pkg/errors"
+	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	operations "github.com/kubeclipper/kubeclipper/pkg/scheme/operations/v1alpha1"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/kc"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/preflight"
 )
 
-func verifyOCINodePreflight(ctx context.Context, client *kc.Client, request *corev1.Cluster,
+func verifyOCIAdmissionPreflight(ctx context.Context, client *kc.Client, request *corev1.Cluster,
+	agent corev1.Node, host string) {
+	Expect(runOCIHostCommand(ctx, host, "hostname")).To(Equal(agent.Status.NodeInfo.Hostname))
+	Expect(request.Name).To(MatchRegexp(`^oci-e2e-[a-f0-9-]+$`))
+	baseline, err := client.PreflightCluster(ctx, request)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(baseline.Preflight).NotTo(BeNil())
+	Expect(baseline.Preflight.AllowsCreate(true)).To(BeTrue(), "use a healthy idle test host")
+
+	ginkgo.By("Rejecting a real install before admission when the configured etcd volume is too small")
+	mount := "/var/tmp/" + request.Name + "-etcd"
+	request.Etcd.DataDir = mount
+	func() {
+		unmount := "if mountpoint -q " + mount + "; then umount -- " + mount + "; fi; if test -d " + mount + "; then rmdir -- " + mount + "; fi"
+		runOCIHostCommand(ctx, host, "sudo -n mkdir -- "+mount)
+		defer runOCIHostCommand(context.Background(), host, "sudo -n /bin/sh -c '"+unmount+"'")
+		timer := request.Name + "-disk-restore"
+		runOCIHostCommand(ctx, host, "sudo -n systemd-run --quiet --unit="+timer+" --on-active=3m /bin/sh -c '"+unmount+"'")
+		defer runOCIHostCommand(context.Background(), host, "sudo -n systemctl stop "+timer+".timer")
+		runOCIHostCommand(ctx, host, "sudo -n mount -t tmpfs -o size=32m tmpfs "+mount+" && mountpoint -q "+mount)
+		assertOCIAdmissionRejection(ctx, client, request, agent, "disk", mount, "disk")
+	}()
+	runOCIHostCommand(ctx, host, "test ! -e "+mount)
+
+	ginkgo.By("Rejecting a real install before admission when the API port is in use")
+	func() {
+		unit := request.Name + "-port"
+		const bind = "import socket,time; s=socket.socket(); s.bind(('0.0.0.0',6443)); s.listen(); time.sleep(180)"
+		Expect(runOCIHostCommand(ctx, host, `ss -Hln 'sport = :6443'`)).To(BeEmpty())
+		runOCIHostCommand(ctx, host, fmt.Sprintf("sudo -n systemd-run --quiet --unit=%s --property=RuntimeMaxSec=180s /usr/bin/python3 -c %q", unit, bind))
+		defer runOCIHostCommand(context.Background(), host, "sudo -n systemctl stop "+unit)
+		Eventually(func() string {
+			return runOCIHostCommand(ctx, host, `sudo -n ss -Hltnp 'sport = :6443'`)
+		}, 15*time.Second, time.Second).Should(ContainSubstring("python3"))
+		assertOCIAdmissionRejection(ctx, client, request, agent, "ports", "", "6443")
+	}()
+	Expect(runOCIHostCommand(ctx, host, `ss -Hln 'sport = :6443'`)).To(BeEmpty())
+
+	ginkgo.By("Submitting a new installation once the node passes admission")
+	_, err = client.CreateClusterWithPreflightWarnings(ctx, request, true)
+	Expect(err).NotTo(HaveOccurred())
+}
+
+func assertOCIAdmissionRejection(ctx context.Context, client *kc.Client, request *corev1.Cluster,
+	agent corev1.Node, checkName, path, reason string) {
+	preview, err := client.PreflightCluster(ctx, request)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(preview.Preflight).NotTo(BeNil())
+	Expect(preview.Preflight.Status).To(Equal(corev1.PreflightFailed))
+	Expect(preview.Preflight.Nodes).To(HaveLen(1))
+	node := preview.Preflight.Nodes[0]
+	Expect(node.ID).To(Equal(agent.Name))
+	Expect(node.IP).To(Equal(agent.Status.Ipv4DefaultIP))
+	index := slices.IndexFunc(node.Checks, func(check corev1.PreflightCheck) bool {
+		return check.Name == checkName && check.Path == path
+	})
+	Expect(index).To(BeNumerically(">=", 0), "expected a %s check for %q", checkName, path)
+	Expect(node.Checks[index].Status).To(Equal(corev1.PreflightFailed))
+	Expect(node.Checks[index].Reason).To(ContainSubstring(reason))
+	_, err = client.CreateClusterWithPreflightWarnings(ctx, request, true)
+	Expect(apierror.CodeForError(err)).To(Equal(int32(http.StatusUnprocessableEntity)))
+	Expect(err.Error()).To(ContainSubstring(agent.Name))
+	_, err = client.DescribeCluster(ctx, request.Name)
+	Expect(apierror.IsNotFound(err)).To(BeTrue())
+	operations, err := client.ListOperations(ctx, kc.OperationListOptions{LabelSelector: common.LabelClusterName + "=" + request.Name})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(operations.Items).To(BeEmpty())
+}
+
+func verifyOCIRuntimeReadiness(ctx context.Context, client *kc.Client, request *corev1.Cluster,
 	agent corev1.Node, host string, installTimeout time.Duration) *operations.Operation {
 	hostname := runOCIHostCommand(ctx, host, "hostname")
 	Expect(hostname).To(Equal(agent.Status.NodeInfo.Hostname))
 	Expect(hostname).To(MatchRegexp(`^[a-z0-9][a-z0-9.-]*$`))
-	Expect(request.Name).To(MatchRegexp(`^oci-e2e-[a-f0-9-]+$`))
-	// A small, dedicated mount triggers the real free-space check without filling a disk.
-	const readiness = "nodeReadinessPrecheck"
-	mount := "/var/tmp/" + request.Name + "-etcd"
-	request.Etcd.DataDir = mount
 	services := strings.Fields(runOCIHostCommand(ctx, host, `for name in chrony chronyd ntp ntpd systemd-timesyncd; do
   if systemctl is-active --quiet "$name"; then systemctl show -p Id --value "$name"; fi
 done | sort -u`))
@@ -35,31 +103,10 @@ done | sort -u`))
 		Expect(service).To(MatchRegexp(`^(chrony|chronyd|ntp|ntpd|systemd-timesyncd)\.service$`))
 	}
 	serviceArgs := strings.Join(services, " ")
-	// These actions are only run after checking this is the assigned, idle test VM.
-	ginkgo.By("Submitting a real install while the configured etcd path has insufficient free space")
-	unmount := "if mountpoint -q " + mount + "; then umount -- " + mount + "; fi; if test -d " + mount + "; then rmdir -- " + mount + "; fi"
-	var installed *corev1.Cluster
+	const readiness = "nodeReadinessPrecheck"
 	var failed *operations.Operation
-	func() {
-		runOCIHostCommand(ctx, host, "sudo -n mkdir -- "+mount)
-		defer runOCIHostCommand(context.Background(), host, "sudo -n /bin/sh -c '"+unmount+"'")
-		runOCIHostCommand(ctx, host, "sudo -n systemd-run --quiet --unit="+request.Name+"-disk-restore --on-active=3m /bin/sh -c '"+unmount+"'")
-		defer runOCIHostCommand(context.Background(), host, "sudo -n systemctl stop "+request.Name+"-disk-restore.timer")
-		runOCIHostCommand(ctx, host, "sudo -n mount -t tmpfs -o size=32m tmpfs "+mount+" && mountpoint -q "+mount)
-		_, err := client.CreateCluster(ctx, request)
-		Expect(err).NotTo(HaveOccurred(), "failure must be recorded after admission")
-		result, err := client.DescribeCluster(ctx, request.Name)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.Items).To(HaveLen(1))
-		installed = &result.Items[0]
-		Expect(installed.Etcd.DataDir).To(Equal(request.Etcd.DataDir))
-		failed = waitForOCIOperationTerminal(ctx, client, installed.UID, corev1.OperationCreateCluster, "", 2*time.Minute)
-		assertOCIPreflightFailure(ctx, client, failed, agent, readiness, "insufficient disk space for "+request.Etcd.DataDir)
-	}()
-	runOCIHostCommand(ctx, host, "test ! -e "+mount)
-
-	ginkgo.By("Disabling the real time service on the test VM and observing the next retry fail")
-	previous := failed
+	var installed corev1.Cluster
+	ginkgo.By("Disabling time synchronization on the dedicated fixture and observing a real task failure")
 	func() {
 		runOCIHostCommand(ctx, host, "sudo -n systemd-run --quiet --on-active=3m /bin/systemctl start "+serviceArgs)
 		defer runOCIHostCommand(context.Background(), host, "sudo -n systemctl start "+serviceArgs)
@@ -67,7 +114,11 @@ done | sort -u`))
 		for _, service := range services {
 			runOCIHostCommand(ctx, host, "! systemctl is-active --quiet "+service)
 		}
-		failed = retryOCINodePreflight(ctx, client, previous, 2*time.Minute)
+		created, err := client.CreateClusterWithPreflightWarnings(ctx, request, true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(created.Items).To(HaveLen(1))
+		installed = created.Items[0]
+		failed = waitForOCIOperationTerminal(ctx, client, installed.UID, corev1.OperationCreateCluster, "", 2*time.Minute)
 		assertOCIPreflightFailure(ctx, client, failed, agent, readiness, "no supported time synchronization service is running")
 	}()
 	for _, service := range services {
@@ -75,34 +126,17 @@ done | sort -u`))
 	}
 	waitForOCIPreflightTimeSync(ctx, host)
 
-	ginkgo.By("Rejecting an invalid kernel hostname on the same Agent")
-	previous = failed
+	ginkgo.By("Retrying with an invalid kernel hostname on the same Agent")
 	func() {
 		runOCIHostCommand(ctx, host, "sudo -n systemd-run --quiet --on-active=3m /bin/hostname "+hostname)
 		defer runOCIHostCommand(context.Background(), host, "sudo -n hostname "+hostname)
 		runOCIHostCommand(ctx, host, `sudo -n /usr/bin/python3 -c 'import socket; socket.sethostname("kc_e2e_invalid")' && test "$(hostname)" = kc_e2e_invalid`)
-		failed = retryOCINodePreflight(ctx, client, previous, 2*time.Minute)
+		failed = retryOCINodePreflight(ctx, client, failed, 2*time.Minute)
 		assertOCIPreflightFailure(ctx, client, failed, agent, readiness, "invalid Kubernetes node hostname: kc_e2e_invalid")
 	}()
 	Expect(runOCIHostCommand(ctx, host, "hostname")).To(Equal(hostname))
 
-	ginkgo.By("Allowing node readiness to pass, then observing kubeadm reject the occupied API port")
-	unit := request.Name + "-port"
-	previous = failed
-	func() {
-		const bind = "import socket,time; s=socket.socket(); s.bind(('0.0.0.0',6443)); s.listen(); time.sleep(86400)"
-		Expect(runOCIHostCommand(ctx, host, `ss -Hln 'sport = :6443'`)).To(BeEmpty())
-		runOCIHostCommand(ctx, host, fmt.Sprintf("sudo -n systemd-run --quiet --unit=%s --property=RuntimeMaxSec=%ds /usr/bin/python3 -c %q", unit, int((installTimeout+time.Minute).Seconds()), bind))
-		defer runOCIHostCommand(context.Background(), host, "sudo -n systemctl stop "+unit)
-		Eventually(func() string {
-			return runOCIHostCommand(ctx, host, `sudo -n ss -Hltnp 'sport = :6443'`)
-		}, 15*time.Second, time.Second).Should(ContainSubstring("python3"))
-		failed = retryOCINodePreflight(ctx, client, previous, installTimeout)
-		assertOCIPreflightFailure(ctx, client, failed, agent, "initControlPlane", "Port-6443")
-	}()
-	Expect(runOCIHostCommand(ctx, host, `ss -Hln 'sport = :6443'`)).To(BeEmpty())
-
-	ginkgo.By("Retrying after repair and checking that the same Operation succeeds")
+	ginkgo.By("Retrying the same Operation after repairing the Agent")
 	completed := retryOCINodePreflight(ctx, client, failed, installTimeout)
 	Expect(completed.Status.Phase).To(Equal(operations.OperationSucceeded))
 	expectSameOCIOperationPlan(completed, failed)

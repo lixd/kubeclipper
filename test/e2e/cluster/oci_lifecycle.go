@@ -62,7 +62,8 @@ var (
 	_ = registerOCILifecycle("[OCI-ProxyIPTables]", "[2.1-08] routes ClusterIP traffic across nodes using iptables", checkOCIProxyMode)
 	_ = registerOCILifecycle("[OCI-InstallCancellation]", "[5-06] cancels an in-flight installation before control-plane initialization", nil)
 	_ = registerOCILifecycle("[OCI-InstallFailureCleanup]", "[2.1-30, 2.4-02, 5-07] retries and deletes a failed installation and rebuilds on the same Agent", nil)
-	_ = registerOCILifecycle("[OCI-NodePreflight]", "[2.1-29] locates disk, time, hostname and port failures then retries the original install", nil)
+	_ = registerOCILifecycle("[OCI-NodePreflight]", "[2.1-29] rejects occupied ports and insufficient disk before admission and installs after repair", nil)
+	_ = registerOCILifecycle("[OCI-NodeRuntimeReadiness]", "[2.1-29] retries the same installed operation after correcting time synchronization and hostname errors", nil)
 	_ = registerOCILifecycle("[OCI-InstallDiagnostics]", "[5-02] identifies the failed control-plane Task and successful Worker Tasks in the API and kcctl", nil)
 	_ = registerOCILifecycle("[OCI-DeleteDuringSync]", "[2.4-01] deletes and rebuilds on the same Agent while kubeconfig sync is in flight", nil)
 	_ = registerOCILifecycle("[OCI-DeleteRetry]", "[2.4-03] retries a timed-out deletion and rebuilds on the released Agent", nil)
@@ -160,8 +161,11 @@ func describeOCILifecycle(label, description, calicoMode string, scenario ociSce
 			Expect(os.Getenv("KC_E2E_DELETE_SYNC_MASTER_SSH")).NotTo(BeEmpty(), "assign the fixture Master SSH destination")
 		}
 		preflightHost := ""
-		if label == "[OCI-NodePreflight]" {
-			Expect(os.Getenv("KC_E2E_DISPOSABLE_NODE")).To(Equal("1"), "port, hostname and time faults require a disposable VM")
+		runtimeReadiness := label == "[OCI-NodeRuntimeReadiness]"
+		if label == "[OCI-NodePreflight]" || runtimeReadiness {
+			if runtimeReadiness {
+				Expect(os.Getenv("KC_E2E_DISPOSABLE_NODE")).To(Equal("1"), "hostname and time faults require a disposable host")
+			}
 			Expect(masterIDs).To(HaveLen(1))
 			Expect(workerIDs).To(BeEmpty())
 			preflightHost = os.Getenv("KC_E2E_PREFLIGHT_NODE_SSH")
@@ -370,8 +374,10 @@ func describeOCILifecycle(label, description, calicoMode string, scenario ociSce
 				request.CNI.Calico.IPv4AutoDetection = ipDetection
 			}
 			SetClusterNodes(masterIDs, workerIDs)(request)
-			if preflightHost != "" {
-				install = verifyOCINodePreflight(ctx, f.Client, request, nodes[masterIDs[0]], preflightHost, timeout.ClusterInstall)
+			if runtimeReadiness {
+				install = verifyOCIRuntimeReadiness(ctx, f.Client, request, nodes[masterIDs[0]], preflightHost, timeout.ClusterInstall)
+			} else if preflightHost != "" {
+				verifyOCIAdmissionPreflight(ctx, f.Client, request, nodes[masterIDs[0]], preflightHost)
 			} else {
 				_, err = f.Client.CreateCluster(ctx, request)
 				Expect(err).NotTo(HaveOccurred())
@@ -505,7 +511,7 @@ func describeOCILifecycle(label, description, calicoMode string, scenario ociSce
 			deletion = deleteOCICluster(ctx, f.Client, &target, timeout.ClusterDelete, afterSubmit)
 		}
 		Expect(cluster.WaitForClusterNotFound(f.Client, name, timeout.ClusterDelete)).To(Succeed())
-		if preflightHost != "" {
+		if preflightHost != "" && !runtimeReadiness {
 			Expect(target.Etcd.DataDir).To(Equal("/var/tmp/" + name + "-etcd"))
 			runOCIHostCommand(ctx, preflightHost, "test ! -e "+target.Etcd.DataDir)
 		}
