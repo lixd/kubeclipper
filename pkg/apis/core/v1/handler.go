@@ -1231,67 +1231,53 @@ func (h *handler) DescribeNode(request *restful.Request, response *restful.Respo
 }
 
 func (h *handler) DisableNode(request *restful.Request, response *restful.Response) {
-	name := request.PathParameter(query.ParameterName)
-	ctx := request.Request.Context()
-
-	resourceVersion := strutil.StringDefaultIfEmpty("0", request.QueryParameter(query.ParameterResourceVersion))
-	node, err := h.clusterOperator.GetNodeEx(ctx, name, resourceVersion)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			restplus.HandleNotFound(response, request, err)
-			return
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-
-	err = h.syncNodeDisable(node, true)
-	if err != nil {
-		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-
-	updateNode, err := h.clusterOperator.UpdateNode(ctx, node)
-	if err != nil {
-		if apimachineryErrors.IsConflict(err) {
-			restplus.HandleBadRequest(response, request, fmt.Errorf("the node %s has been modified; please apply "+
-				"your changes to the latest version and try again", node.Name))
-		}
-		restplus.HandleInternalError(response, request, err)
-		return
-	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, updateNode)
+	h.setNodeDisabled(request, response, true)
 }
 
 func (h *handler) EnableNode(request *restful.Request, response *restful.Response) {
+	h.setNodeDisabled(request, response, false)
+}
+
+func (h *handler) setNodeDisabled(request *restful.Request, response *restful.Response, disabled bool) {
 	name := request.PathParameter(query.ParameterName)
 	ctx := request.Request.Context()
-	resourceVersion := strutil.StringDefaultIfEmpty("0", request.QueryParameter(query.ParameterResourceVersion))
-	node, err := h.clusterOperator.GetNodeEx(ctx, name, resourceVersion)
-	if err != nil {
-		if apimachineryErrors.IsNotFound(err) {
-			restplus.HandleNotFound(response, request, err)
-			return
+	resourceVersion := request.QueryParameter(query.ParameterResourceVersion)
+	var updated *v1.Node
+	var rejected bool
+	update := func() error {
+		node, err := h.clusterOperator.GetNodeEx(ctx, name, resourceVersion)
+		if err != nil {
+			return err
 		}
-		restplus.HandleInternalError(response, request, err)
-		return
+		if err := h.syncNodeDisable(node, disabled); err != nil {
+			rejected = true
+			return err
+		}
+		updated, err = h.clusterOperator.UpdateNode(ctx, node)
+		return err
 	}
 
-	err = h.syncNodeDisable(node, false)
-	if err != nil {
+	var err error
+	if resourceVersion == "" {
+		// Agent status updates can race with the label change. Read the latest
+		// Node and recheck availability on every attempt.
+		err = retry.RetryOnConflict(retry.DefaultBackoff, update)
+	} else {
+		err = update()
+	}
+	switch {
+	case err == nil:
+		_ = response.WriteHeaderAndEntity(http.StatusOK, updated)
+	case rejected:
 		restplus.HandleBadRequest(response, request, err)
-		return
-	}
-	updateNode, err := h.clusterOperator.UpdateNode(ctx, node)
-	if err != nil {
-		if apimachineryErrors.IsConflict(err) {
-			restplus.HandleBadRequest(response, request, fmt.Errorf("the node %s has been modified; please apply "+
-				"your changes to the latest version and try again", node.Name))
-		}
+	case apimachineryErrors.IsNotFound(err):
+		restplus.HandleNotFound(response, request, err)
+	case apimachineryErrors.IsConflict(err):
+		restplus.HandleBadRequest(response, request, fmt.Errorf("the node %s has been modified; please apply "+
+			"your changes to the latest version and try again", name))
+	default:
 		restplus.HandleInternalError(response, request, err)
-		return
 	}
-	_ = response.WriteHeaderAndEntity(http.StatusOK, updateNode)
 }
 
 func (h *handler) syncNodeDisable(node *v1.Node, reqDisable bool) error {
