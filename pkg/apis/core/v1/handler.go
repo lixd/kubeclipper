@@ -891,7 +891,7 @@ func (h *handler) UpdateClusterCertification(request *restful.Request, response 
 		return
 	}
 
-	extraMeta, err := h.getClusterMetadata(ctx, c, false)
+	extraMeta, err := h.getClusterNodeMetadata(ctx, c, false)
 	if err != nil {
 		restplus.HandleBadRequest(response, request, err)
 		return
@@ -1372,7 +1372,7 @@ func (h *handler) getClusterMetadata(ctx context.Context, c *v1.Cluster, skipNod
 	return h.getClusterNodeMetadata(ctx, c, skipNodeNotFound)
 }
 
-// Deletion needs node metadata, but must remain possible after a registry is removed.
+// Operations such as deletion and certificate renewal only need node metadata.
 func (h *handler) getClusterNodeMetadata(ctx context.Context, c *v1.Cluster, skipNodeNotFound bool) (*component.ExtraMetadata, error) {
 	c.Complete()
 	meta := utils.NewMetadata(c)
