@@ -148,10 +148,25 @@ func checkOCIAgentDrain(ctx context.Context, client *kc.Client, kube *kubernetes
 			_, err := kubernetesNode.Get(ctx, agent.Status.NodeInfo.Hostname, metav1.GetOptions{})
 			return kubeerrors.IsNotFound(err)
 		}, timeout.CommonTimeout, time.Second).Should(BeTrue())
-		current := waitForOCIDrainAgent(ctx, client, agent.Name)
-		Expect(current.UID).To(Equal(agent.UID))
-		Expect(current.Labels[common.LabelClusterName]).To(BeEmpty())
-		Expect(current.Labels[common.LabelNodeRole]).To(BeEmpty())
+		Eventually(func() error {
+			result, err := client.DescribeNode(ctx, agent.Name)
+			if err != nil {
+				return err
+			}
+			if len(result.Items) != 1 || result.Items[0].UID != agent.UID {
+				return fmt.Errorf("waiting for the original Agent %s with UID %s", agent.Name, agent.UID)
+			}
+			current := result.Items[0]
+			if current.Labels[common.LabelClusterName] != "" || current.Labels[common.LabelNodeRole] != "" {
+				return fmt.Errorf("waiting for ownership labels to clear on Agent %s", agent.Name)
+			}
+			if !slices.ContainsFunc(current.Status.Conditions, func(condition corev1.NodeCondition) bool {
+				return condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue
+			}) {
+				return fmt.Errorf("waiting for released Agent %s to become Ready", agent.Name)
+			}
+			return nil
+		}, timeout.CommonTimeout, 2*time.Second).Should(Succeed())
 	}
 
 	ginkgo.By("Proving an occupied Worker cannot be drained and refusing the force confirmation")

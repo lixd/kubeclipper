@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -97,6 +98,11 @@ func cleanOCIPlatform(ctx context.Context, cli ociPlatformCLI, client *kc.Client
 	}
 	checkAgentPorts(true)
 	runOCIHostCommand(ctx, server, fmt.Sprintf("sudo -n test -f %q", filepath.Join(config.EtcdConfig.DataDir, "member/snap/db")))
+	configDir := filepath.Join(home, options.DefaultPath)
+	unrelated := filepath.Join(configDir, "unrelated.txt")
+	marker := []byte("unrelated local CLI data")
+	Expect(os.WriteFile(unrelated, marker, 0600)).To(Succeed())
+	preserved := map[string][]byte{unrelated: marker}
 	args := []string{"clean", "--all"}
 	if mode == "force" {
 		ginkgo.By("Saving the current deployment manifest and stopping the real Server before force clean")
@@ -104,6 +110,13 @@ func cleanOCIPlatform(ctx context.Context, cli ociPlatformCLI, client *kc.Client
 		data, err := yaml.Marshal(config)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(os.WriteFile(manifest, data, 0600)).To(Succeed())
+		preserved[manifest] = data
+		for _, file := range []string{options.DefaultConfig, options.DefaultDeployConfig, filepath.Join(options.DefaultCaPath, options.Ca+".crt")} {
+			path := filepath.Join(configDir, file)
+			original, err := os.ReadFile(path)
+			Expect(err).NotTo(HaveOccurred())
+			preserved[path] = original
+		}
 		runOCIHostCommand(ctx, server, "sudo -n systemctl stop kc-server")
 		checkPorts(server, []int{config.ServerPort}, false)
 		probeCtx, done := context.WithTimeout(ctx, 10*time.Second)
@@ -127,5 +140,15 @@ func cleanOCIPlatform(ctx context.Context, cli ociPlatformCLI, client *kc.Client
 		runOCIHostCommand(ctx, host, fmt.Sprintf("%s && sudo -n test ! -e %q && %s", noAgentFiles, config.OpLog.Dir, ociCleanPlatform))
 	}
 	Expect(snapshotOCIPlatformSSH(ctx, config.Agents.ListIP())).To(Equal(sshServices))
-	Expect(filepath.Join(home, options.DefaultPath)).NotTo(BeAnExistingFile(), "clean must clear this run's local CLI configuration")
+	if mode == "online" {
+		for _, file := range []string{options.DefaultConfig, options.DefaultDeployConfig, options.DefaultCaPath} {
+			_, err := os.Stat(filepath.Join(configDir, file))
+			Expect(os.IsNotExist(err)).To(BeTrue(), "deployment file %s must be removed", file)
+		}
+	}
+	for path, expected := range preserved {
+		actual, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred(), "local file %s must be preserved", path)
+		Expect(bytes.Equal(actual, expected)).To(BeTrue(), "local file %s must remain unchanged", path)
+	}
 }
