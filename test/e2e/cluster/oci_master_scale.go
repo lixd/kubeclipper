@@ -105,7 +105,14 @@ func checkOCIMasterScale(ctx context.Context, client *kc.Client, kube *kubernete
 	waitForOCIOperation(ctx, client, target.UID, corev1.OperationRemoveNodes, "", timeout.ClusterDelete)
 	delete(active, released)
 	verifyCluster([]string{master, spares[0]})
-	checkOCIMasterStaticPods(ctx, hosts[3], false)
+	runOCIHostCommand(ctx, hosts[3], `set -eu
+for unit in kubelet containerd; do
+    test "$(systemctl show -p ActiveState --value "$unit")" = inactive
+done
+sudo -n test ! -S /run/containerd/containerd.sock
+for component in etcd kube-apiserver kube-controller-manager kube-scheduler; do
+    sudo -n test ! -e "/etc/kubernetes/manifests/$component.yaml"
+done`)
 	Eventually(func() error {
 		current, err := client.DescribeNode(ctx, released)
 		if err != nil {
