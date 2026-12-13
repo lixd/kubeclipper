@@ -61,7 +61,9 @@ func verifyOCIAdmissionPreflight(ctx context.Context, client *kc.Client, request
 	Expect(runOCIHostCommand(ctx, host, `ss -Hln 'sport = :6443'`)).To(BeEmpty())
 
 	ginkgo.By("Submitting a new installation once the node passes admission")
-	_, err = client.CreateClusterWithPreflightWarnings(ctx, request, true)
+	preview, err := client.PreflightCluster(ctx, request)
+	Expect(err).NotTo(HaveOccurred())
+	_, err = client.CreateClusterWithPreflightWarnings(ctx, request, true, preview.Confirmation)
 	Expect(err).NotTo(HaveOccurred())
 }
 
@@ -81,7 +83,7 @@ func assertOCIAdmissionRejection(ctx context.Context, client *kc.Client, request
 	Expect(index).To(BeNumerically(">=", 0), "expected a %s check for %q", checkName, path)
 	Expect(node.Checks[index].Status).To(Equal(corev1.PreflightFailed))
 	Expect(node.Checks[index].Reason).To(ContainSubstring(reason))
-	_, err = client.CreateClusterWithPreflightWarnings(ctx, request, true)
+	_, err = client.CreateClusterWithPreflightWarnings(ctx, request, true, preview.Confirmation)
 	var rejected *kc.ClusterPreflightError
 	Expect(errors.As(err, &rejected)).To(BeTrue(), "expected the server's structured rejection, got %v", err)
 	Expect(rejected.StatusError.Code).To(Equal(int32(http.StatusUnprocessableEntity)))
@@ -121,7 +123,9 @@ done | sort -u`))
 		for _, service := range services {
 			runOCIHostCommand(ctx, host, "! systemctl is-active --quiet "+service)
 		}
-		created, err := client.CreateClusterWithPreflightWarnings(ctx, request, true)
+		preview, err := client.PreflightCluster(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		created, err := client.CreateClusterWithPreflightWarnings(ctx, request, true, preview.Confirmation)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(created.Items).To(HaveLen(1))
 		installed = created.Items[0]

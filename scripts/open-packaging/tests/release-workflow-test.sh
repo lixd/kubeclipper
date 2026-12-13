@@ -297,6 +297,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert platforms == "linux/amd64 linux/arm64"
 
 cn = jobs["cn-registry"]
+assert "--release-lock" in str(cn)
+assert "release-lock.yaml" in str(manifest)
 assert cn["needs"] == ["build-cli", "manifest"]
 assert release["needs"] == ["build-cli", "manifest", "cn-registry"]
 cn_registry = workflow["env"]["CN_PACKAGE_REGISTRY"]
@@ -418,8 +420,8 @@ with tempfile.TemporaryDirectory() as tmp:
     commands = log.read_text().splitlines()
     assets = {"kcctl-linux-amd64", "kcctl-linux-arm64", "kcctl-checksums.txt",
               "release-manifest-v9.8.7.yaml", "release-manifest-v9.8.7.yaml.sha256",
-              "get-kubeclipper.sh"}
-    assert len(commands) == 6
+              "release-lock-v9.8.7.yaml", "release-lock-v9.8.7.yaml.sha256", "get-kubeclipper.sh"}
+    assert len(commands) == 8
     assert set(commands) == {
         f"cp -f {asset} oss://fixture-bucket/kc/v9.8.7/{asset}" for asset in assets
     }
@@ -473,6 +475,9 @@ esac
         for name in ("kcctl-linux-amd64", "kcctl-linux-arm64")).encode()
     documents["release-manifest-v9.8.7.yaml.sha256"] = (
         f'{hashlib.sha256(documents["release-manifest-v9.8.7.yaml"]).hexdigest()}  release-manifest-v9.8.7.yaml\n'.encode())
+    lock = "release-lock-v9.8.7.yaml"
+    documents[lock] = b"lock fixture"
+    documents[lock + ".sha256"] = f"{hashlib.sha256(documents[lock]).hexdigest()}  {lock}\n".encode()
     fault = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -501,7 +506,7 @@ esac
         for name, body in documents.items():
             (original / name).write_bytes(body)
         for failure in ({}, {"missing": "kcctl-linux-arm64"}, {"corrupt": "kcctl-linux-amd64"},
-                        {"corrupt": "release-manifest-v9.8.7.yaml"}, {"corrupt": "get-kubeclipper.sh"},
+                        {"corrupt": "release-manifest-v9.8.7.yaml"}, {"corrupt": lock}, {"corrupt": "get-kubeclipper.sh"},
                         {"reported_version": "v0.0.0"}):
             fault.clear()
             fault.update(failure)
@@ -529,6 +534,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (dest / "kcctl-linux-amd64").write_bytes(binary)
     (dest / "kcctl-checksums.txt").write_text(
         f"{hashlib.sha256(binary).hexdigest()}  kcctl-linux-amd64\n")
+    (dest / lock).write_bytes(documents[lock])
+    (dest / (lock + ".sha256")).write_bytes(documents[lock + ".sha256"])
     manifest = dest / "release-manifest-v9.8.7.yaml"
     manifest.write_bytes(b"release manifest fixture")
     checksum = dest / (manifest.name + ".sha256")

@@ -215,6 +215,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, nil
 	}
+	if clu.Status.Upgrade != nil {
+		return r.reconcileUpgrade(ctx, clu)
+	}
 	if clu.Annotations[operationv2builder.ComponentPlanAnnotation] != "" {
 		current, readErr := r.ClusterOperator.GetClusterEx(ctx, clu.Name, "")
 		if readErr != nil {
@@ -612,8 +615,13 @@ func (r *ClusterReconciler) updateCRIRegistries(ctx context.Context, c *v1.Clust
 		plan := &v1.Operation{ObjectMeta: metav1.ObjectMeta{Name: uuid.New().String(), Labels: map[string]string{
 			common.LabelClusterName: c.Name, common.LabelOperationAction: v1.OperationInstallComponents,
 		}}, Steps: []v1.Step{*step}}
-		if _, err = operationv2builder.CreateFromCore(ctx, r.OperationStore, r.ClusterOperator, desired, plan); err != nil {
-			return fmt.Errorf("create CRI registry Operation:%w", err)
+		// Compete for the same Cluster resourceVersion as upgrade admission.
+		op, buildErr := operationv2builder.FromCoreOperation(ctx, plan, desired, r.ClusterOperator)
+		if buildErr != nil {
+			return buildErr
+		}
+		if err = operationv2builder.AttachComponentPlan(desired, op); err != nil {
+			return err
 		}
 	}
 	if configurationChanged || refsRemoved {

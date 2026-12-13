@@ -189,7 +189,7 @@ func TestCreateClusterReportsSubmissionWithoutPollutingJSON(t *testing.T) {
 				if r.URL.Query().Get("dryRun") == "true" {
 					fmt.Fprint(w, `{"metadata":{"name":"alpha"},"status":{"packagePlan":{
 						"arch":"amd64","components":[{"name":"k8s","version":"v1.37.0"},{"name":"containerd","version":"2.2.4","arch":"arm64"}]
-					}}, "preflight":{"status":"passed","nodes":[{"id":"node-a","checks":[{"name":"ports","status":"passed"}]}]}}`)
+					}}, "confirmation":{"schemaVersion":"v1","planDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","warningDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"preflight":{"status":"passed","nodes":[{"id":"node-a","checks":[{"name":"ports","status":"passed"}]}]}}`)
 					return
 				}
 				fmt.Fprint(w, `{"metadata":{"name":"alpha"},"status":{"phase":"Installing"}}`)
@@ -295,8 +295,11 @@ func TestCreateClusterDryRunAndWarningConfirmation(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests <- r.URL.RawQuery
 				if r.URL.Query().Get("dryRun") == "true" {
-					_, _ = fmt.Fprint(w, `{"status":{"packagePlan":{"components":[]}},"preflight":{"status":"warning"}}`)
+					_, _ = fmt.Fprint(w, `{"status":{"packagePlan":{"components":[]}},"confirmation":{"schemaVersion":"v1","planDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","warningDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"preflight":{"status":"warning"}}`)
 					return
+				}
+				if got := r.Header.Get(v1.PreflightConfirmationHeader); got != "v1:"+strings.Repeat("a", 64)+":"+strings.Repeat("b", 64) {
+					t.Errorf("incorrect confirmation: %q", got)
 				}
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_, _ = fmt.Fprint(w, `{"code":422,"message":"Cluster preflight did not pass","reason":"TCP port 6443 is occupied","preflight":{"status":"failed"}}`)
@@ -375,5 +378,50 @@ func TestCreateMetadataFailureIsNotCached(t *testing.T) {
 	}
 	if meta := o.componentMeta(); meta == nil || meta.DefaultImageRegistry != "recovered" {
 		t.Fatal("failure prevented recovery")
+	}
+}
+
+func TestCreateClusterStopsOnChangedOrUnsupportedPreview(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		calls := make(chan string, 4)
+		confirmation := v1.PreflightConfirmation{SchemaVersion: "v1", PlanDigest: strings.Repeat("a", 64), WarningDigest: strings.Repeat("b", 64)}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls <- r.Header.Get(v1.PreflightConfirmationHeader)
+			if legacy {
+				fmt.Fprint(w, `{"preflight":{"status":"passed"}}`)
+				return
+			}
+			if r.URL.Query().Get("dryRun") == "true" {
+				json.NewEncoder(w).Encode(map[string]any{"confirmation": confirmation, "preflight": map[string]string{"status": "passed"}})
+				return
+			}
+			updated := confirmation
+			updated.PlanDigest = strings.Repeat("c", 64)
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]any{"code": 409, "reason": "PreflightChanged", "confirmation": updated, "preflight": map[string]string{"status": "passed"}, "packagePlan": map[string]string{"arch": "arm64"}})
+		}))
+		var out bytes.Buffer
+		o := NewCreateClusterOptions(options.IOStreams{Out: &out})
+		client, err := kc.NewClientWithOpts(kc.WithEndpoint(server.URL))
+		require.NoError(t, err)
+		o.Client = client
+		cmd := &cobra.Command{}
+		o.PrintFlags.AddFlags(cmd)
+		require.NoError(t, cmd.Flags().Set("output", "json"))
+		err = o.RunCreate()
+		server.Close()
+		require.Error(t, err)
+		require.NotEmpty(t, calls)
+		require.Empty(t, <-calls)
+		if legacy {
+			require.Contains(t, err.Error(), "server version")
+		} else {
+			require.Contains(t, err.Error(), "rerun kcctl")
+			require.Contains(t, err.Error(), confirmation.PlanDigest+" -> "+strings.Repeat("c", 64))
+			require.Contains(t, out.String(), "arm64")
+			require.NotEmpty(t, calls)
+			require.Equal(t, confirmation.HeaderValue(), <-calls)
+		}
+		require.Empty(t, calls)
 	}
 }

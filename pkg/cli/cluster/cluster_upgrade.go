@@ -133,7 +133,11 @@ func (c *ClusterUpgradeOpts) Run() error {
 		SingleNodeMaintenance: c.SingleNodeMaintenance,
 	}
 
-	return c.Client.UpgradeCluster(context.TODO(), c.ClusterName, clusterUpgrade)
+	name, err := c.Client.SubmitClusterUpgrade(context.TODO(), c.ClusterName, clusterUpgrade)
+	if name != "" {
+		fmt.Fprintln(c.Out, name)
+	}
+	return err
 }
 
 func (c *ClusterUpgradeOpts) checkClusterExist() (corev1.Cluster, error) {

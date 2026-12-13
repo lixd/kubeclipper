@@ -296,18 +296,25 @@ func (cli *Client) Version(ctx context.Context) (*apimachineryversion.Info, erro
 }
 
 func (cli *Client) CreateCluster(ctx context.Context, cluster *v1.Cluster) (*ClustersList, error) {
-	return cli.CreateClusterWithPreflightWarnings(ctx, cluster, false)
+	return cli.CreateClusterWithPreflightWarnings(ctx, cluster, false, nil)
 }
 
 func (cli *Client) CreateClusterWithPreflightWarnings(
-	ctx context.Context, cluster *v1.Cluster, acceptWarnings bool,
+	ctx context.Context, cluster *v1.Cluster, acceptWarnings bool, confirmation *v1.PreflightConfirmation,
 ) (*ClustersList, error) {
 	params := url.Values{}
 	if acceptWarnings {
 		params.Set(v1.AcceptPreflightWarningsParam, "true")
 	}
+	var header headers
+	if confirmation != nil {
+		if !v1.ValidPreflightConfirmation(confirmation.HeaderValue()) {
+			return nil, fmt.Errorf("unsupported preflight confirmation; check server version")
+		}
+		header = headers{v1.PreflightConfirmationHeader: {confirmation.HeaderValue()}}
+	}
 	var created v1.Cluster
-	if err := cli.postCluster(ctx, cluster, params, &created); err != nil {
+	if err := cli.postCluster(ctx, cluster, params, header, &created); err != nil {
 		return nil, err
 	}
 	return &ClustersList{Items: []v1.Cluster{created}}, nil
@@ -315,18 +322,18 @@ func (cli *Client) CreateClusterWithPreflightWarnings(
 
 func (cli *Client) PreflightCluster(ctx context.Context, cluster *v1.Cluster) (*v1.ClusterCreatePreview, error) {
 	var preview v1.ClusterCreatePreview
-	if err := cli.postCluster(ctx, cluster, url.Values{query.ParamDryRun: {"true"}}, &preview); err != nil {
+	if err := cli.postCluster(ctx, cluster, url.Values{query.ParamDryRun: {"true"}}, nil, &preview); err != nil {
 		return nil, err
 	}
 	return &preview, nil
 }
 
-func (cli *Client) postCluster(ctx context.Context, cluster *v1.Cluster, params url.Values, target any) error {
+func (cli *Client) postCluster(ctx context.Context, cluster *v1.Cluster, params url.Values, header headers, target any) error {
 	clusterClient := *cli
 	httpClient := *cli.HTTPClient()
 	httpClient.Timeout = max(httpClient.Timeout, v1.ClusterPreflightTimeout+10*time.Second)
 	clusterClient.client = &httpClient
-	response, err := clusterClient.post(ctx, clustersPath, params, cluster, nil)
+	response, err := clusterClient.post(ctx, clustersPath, params, cluster, header)
 	defer ensureReaderClosed(response)
 	if err != nil {
 		return err
@@ -606,9 +613,15 @@ func (cli *Client) CreateRecovery(ctx context.Context, cluName string, recovery 
 }
 
 func (cli *Client) UpgradeCluster(ctx context.Context, cluName string, upgradeCluster *corev1.ClusterUpgrade) error {
+	_, err := cli.SubmitClusterUpgrade(ctx, cluName, upgradeCluster)
+	return err
+}
+
+// SubmitClusterUpgrade returns the stable operation name, including on an ambiguous admission response.
+func (cli *Client) SubmitClusterUpgrade(ctx context.Context, cluName string, upgradeCluster *corev1.ClusterUpgrade) (string, error) {
 	resp, err := cli.post(ctx, fmt.Sprintf("%s/%s/%s", clustersPath, cluName, "upgrade"), nil, upgradeCluster, nil)
 	defer ensureReaderClosed(resp)
-	return err
+	return resp.header.Get("X-Operation-Name"), err
 }
 
 // UpgradeClusterExtension re-installs the k8s-extension package on a running

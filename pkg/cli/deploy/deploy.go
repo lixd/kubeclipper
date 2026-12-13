@@ -56,6 +56,7 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/constatns"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/source"
 	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/kc"
@@ -112,6 +113,8 @@ const (
 )
 
 type DeployOptions struct {
+	lockPath string
+	release  *releasemanifest.Manifest
 	options.IOStreams
 	deployConfig *options.DeployConfig
 	allNodes     []string
@@ -199,6 +202,7 @@ func NewCmdDeploy(streams options.IOStreams) *cobra.Command {
 	// given explicitly.
 	flags.StringVar(&o.initialPasswordFlag, "initial-password", "", "admin user password (default: the built-in admin default password, or authentication.initialPassword from the deploy config)")
 	o.deployConfig.AddFlags(cmd.Flags())
+	cmd.Flags().StringVar(&o.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
 	cmd.Flags().StringVar(&o.packageRegistryFlag, "package-registry", "", "OCI registry for KubeClipper packages and the default cluster image registry")
 	addPackageRegistryClientFlags(cmd, &o.packageRegistryFiles)
 	o.deployConfig.AuditOpts.AddFlags(cmd.Flags())
@@ -724,15 +728,32 @@ func (d *DeployOptions) preCheck() error {
 }
 
 func (d *DeployOptions) RunDeploy() error {
+	release, err := releasemanifest.BootstrapManifest(context.Background(), k8sversion.Get().GitVersion, d.deployConfig.PackageRegistry, d.lockPath)
+	if err != nil {
+		return err
+	}
+	d.release = release
 	if err := writeLocalDeployConfig(d.deployConfig); err != nil {
 		return fmt.Errorf("save deployment recovery config: %w", err)
 	}
-	if err := d.generateAndSendCerts(); err != nil {
-		return err
+	if !release.Locked() {
+		if err := d.generateAndSendCerts(); err != nil {
+			return err
+		}
 	}
 	logger.Infof("------ Send packages ------")
 	if err := d.sendPackage(); err != nil {
 		return err
+	}
+	if release.Locked() {
+		if err := release.StageLock(func(local, remote string) error {
+			return copyPackageRegistryConfig(d.deployConfig.SSHConfig, d.deployConfig.ServerIPs, local, remote, d.deployConfig.TempDir)
+		}); err != nil {
+			return err
+		}
+		if err := d.generateAndSendCerts(); err != nil {
+			return err
+		}
 	}
 	if err := d.sendPackageRegistryConfig(); err != nil {
 		return err
@@ -770,6 +791,7 @@ func (d *DeployOptions) RunDeploy() error {
 
 func (d *DeployOptions) sendPackage() error {
 	return bootstrap.InstallBootstrapAssetsFromRegistry(context.Background(), bootstrap.BootstrapInstallOptions{
+		Release:        d.release,
 		Registry:       d.deployConfig.PackageRegistry,
 		Arch:           bootstrap.RuntimeArch(),
 		Version:        k8sversion.Get().GitVersion,

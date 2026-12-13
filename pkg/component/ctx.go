@@ -59,6 +59,7 @@ type ExtraMetadata struct {
 }
 
 type Node struct {
+	UID      string `json:"-"`
 	ID       string
 	IPv4     string
 	NodeIPv4 string

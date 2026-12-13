@@ -66,7 +66,11 @@ func TestNodeMemorySeverity(t *testing.T) {
 		{"at recommendation", recommendedMemory, true, corev1.PreflightPassed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := checkNodeMemory(tc.total, nil, tc.controlPlane); got.Status != tc.want {
+			got := checkNodeMemory(tc.total, nil, tc.controlPlane)
+			if got.Status == corev1.PreflightWarning && (got.ReasonCode != "BelowRecommended" || got.ThresholdBytes != recommendedMemory) {
+				t.Fatalf("missing stable warning identity: %+v", got)
+			}
+			if got.Status != tc.want {
 				t.Fatalf("got %+v, want %s", got, tc.want)
 			}
 		})

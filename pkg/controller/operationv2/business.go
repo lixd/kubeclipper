@@ -6,7 +6,6 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/kubeclipper/kubeclipper/pkg/client/informers"
@@ -43,6 +42,13 @@ func (r *BusinessReconciler) Reconcile(ctx context.Context, request ctrl.Request
 	if !op.Status.Phase.IsTerminal() {
 		return ctrl.Result{}, nil
 	}
+	// Upgrade projection and node recovery share a single writer in ClusterReconciler.
+	if op.Spec.Action == corev1.OperationUpgradeCluster {
+		if op.Status.Phase == operations.OperationSucceeded && op.Labels[common.LabelUpgradeVersion] == "" {
+			return ctrl.Result{}, fmt.Errorf("operation %q has no upgrade version", op.Name)
+		}
+		return ctrl.Result{}, nil
+	}
 	component := operationbuilder.IsComponentAction(op.Spec.Action) &&
 		op.Annotations[operationbuilder.ComponentOwnerAnnotation] == string(op.Spec.TargetRef.UID)
 	if !projectsClusterState(op.Spec.Action) && !component {
@@ -53,7 +59,6 @@ func (r *BusinessReconciler) Reconcile(ctx context.Context, request ctrl.Request
 		return ctrl.Result{}, err
 	}
 	projectPhase := true
-	projectVersion := op.Spec.Action == corev1.OperationUpgradeCluster && op.Status.Phase == operations.OperationSucceeded
 	for _, newer := range all {
 		if newer.Spec.TargetRef.UID != op.Spec.TargetRef.UID || !operationBefore(op, newer) {
 			continue
@@ -62,15 +67,9 @@ func (r *BusinessReconciler) Reconcile(ctx context.Context, request ctrl.Request
 			newer.Annotations[operationbuilder.ComponentOwnerAnnotation] != "")) {
 			projectPhase = false
 		}
-		if newer.Spec.Action == corev1.OperationUpgradeCluster && newer.Status.Phase == operations.OperationSucceeded {
-			projectVersion = false
-		}
 	}
-	if !projectPhase && !projectVersion {
+	if !projectPhase {
 		return ctrl.Result{}, nil
-	}
-	if projectVersion && op.Labels[common.LabelUpgradeVersion] == "" {
-		return ctrl.Result{}, fmt.Errorf("operation %q has no upgrade version", op.Name)
 	}
 	deleted := projectPhase && op.Spec.Action == corev1.OperationDeleteCluster && op.Status.Phase == operations.OperationSucceeded
 	clusterObject, err := r.Clusters.GetClusterEx(ctx, op.Spec.TargetRef.Name, "")
@@ -108,7 +107,7 @@ func (r *BusinessReconciler) Reconcile(ctx context.Context, request ctrl.Request
 	if op.Status.Phase == operations.OperationSucceeded {
 		desired = corev1.ClusterRunning
 	}
-	if err := r.updateCluster(ctx, op, desired, projectPhase, projectVersion); err != nil {
+	if err := r.updateCluster(ctx, op, desired, projectPhase); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -128,7 +127,7 @@ func projectsClusterState(action string) bool {
 // updateCluster retries the complete read/modify/write cycle. A retry must
 // re-read the object because the previous resourceVersion is no longer valid
 // after a concurrent controller update.
-func (r *BusinessReconciler) updateCluster(ctx context.Context, op *operations.Operation, desired corev1.ClusterPhase, projectPhase, projectVersion bool) error {
+func (r *BusinessReconciler) updateCluster(ctx context.Context, op *operations.Operation, desired corev1.ClusterPhase, projectPhase bool) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		clusterObject, err := r.Clusters.GetClusterEx(ctx, op.Spec.TargetRef.Name, "")
 		if err != nil {
@@ -178,10 +177,7 @@ func (r *BusinessReconciler) updateCluster(ctx context.Context, op *operations.O
 			}
 		}
 
-		upgradePlan := op.Annotations[common.AnnotationUpgradePackagePlan]
-		planChanged := upgradePlan != "" && (clusterObject.Status.PackagePlan == nil || string(clusterObject.Status.PackagePlan.Raw) != upgradePlan)
-		if (!projectPhase || clusterObject.Status.Phase == desired) &&
-			(!projectVersion || (clusterObject.KubernetesVersion == op.Labels[common.LabelUpgradeVersion] && !planChanged)) {
+		if clusterObject.Status.Upgrade != nil || op.Spec.Action == corev1.OperationUpgradeCluster || !projectPhase || clusterObject.Status.Phase == desired {
 			return nil
 		}
 		clusterObject = clusterObject.DeepCopy()
@@ -191,12 +187,6 @@ func (r *BusinessReconciler) updateCluster(ctx context.Context, op *operations.O
 				delete(clusterObject.Annotations, operationbuilder.ComponentOwnerAnnotation)
 				delete(clusterObject.Annotations, operationbuilder.ComponentPlanAnnotation)
 				delete(clusterObject.Annotations, operationbuilder.ComponentErrorAnnotation)
-			}
-		}
-		if projectVersion {
-			clusterObject.KubernetesVersion = op.Labels[common.LabelUpgradeVersion]
-			if planChanged {
-				clusterObject.Status.PackagePlan = &runtime.RawExtension{Raw: []byte(upgradePlan)}
 			}
 		}
 		_, err = r.Clusters.UpdateCluster(ctx, clusterObject)

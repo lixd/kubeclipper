@@ -269,7 +269,7 @@ func TestBusinessReconcileRejectsMissingUpgradeVersion(t *testing.T) {
 	}
 }
 
-func TestBusinessReconcileRestoresUpgradeVersionWithoutReplayingPhase(t *testing.T) {
+func TestBusinessReconcileIgnoresUnownedUpgrade(t *testing.T) {
 	const plan = `{"kubernetesVersion":"v1.37.0"}`
 	op := &operations.Operation{ObjectMeta: metav1.ObjectMeta{Name: "upgrade", UID: "upgrade", Annotations: map[string]string{common.AnnotationUpgradePackagePlan: plan}, CreationTimestamp: metav1.NewTime(time.Unix(1, 0)), Labels: map[string]string{common.LabelUpgradeVersion: "v1.37.0"}}, Spec: operations.OperationSpec{Action: corev1.OperationUpgradeCluster, TargetRef: operations.ObjectReference{Name: "cluster", UID: "cluster"}}, Status: operations.OperationStatus{Phase: operations.OperationSucceeded}}
 	newer := &operations.Operation{ObjectMeta: metav1.ObjectMeta{Name: "newer", UID: "newer", CreationTimestamp: metav1.NewTime(time.Unix(2, 0))}, Spec: operations.OperationSpec{Action: corev1.OperationDeleteCluster, TargetRef: operations.ObjectReference{UID: "cluster"}}, Status: operations.OperationStatus{Phase: operations.OperationRunning}}
@@ -281,16 +281,7 @@ func TestBusinessReconcileRestoresUpgradeVersionWithoutReplayingPhase(t *testing
 	}
 	c := &corev1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", UID: "cluster"}, Status: corev1.ClusterStatus{Phase: corev1.ClusterTerminating}}
 	clusters := clustermock.NewMockOperator(gomock.NewController(t))
-	clusters.EXPECT().GetClusterEx(gomock.Any(), "cluster", "").Return(c, nil).Times(2)
-	clusters.EXPECT().UpdateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *corev1.Cluster) (*corev1.Cluster, error) {
-		if got.KubernetesVersion != "v1.37.0" || got.Status.Phase != corev1.ClusterTerminating {
-			t.Fatalf("projection version=%q phase=%s", got.KubernetesVersion, got.Status.Phase)
-		}
-		if got.Status.PackagePlan == nil || string(got.Status.PackagePlan.Raw) != plan {
-			t.Fatalf("projection package plan = %v", got.Status.PackagePlan)
-		}
-		return got, nil
-	})
+	clusters.EXPECT().GetClusterEx(gomock.Any(), "cluster", "").Return(c, nil).AnyTimes()
 	r := &BusinessReconciler{Operations: operationslister.NewOperationLister(indexer), Clusters: clusters}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: op.Name}}); err != nil {
 		t.Fatal(err)
@@ -322,7 +313,7 @@ func TestAdmittedBackupTerminalProjectionOnlyTouchesItsReservation(t *testing.T)
 					})
 				}
 				r := &BusinessReconciler{Clusters: clusters}
-				if err := r.updateCluster(context.Background(), op, corev1.ClusterRunning, true, false); err != nil {
+				if err := r.updateCluster(context.Background(), op, corev1.ClusterRunning, true); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -362,7 +353,7 @@ func TestBackupReservationGuardRechecksAfterConflict(t *testing.T) {
 		c.Annotations = map[string]string{operationbuilder.BackupOwnerAnnotation: "new-backup-uid"}
 		return nil, apierrors.NewConflict(corev1.Resource("clusters"), c.Name, fmt.Errorf("new backup reserved concurrently"))
 	}).Times(1)
-	if err := (&BusinessReconciler{Clusters: clusters}).updateCluster(context.Background(), old, corev1.ClusterRunning, true, false); err != nil {
+	if err := (&BusinessReconciler{Clusters: clusters}).updateCluster(context.Background(), old, corev1.ClusterRunning, true); err != nil {
 		t.Fatal(err)
 	}
 	if c.Status.Phase != corev1.ClusterBackingUp {

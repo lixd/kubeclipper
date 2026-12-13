@@ -219,7 +219,7 @@ func TestComponentTerminalConflictRereadsOwnership(t *testing.T) {
 		return nil, apierrors.NewConflict(schema.GroupResource{Resource: "clusters"}, cluster.Name, errors.New("concurrent update"))
 	})
 	r := &BusinessReconciler{Clusters: mock, Store: componentOperationReader{op}}
-	if err := r.updateCluster(context.Background(), op, corev1.ClusterRunning, true, false); err != nil {
+	if err := r.updateCluster(context.Background(), op, corev1.ClusterRunning, true); err != nil {
 		t.Fatal(err)
 	}
 	if cluster.Status.Phase != corev1.ClusterUpdating || cluster.Annotations[operationbuilder.ComponentOwnerAnnotation] != "new-op" {

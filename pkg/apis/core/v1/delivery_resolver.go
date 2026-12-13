@@ -26,6 +26,7 @@ import (
 
 	"github.com/kubeclipper/kubeclipper/pkg/component"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/fetcher"
 	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 )
 
@@ -48,20 +49,48 @@ func (h *handler) withResolvedArtifactPlan(ctx context.Context, extra *component
 	if action == v1.ActionUpgrade && extra.KubeVersion != "" {
 		kubernetesVersion = extra.KubeVersion
 	}
-	plan, err := deliveryapis.ResolveArtifactsFromStores(ctx, source.inventoryStore, source.policyStore, deliveryapis.ResolveRequest{
+	req := deliveryapis.ResolveRequest{
 		KubernetesVersion:  kubernetesVersion,
 		OS:                 deliveryapis.DefaultPackageOS,
 		Arch:               arch,
 		KubeClipperVersion: version.Get().GitVersion,
 		Components:         resolveComponentChoices(cluster),
-	})
+	}
+	var plan *deliveryapis.ResolvedArtifactPlan
+	if action == v1.ActionUpgrade {
+		installed, decodeErr := deliveryapis.DecodeResolvedArtifactPlan(cluster.Status.PackagePlan)
+		if decodeErr != nil || installed == nil || installed.KubernetesVersion != cluster.KubernetesVersion {
+			return nil, fmt.Errorf("installed plan does not match Kubernetes %s", cluster.KubernetesVersion)
+		}
+		inv, readErr := source.inventoryStore.Get(ctx)
+		if readErr != nil {
+			return nil, readErr
+		}
+		policy, readErr := source.policyStore.Get(ctx)
+		if readErr != nil {
+			return nil, readErr
+		}
+		plan, err = deliveryapis.BuildUpgradePlan(installed, inv, policy, req)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range plan.Components {
+			if c.Slot == "k8s" {
+				continue
+			}
+			if checkErr := fetcher.CheckPinnedPackage(ctx, c.Transport); checkErr != nil {
+				return nil, fmt.Errorf("installed %s package %s is unavailable: %w", c.Slot, c.Transport.Digest, checkErr)
+			}
+		}
+		return component.WithResolvedArtifactPlan(ctx, plan), nil
+	} else {
+		plan, err = deliveryapis.ResolveArtifactsFromStores(ctx, source.inventoryStore, source.policyStore, req)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if action == v1.ActionInstall {
-		if err := completeClusterComponentVersions(cluster, plan); err != nil {
-			return nil, err
-		}
+	if err := completeClusterComponentVersions(cluster, plan); err != nil {
+		return nil, err
 	}
 	rawPlan, err := deliveryapis.EncodeResolvedArtifactPlan(plan)
 	if err != nil {

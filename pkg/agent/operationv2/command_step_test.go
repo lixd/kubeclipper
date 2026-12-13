@@ -128,3 +128,16 @@ func TestCommandStepShellPreservesDeadlineError(t *testing.T) {
 		t.Fatalf("shell timeout error = %v, want context.DeadlineExceeded", err)
 	}
 }
+
+func TestVerifiedUpgradeRecordsObservedVersions(t *testing.T) {
+	payload := CommandStepPayload{Step: corev1.Step{Name: "VerifyUpgrade-worker", Commands: []corev1.Command{{Type: corev1.CommandShell, ShellCommand: []string{"/bin/sh", "-c", "printf 'worker v1.37.0\\n'"}}}}}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &operations.OperationTask{Spec: operations.OperationTaskSpec{Payload: runtime.RawExtension{Raw: data}}}
+	result, err := (CommandStepExecutor{}).Reconcile(context.Background(), task, io.Discard)
+	if err != nil || result.Outputs["hostname"] != "worker" || result.Outputs["kubeletVersion"] != "v1.37.0" {
+		t.Fatalf("missing verification output: %#v, %v", result, err)
+	}
+}

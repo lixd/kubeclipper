@@ -62,6 +62,7 @@ const importExample = `
   kcctl registry import --manifest release-manifest.yaml --target harbor.internal/kubeclipper --dry-run`
 
 type ImportOptions struct {
+	lockPath string
 	options.IOStreams
 
 	BundlePath      string
@@ -89,6 +90,7 @@ func NewCmdRegistryImport(o *RegistryOptions) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&opts.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
 	cmd.Flags().StringVar(&opts.ManifestPath, "manifest", "", "release manifest file overriding the embedded release inventory")
 	cmd.Flags().StringVar(&opts.PackageRegistry, "package-registry", "", "source registry prefix overriding KCZONE and manifest locations")
 	cmd.Flags().StringVar(&opts.BundlePath, "bundle", "", "offline OCI release bundle exported by kcctl registry export.")
@@ -142,7 +144,7 @@ func (o *ImportOptions) Run(_ *cobra.Command) error {
 	var bundle *releasemanifest.Bundle
 	var err error
 	if o.BundlePath != "" {
-		bundle, err = releasemanifest.OpenBundle(ctx, o.BundlePath)
+		bundle, err = releasemanifest.OpenBundleWithLock(ctx, o.BundlePath, o.lockPath)
 		if err != nil {
 			return err
 		}
@@ -158,6 +160,9 @@ func (o *ImportOptions) Run(_ *cobra.Command) error {
 		}
 		manifest, err = manifest.WithRegistry(o.PackageRegistry)
 		if err != nil {
+			return err
+		}
+		if err = manifest.LoadLock(ctx, o.lockPath, releasemanifest.Downloader{}, o.PackageRegistry == "" && o.ManifestPath == ""); err != nil {
 			return err
 		}
 	}

@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -31,6 +32,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/kubeclipper/kubeclipper/pkg/component"
 	"github.com/kubeclipper/kubeclipper/pkg/constatns"
 	delivery "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 	"github.com/kubeclipper/kubeclipper/pkg/models/core"
@@ -71,18 +75,46 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 	api := restful.NewContainer()
 	api.Add(ws)
 
+	const accept = "?acceptPreflightWarnings=true"
+	var original string
+	indexer := h.deliveryIndexer.(*preflightInventory)
+	packages := indexer.inventory.Spec.Packages
+	initial := packages[0].Transport.Digest
 	tests := []struct {
-		query  string
-		status v1.PreflightStatus
-		http   int
+		change, query string
+		status        v1.PreflightStatus
+		http          int
 	}{
-		{"?dryRun=true", v1.PreflightWarning, http.StatusOK},
-		{"?acceptPreflightWarnings=true", v1.PreflightFailed, http.StatusUnprocessableEntity},
-		{"?acceptPreflightWarnings=true", v1.PreflightUnverified, http.StatusUnprocessableEntity},
-		{"", v1.PreflightWarning, http.StatusUnprocessableEntity},
-		{"?acceptPreflightWarnings=true", v1.PreflightWarning, http.StatusOK},
+		{"preview", "?dryRun=true", v1.PreflightWarning, 200},
+		{"invalid", accept, v1.PreflightWarning, 400},
+		{"duplicate", accept, v1.PreflightWarning, 400},
+		{"direct", accept, v1.PreflightFailed, 422},
+		{"direct", accept, v1.PreflightUnverified, 422},
+		{"direct", "", v1.PreflightWarning, 422},
+		{"direct", accept, v1.PreflightWarning, 422},
+		{"direct", accept, v1.PreflightPassed, 422},
+		{"unchanged", "", v1.PreflightWarning, 422},
+		{"tag", accept, v1.PreflightFailed, 422},
+		{"tag", accept, v1.PreflightUnverified, 422},
+		{"tag", accept, v1.PreflightWarning, 409},
+		{"uid", accept, v1.PreflightWarning, 409},
+		{"disk", accept, v1.PreflightWarning, 409},
+		{"input", accept + "&timeout=600", v1.PreflightWarning, 409},
+		{"resolved", "", v1.PreflightPassed, 409},
+		{"noise", accept, v1.PreflightWarning, 200},
+		{"direct", "", v1.PreflightPassed, 200},
 	}
-	for i, tc := range tests {
+	for _, tc := range tests {
+		node.UID = "node-uid"
+		packages[0].Transport.Digest = initial
+		if tc.change == "tag" {
+			packages[0].Transport.Digest = "sha256:" + strings.Repeat("d", 64)
+		}
+		if tc.change == "uid" {
+			node.UID = "replacement"
+		}
+		before := writes.created
+		indexer.calls = 0
 		probes := 0
 		h.preflightClient = &http.Client{Transport: preflightRoundTripper(func(request *http.Request) (*http.Response, error) {
 			probes++
@@ -99,11 +131,19 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 			assert.True(t, input.ControlPlane)
 			assert.Contains(t, input.DataPaths, "/srv/containerd")
 			checks := []v1.PreflightCheck{
-				{Name: "cpu", Status: v1.PreflightPassed}, {Name: "memory", Status: v1.PreflightPassed},
-				{Name: "ports", Status: v1.PreflightPassed}, {Name: "glibc", Status: tc.status, Reason: "containerd compatibility"},
+				{Name: "cpu", Status: v1.PreflightPassed}, {Name: "memory", Status: tc.status},
+				{Name: "ports", Status: v1.PreflightPassed}, {Name: "glibc", Status: v1.PreflightPassed, Reason: "containerd compatibility"},
 			}
 			for _, path := range input.DataPaths {
 				checks = append(checks, v1.PreflightCheck{Name: "disk", Path: path, Status: v1.PreflightPassed})
+			}
+			if tc.change == "disk" {
+				checks[1].Status = v1.PreflightPassed
+				checks[4].Status = v1.PreflightWarning
+			}
+			if tc.change == "noise" {
+				checks[1].Actual = "1.9 GiB"
+				checks[1].Reason = "translated reason"
 			}
 			data, err := json.Marshal(checks)
 			if err != nil {
@@ -113,7 +153,7 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 		})}
 
 		creates := 0
-		if i == len(tests)-1 {
+		if tc.http == 200 && tc.change != "preview" {
 			operator.EXPECT().GetNodeEx(gomock.Any(), node.Name, "").Return(&node, nil)
 			operator.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c *v1.Cluster) (*v1.Cluster, error) {
 				creates++
@@ -124,14 +164,42 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 		}
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/clusters"+tc.query, bytes.NewReader(body))
 		request.Header.Set("Content-Type", restful.MIME_JSON)
+		switch tc.change {
+		case "preview", "direct":
+		case "invalid":
+			request.Header.Set(v1.PreflightConfirmationHeader, "v1:zz:zz")
+		case "duplicate":
+			request.Header.Add(v1.PreflightConfirmationHeader, original)
+			request.Header.Add(v1.PreflightConfirmationHeader, original)
+		default:
+			request.Header.Set(v1.PreflightConfirmationHeader, original)
+		}
 		response := httptest.NewRecorder()
 		api.ServeHTTP(response, request)
 		require.Equal(t, tc.http, response.Code, response.Body.String())
+		require.Equal(t, creates, writes.created-before)
+		if tc.http == 400 {
+			require.Zero(t, indexer.calls)
+			require.Zero(t, probes)
+			continue
+		}
+		require.Equal(t, 1, indexer.calls, "one inventory resolution per preview or create")
 		require.Equal(t, 1, probes)
-		require.Equal(t, creates, writes.created)
 		if creates == 0 {
 			var preview v1.ClusterCreatePreview
 			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &preview))
+			require.NotNil(t, preview.Confirmation)
+			if tc.change == "preview" {
+				original = preview.Confirmation.HeaderValue()
+				require.True(t, v1.ValidPreflightConfirmation(original))
+			}
+			if tc.http == 409 {
+				require.NotEqual(t, original, preview.Confirmation.HeaderValue())
+				var rejection clusterPreflightRejection
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &rejection))
+				require.Equal(t, "PreflightChanged", rejection.Reason)
+				require.Contains(t, string(rejection.PackagePlan.Raw), packages[0].Transport.Digest)
+			}
 			require.NotNil(t, preview.Preflight)
 			require.Equal(t, tc.status, preview.Preflight.Status)
 			require.Contains(t, response.Body.String(), cri.Transport.Digest)
@@ -139,7 +207,7 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 			require.Contains(t, response.Body.String(), string(v1.ClusterInstalling))
 		}
 	}
-	require.Equal(t, 1, writes.created)
+	require.Equal(t, 2, writes.created)
 }
 
 func configurePreflightTestDelivery(t *testing.T, h *handler, registryHost, kubeVersion, criVersion string) delivery.PackageEntry {
@@ -180,7 +248,7 @@ func configurePreflightTestDelivery(t *testing.T, h *handler, registryHost, kube
 		component("k8s", "k8s", kubeVersion, delivery.ContentProfileK8s, "a"), cri,
 		component("k8s-extension", "k8s-extension", "v1", delivery.ContentProfileExtension, "b"),
 	}
-	h.deliveryIndexer = preflightInventory{inventory}
+	h.deliveryIndexer = &preflightInventory{inventory: inventory}
 	return cri
 }
 
@@ -194,9 +262,13 @@ func (s preflightConfigMaps) GetConfigMap(_ context.Context, name string) (*v1.C
 	return &cm, nil
 }
 
-type preflightInventory struct{ inventory *delivery.PackageInventory }
+type preflightInventory struct {
+	inventory *delivery.PackageInventory
+	calls     int
+}
 
-func (s preflightInventory) Index(context.Context, string) (*delivery.PackageInventory, error) {
+func (s *preflightInventory) Index(context.Context, string) (*delivery.PackageInventory, error) {
+	s.calls++
 	return s.inventory, nil
 }
 
@@ -214,4 +286,59 @@ type preflightOperationStore struct {
 func (s *preflightOperationStore) CreateOperation(_ context.Context, op *operations.Operation) (*operations.Operation, error) {
 	s.created++
 	return op, nil
+}
+
+func TestClusterConfirmationCORS(t *testing.T) {
+	api := restful.NewContainer()
+	api.Filter(ClusterConfirmationCORS)
+	api.Add(SetupWebService(nil))
+	req := httptest.NewRequest(http.MethodOptions, "/api/core.kubeclipper.io/v1/clusters", nil)
+	req.Header.Set("Origin", "https://console.example")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "content-type,x-kc-preflight-confirmation")
+	res := httptest.NewRecorder()
+	api.ServeHTTP(res, req)
+	require.Equal(t, 204, res.Code)
+	require.Contains(t, res.Header().Get("Access-Control-Allow-Headers"), v1.PreflightConfirmationHeader)
+	require.Empty(t, res.Header().Get("Access-Control-Allow-Origin"))
+}
+
+func TestConfirmationIgnoresNoiseAndPreservesMasterOrder(t *testing.T) {
+	c := &v1.Cluster{CertSANs: []string{"a", "b"}, Masters: v1.WorkerNodeList{{ID: "first"}, {ID: "second"}}}
+	c.Status.Registries = []v1.RegistrySpec{{Host: "registry", RegistryAuth: &v1.RegistryAuth{Password: "one"}}}
+	meta := &component.ExtraMetadata{Masters: component.NodeList{{ID: "first", UID: "uid"}}}
+	report := v1.ClusterPreflightReport{Nodes: []v1.NodePreflightResult{{ID: "first", Checks: []v1.PreflightCheck{
+		{Name: "disk", Path: "/data", Status: v1.PreflightWarning, ReasonCode: "BelowRecommended", ThresholdBytes: 42},
+		{Name: "memory", Status: v1.PreflightWarning},
+	}}}}
+	digest := func() v1.PreflightConfirmation {
+		visible, err := previewCluster(c)
+		require.NoError(t, err)
+		require.Nil(t, visible.Status.Registries[0].RegistryAuth)
+		confirm, err := createConfirmation(visible, meta, report, "5400")
+		require.NoError(t, err)
+		return *confirm
+	}
+	a, b := "a", "b"
+	c.ContainerRuntime.Registries = []v1.CRIRegistry{{RegistryRef: &a}, {RegistryRef: &b}}
+	initial := digest()
+	slices.Reverse(c.ContainerRuntime.Registries)
+	c.CreationTimestamp = metav1.Now()
+	c.Status.Registries[0].RegistryAuth.Password = "two"
+	slices.Reverse(c.CertSANs)
+	checks := report.Nodes[0].Checks
+	checks[0].Actual = "10 GiB"
+	checks[0].Expected = "translated"
+	slices.Reverse(checks)
+	require.Equal(t, initial, digest())
+	checks[1].ThresholdBytes++
+	require.NotEqual(t, initial.WarningDigest, digest().WarningDigest)
+	checks[1].ThresholdBytes--
+	checks[1].ReasonCode = "Changed"
+	require.NotEqual(t, initial.WarningDigest, digest().WarningDigest)
+	slices.Reverse(c.Masters)
+	require.NotEqual(t, initial.PlanDigest, digest().PlanDigest)
+	slices.Reverse(c.Masters)
+	c.ResolvedImageRegistry = "registry/team"
+	require.NotEqual(t, initial.PlanDigest, digest().PlanDigest)
 }

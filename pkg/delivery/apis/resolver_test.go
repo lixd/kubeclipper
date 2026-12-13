@@ -329,3 +329,42 @@ func resolverPolicy() *SupportPolicy {
 	}
 	return policy
 }
+
+func TestUpgradeKeepsInstalledDigest(t *testing.T) {
+	req := ResolveRequest{KubernetesVersion: "v1.36.0", Arch: "amd64"}
+	inv, policy := resolverCatalog(), resolverPolicy()
+	installed, err := ResolveArtifacts(inv, policy, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pinned = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	installed.Components[1].Transport.Digest = pinned
+	installed.KubernetesVersion = "v1.35.0"
+	installed.Components[0].Version = installed.KubernetesVersion
+	plan, err := BuildUpgradePlan(installed, inv, policy, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Components[1].Transport.Digest != pinned || plan.Components[0].Version != req.KubernetesVersion || installed.Components[0].Version != installed.KubernetesVersion {
+		t.Fatal("wrong upgrade plan")
+	}
+	incompatible := resolverPolicy()
+	rule := &incompatible.Spec.Policies[0]
+	rule.Constraints = []VersionRelation{{When: RelationSelector{Kind: "cri", Name: "containerd", Version: "2.1.0"}, Forbids: []RelationSelector{{Kind: "cni", Name: "calico", Version: "v3.30.0"}}}}
+	if _, err = BuildUpgradePlan(installed, inv, incompatible, req); err == nil {
+		t.Fatal("accepted incompatible installed CRI and CNI")
+	}
+	missing := *installed
+	missing.Components = missing.Components[:2]
+	if _, err = BuildUpgradePlan(&missing, inv, policy, req); err == nil {
+		t.Fatal("synthesized missing required slot")
+	}
+	inv.Spec.Packages = inv.Spec.Packages[:1]
+	if _, err = BuildUpgradePlan(installed, inv, policy, req); err != nil {
+		t.Fatalf("required live tags for unchanged slots: %v", err)
+	}
+	installed.Components = append(installed.Components, installed.Components[0])
+	if _, err := BuildUpgradePlan(installed, inv, policy, req); err == nil {
+		t.Fatal("duplicate k8s accepted")
+	}
+}

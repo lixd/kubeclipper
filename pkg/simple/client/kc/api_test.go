@@ -156,3 +156,17 @@ func TestOperationControlUsesCASPreconditions(t *testing.T) {
 		})
 	}
 }
+
+func TestSubmitClusterUpgradeReturnsReservation(t *testing.T) {
+	cli := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != clustersPath+"/demo/upgrade" {
+			t.Errorf("unexpected request: %v", r.URL)
+		}
+		w.Header().Set("X-Operation-Name", "owned-upgrade")
+		w.WriteHeader(http.StatusOK)
+	})
+	name, err := cli.SubmitClusterUpgrade(context.Background(), "demo", nil)
+	if err != nil || name != "owned-upgrade" {
+		t.Fatalf("got name %q, err %v", name, err)
+	}
+}

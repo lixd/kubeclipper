@@ -64,6 +64,9 @@ func Sync(ctx context.Context, manifest *Manifest, options *SyncOptions) (SyncRe
 	if err := manifest.Validate(); err != nil {
 		return result, err
 	}
+	if err := manifest.checkLock(); err != nil {
+		return result, err
+	}
 	options.Registry = strings.TrimRight(strings.TrimSpace(options.Registry), "/")
 	if options.Registry == "" {
 		return result, fmt.Errorf("target Registry is required")
@@ -89,7 +92,23 @@ func Sync(ctx context.Context, manifest *Manifest, options *SyncOptions) (SyncRe
 		sourceOptions = []crane.Option{crane.WithContext(ctx), crane.WithAuth(authn.Anonymous)}
 	}
 
-	for _, group := range groupArtifacts(manifest.Artifacts) {
+	groups := groupArtifacts(manifest.Artifacts)
+	// Resolve the complete locked selection before the first destination write.
+	// Retain the immutable descriptors so validation and copying share one read.
+	pinned := make(map[string]*artifactSource)
+	if manifest.Locked() {
+		for _, g := range groups {
+			if len(selectedArtifacts(g.Artifacts, options.Arch)) == 0 {
+				return result, fmt.Errorf("%s missing requested platform linux/%s", g.Target, options.Arch)
+			}
+			root, err := manifest.readSource(g, options.Arch, sourceOptions, options.Bundle)
+			if err != nil {
+				return result, fmt.Errorf("validate source %s: %w", g.Source, err)
+			}
+			pinned[g.Target] = root
+		}
+	}
+	for _, group := range groups {
 		selected := selectedArtifacts(group.Artifacts, options.Arch)
 		if len(selected) == 0 {
 			continue
@@ -97,14 +116,12 @@ func Sync(ctx context.Context, manifest *Manifest, options *SyncOptions) (SyncRe
 		destination := options.Registry + "/" + group.Target
 		var expected string
 		var content any
-		if options.Bundle != nil {
-			var source *artifactSource
-			source, err = options.Bundle.source(group.Target)
-			if err == nil {
-				expected, content, err = validateSource(source, selected, options.Arch)
-			}
-		} else {
-			expected, content, err = loadAndValidateSource(group.Source, selected, options.Arch, sourceOptions)
+		source := pinned[group.Target]
+		if source == nil {
+			source, err = manifest.readSource(group, options.Arch, sourceOptions, options.Bundle)
+		}
+		if err == nil {
+			expected, content, err = validateSource(source, selected, options.Arch)
 		}
 		if err != nil {
 			return result, fmt.Errorf("validate source %s: %w", group.Source, err)
@@ -114,12 +131,33 @@ func Sync(ctx context.Context, manifest *Manifest, options *SyncOptions) (SyncRe
 			return result, fmt.Errorf("inspect target %s: %w", destination, err)
 		}
 		if exists {
-			if actual == expected {
-				result.Skipped++
-				writeStatus(options.Out, "skip", destination, expected)
-				continue
+			if actual != expected {
+				if options.Arch == ArchAll || len(selected[0].Platforms) == 0 {
+					return result, tagConflict(destination, options.Arch, expected, actual)
+				}
+				root, readErr := byDigest(destination, actual, destinationOptions)
+				if readErr != nil {
+					return result, fmt.Errorf("inspect target %s@%s: %w", destination, actual, readErr)
+				}
+				if err = manifest.locked(group.Target).verify(root, options.Arch); err != nil {
+					return result, fmt.Errorf("target tag conflict: %w", err)
+				}
+				platform := "linux/" + options.Arch
+				if root.index == nil {
+					return result, tagConflict(destination, platform, expected, actual)
+				}
+				child, selectErr := platformDescriptor(root.index, platform)
+				if selectErr != nil {
+					return result, fmt.Errorf("%w: %w", tagConflict(destination, platform, expected, actual), selectErr)
+				}
+				if child.Digest.String() != expected {
+					return result, tagConflict(destination, platform, expected, child.Digest.String())
+				}
 			}
-			return result, fmt.Errorf("target tag conflict: %s expected=%s actual=%s", destination, expected, actual)
+
+			result.Skipped++
+			writeStatus(options.Out, "skip", destination, expected)
+			continue
 		}
 		if err = writeContent(destination, content, destinationOptions); err != nil {
 			return result, fmt.Errorf("copy %s to %s: %w", group.Source, destination, err)
@@ -135,6 +173,18 @@ func Sync(ctx context.Context, manifest *Manifest, options *SyncOptions) (SyncRe
 		writeStatus(options.Out, "copy", destination, expected)
 	}
 	return result, nil
+}
+
+func tagConflict(ref, platform, expected, actual string) error {
+	return fmt.Errorf("target tag conflict: %s platform=%s expected=%s actual=%s; use a new registry prefix or import all into an empty target", ref, platform, expected, actual)
+}
+
+func byDigest(ref, digest string, opts []crane.Option) (*artifactSource, error) {
+	parsed, err := name.ParseReference(ref, crane.GetOptions(opts...).Name...)
+	if err != nil {
+		return nil, err
+	}
+	return remoteSource(parsed.Context().Digest(digest).Name(), opts)
 }
 
 func groupArtifacts(artifacts []Artifact) []artifactGroup {
@@ -170,19 +220,6 @@ func selectedArtifacts(artifacts []Artifact, arch string) []Artifact {
 		}
 	}
 	return result
-}
-
-func loadAndValidateSource(
-	source string,
-	artifacts []Artifact,
-	arch string,
-	sourceOptions []crane.Option,
-) (digest string, content any, err error) {
-	descriptor, err := remoteSource(source, sourceOptions)
-	if err != nil {
-		return "", nil, err
-	}
-	return validateSource(descriptor, artifacts, arch)
 }
 
 //nolint:gocyclo // OCI indexes and manifests require distinct digest and provenance paths.
@@ -370,12 +407,26 @@ func platformDescriptor(index v1.ImageIndex, platform string) (v1.Descriptor, er
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	parts := strings.SplitN(platform, "/", 2)
+	parts := strings.Split(platform, "/")
+	var match *v1.Descriptor
 	for i := range manifest.Manifests {
 		descriptor := &manifest.Manifests[i]
 		if descriptor.Platform != nil && descriptor.Platform.OS == parts[0] && descriptor.Platform.Architecture == parts[1] {
-			return *descriptor, nil
+			variant := descriptor.Platform.Variant
+			if len(parts) == 3 && variant != parts[2] {
+				continue
+			}
+			if len(parts) == 2 && variant != "" && !(parts[1] == "arm64" && variant == "v8") && !(parts[1] == "amd64" && variant == "v1") {
+				continue
+			}
+			if match != nil {
+				return v1.Descriptor{}, fmt.Errorf("duplicate platform %s: %s and %s", platform, match.Digest, descriptor.Digest)
+			}
+			match = descriptor
 		}
+	}
+	if match != nil {
+		return *match, nil
 	}
 	return v1.Descriptor{}, fmt.Errorf("source index does not contain platform %s", platform)
 }

@@ -151,3 +151,16 @@ func TestImportDryRunPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestImportLockedManifestCannotUseTagsOnMissingLock(t *testing.T) {
+	t.Setenv("KC_DOWNLOAD_URL", "invalid")
+	path := filepath.Join(t.TempDir(), "manifest.yaml")
+	data := strings.Replace(importTestManifest, "metadata:", "metadata:\n  lockRequired: true", 1)
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := ImportOptions{ManifestPath: path, Target: "mirror.local/kc", DryRun: true}
+	if err := opts.Run(nil); err == nil || !strings.Contains(err.Error(), "requires release-lock.yaml") {
+		t.Fatalf("expected local lock error, got %v", err)
+	}
+}

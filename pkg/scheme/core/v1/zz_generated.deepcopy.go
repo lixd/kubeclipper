@@ -523,6 +523,12 @@ func (in *ClusterStatus) DeepCopyInto(out *ClusterStatus) {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
+	if in.Upgrade != nil {
+		u := *in.Upgrade
+		u.TargetPlan = in.Upgrade.TargetPlan.DeepCopy()
+		u.Nodes = append([]UpgradeNodeStatus(nil), in.Upgrade.Nodes...)
+		out.Upgrade = &u
+	}
 	if in.PackagePlan != nil {
 		in, out := &in.PackagePlan, &out.PackagePlan
 		*out = new(runtime.RawExtension)

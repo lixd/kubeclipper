@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/kubeclipper/kubeclipper/pkg/component"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
@@ -58,6 +59,7 @@ func (e CommandStepExecutor) Reconcile(ctx context.Context, task *operations.Ope
 	commands = append(commands, payload.Step.Commands...)
 	commands = append(commands, payload.Step.AfterRunCommands...)
 	var response []byte
+	outputs := map[string]string{}
 	for index := range commands {
 		command := &commands[index]
 		if err := ctx.Err(); err != nil {
@@ -69,11 +71,22 @@ func (e CommandStepExecutor) Reconcile(ctx context.Context, task *operations.Ope
 			if len(command.ShellCommand) == 0 {
 				return operations.TaskResult{}, fmt.Errorf("shell command must not be empty")
 			}
-			if _, err := cmdutil.RunCmdWithContext(ctx, payload.DryRun, command.ShellCommand[0], command.ShellCommand[1:]...); err != nil {
+			result, err := cmdutil.RunCmdWithContext(ctx, payload.DryRun, command.ShellCommand[0], command.ShellCommand[1:]...)
+			if err != nil {
 				if ctx.Err() != nil {
 					return operations.TaskResult{}, fmt.Errorf("run shell command: %w", ctx.Err())
 				}
 				return operations.TaskResult{}, fmt.Errorf("run shell command: %w", err)
+			}
+			if strings.HasPrefix(payload.Step.Name, "VerifyUpgrade-") && !payload.DryRun {
+				fields := strings.Fields(result.StdOut())
+				if len(fields) < 2 || len(fields) > 3 || len(result.StdOut()) > operations.MaxOutputValueSize || fields[0] != strings.TrimPrefix(payload.Step.Name, "VerifyUpgrade-") {
+					return operations.TaskResult{}, fmt.Errorf("invalid upgrade verification output")
+				}
+				outputs["hostname"], outputs["kubeletVersion"] = fields[0], fields[1]
+				if len(fields) == 3 {
+					outputs["apiVersion"] = fields[2]
+				}
 			}
 		case corev1.CommandTemplateRender:
 			if err := e.renderTemplate(ctx, command.Template, payload.DryRun); err != nil {
@@ -92,7 +105,8 @@ func (e CommandStepExecutor) Reconcile(ctx context.Context, task *operations.Ope
 	if len(response) > operations.MaxOutputValueSize {
 		return operations.TaskResult{}, fmt.Errorf("step response exceeds %d bytes", operations.MaxOutputValueSize)
 	}
-	return operations.TaskResult{Outputs: map[string]string{"response": string(response)}}, nil
+	outputs["response"] = string(response)
+	return operations.TaskResult{Outputs: outputs}, nil
 }
 
 func (CommandStepExecutor) renderTemplate(ctx context.Context, command *corev1.TemplateCommand, dryRun bool) error {

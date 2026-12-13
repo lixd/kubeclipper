@@ -16,7 +16,28 @@
 
 package v1
 
-import "time"
+import (
+	"regexp"
+	"time"
+)
+
+const PreflightConfirmationHeader = "X-KC-Preflight-Confirmation"
+
+type PreflightConfirmation struct {
+	SchemaVersion string `json:"schemaVersion"`
+	PlanDigest    string `json:"planDigest"`
+	WarningDigest string `json:"warningDigest"`
+}
+
+func (c PreflightConfirmation) HeaderValue() string {
+	return c.SchemaVersion + ":" + c.PlanDigest + ":" + c.WarningDigest
+}
+
+var confirmationFormat = regexp.MustCompile(`^v1:[0-9a-f]{64}:[0-9a-f]{64}$`)
+
+func ValidPreflightConfirmation(value string) bool {
+	return confirmationFormat.MatchString(value)
+}
 
 const (
 	AgentClusterPreflightPath    = "/v1/cluster-preflight"
@@ -37,16 +58,19 @@ const (
 // ClusterCreatePreview extends the existing dry-run Cluster response.
 type ClusterCreatePreview struct {
 	Cluster
-	Preflight *ClusterPreflightReport `json:"preflight,omitempty"`
+	Confirmation *PreflightConfirmation  `json:"confirmation,omitempty"`
+	Preflight    *ClusterPreflightReport `json:"preflight,omitempty"`
 }
 
 type PreflightCheck struct {
-	Name     string          `json:"name"`
-	Path     string          `json:"path,omitempty"`
-	Status   PreflightStatus `json:"status"`
-	Actual   string          `json:"actual,omitempty"`
-	Expected string          `json:"expected,omitempty"`
-	Reason   string          `json:"reason,omitempty"`
+	Name           string          `json:"name"`
+	Path           string          `json:"path,omitempty"`
+	Status         PreflightStatus `json:"status"`
+	Actual         string          `json:"actual,omitempty"`
+	Expected       string          `json:"expected,omitempty"`
+	ReasonCode     string          `json:"reasonCode,omitempty"`
+	ThresholdBytes int64           `json:"thresholdBytes,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
 }
 
 type NodePreflightResult struct {

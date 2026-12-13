@@ -156,6 +156,7 @@ func (s *APIServer) PrepareRun(stopCh <-chan struct{}) error {
 	s.container = restful.NewContainer()
 	s.container.DoNotRecover(false)
 	s.container.Filter(filters.LogRequestAndResponse)
+	s.container.Filter(corev1.ClusterConfirmationCORS)
 	s.container.Router(restful.CurlyRouter{})
 	s.container.RecoverHandler(func(panicReason any, httpWriter http.ResponseWriter) {
 		filters.LogStackOnRecover(panicReason, httpWriter)

@@ -555,6 +555,9 @@ func (l *CreateClusterOptions) RunCreate() error {
 	if err != nil {
 		return fmt.Errorf("cluster preflight failed: %w", err)
 	}
+	if preview.Confirmation == nil || !v1.ValidPreflightConfirmation(preview.Confirmation.HeaderValue()) {
+		return fmt.Errorf("server did not return a supported preflight confirmation; check server version")
+	}
 	if preview.Preflight == nil {
 		return fmt.Errorf("server did not return a node preflight report")
 	}
@@ -582,9 +585,24 @@ func (l *CreateClusterOptions) RunCreate() error {
 		}
 		return fmt.Errorf("node preflight %s; run with --dry-run to see the node report", preview.Preflight.Status)
 	}
-	resp, err := l.Client.CreateClusterWithPreflightWarnings(ctx, c, l.AcceptPreflightWarnings)
+	resp, err := l.Client.CreateClusterWithPreflightWarnings(ctx, c, l.AcceptPreflightWarnings, preview.Confirmation)
 	if err != nil {
 		var preflightErr *kc.ClusterPreflightError
+		if errors.As(err, &preflightErr) && preflightErr.Code == 409 && preflightErr.Confirmation != nil {
+			updated, decodeErr := deliveryapis.DecodeResolvedArtifactPlan(preflightErr.PackagePlan)
+			if decodeErr != nil {
+				return errors.Join(err, decodeErr)
+			}
+			if l.PrintFlags.Format() == "table" {
+				if printErr := printClusterPreflight(l.Out, updated); printErr != nil {
+					return errors.Join(err, printErr)
+				}
+			}
+			if printErr := l.PrintFlags.Print(preflightPrinter{Preflight: preflightErr.Report, PackagePlan: updated}, l.Out); printErr != nil {
+				return errors.Join(err, printErr)
+			}
+			return fmt.Errorf("%w; plan %s -> %s, warnings %s -> %s; review and rerun kcctl", err, preview.Confirmation.PlanDigest, preflightErr.Confirmation.PlanDigest, preview.Confirmation.WarningDigest, preflightErr.Confirmation.WarningDigest)
+		}
 		if errors.As(err, &preflightErr) && l.PrintFlags.Format() == "table" {
 			if printErr := l.PrintFlags.Print(preflightPrinter{Preflight: preflightErr.Report}, l.Out); printErr != nil {
 				return errors.Join(err, printErr)

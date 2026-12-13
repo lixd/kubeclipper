@@ -174,6 +174,8 @@ func checkNodeMemory(total uint64, err error, controlPlane bool) corev1.Prefligh
 		check.Reason = "insufficient control-plane memory"
 	case total < recommendedMemory:
 		check.Status = corev1.PreflightWarning
+		check.ReasonCode = "BelowRecommended"
+		check.ThresholdBytes = recommendedMemory
 		check.Reason = "below the recommended total memory"
 	}
 	if total > 0 {
@@ -232,6 +234,8 @@ func checkNodeDisk(ctx context.Context, dataPath string) corev1.PreflightCheck {
 		check.Reason = "below the minimum free disk space for installation"
 	case usage.Free < recommendedDisk:
 		check.Status = corev1.PreflightWarning
+		check.ReasonCode = "BelowRecommended"
+		check.ThresholdBytes = recommendedDisk
 		check.Reason = "below the recommended free disk space"
 	}
 	return check

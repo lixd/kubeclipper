@@ -10,8 +10,8 @@ registries:
 bootstrap:
   kubeclipperVersion: v2.0.12
   etcdVersion: 3.5.21
-  consoleVersion: v1.6.1-oci.2169a47
-  consoleSourceRevision: 2169a47501f7b3267e04f5fc445e835f65a70a97
+  consoleVersion: v1.6.1-oci.339ebb4
+  consoleSourceRevision: 339ebb4b59d8245a2dc0df3a3395b6bb966ea2d1
   registryVersion: 3.1.1
   caddyVersion: 2.10.2
   registry:

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -436,6 +437,75 @@ func TestBundleRejectsUnsafeEntries(t *testing.T) {
 		if bundle, err := OpenBundle(t.Context(), path); err == nil {
 			_ = bundle.Close()
 			t.Fatalf("unsafe archive entry accepted: %+v", entry)
+		}
+	}
+}
+
+func TestSameTagPlatformSync(t *testing.T) {
+	m, src, _ := bundleSourceFixture(t)
+	exported, err := Export(t.Context(), m, ExportOptions{Output: t.TempDir(), SourceOptions: src})
+	require.NoError(t, err)
+	b, err := OpenBundle(t.Context(), exported.Bundle)
+	require.NoError(t, err)
+	defer b.Close()
+	for _, offline := range []bool{false, true} {
+		var writes atomic.Int64
+		handler := registryserver.New()
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" && r.Method != "HEAD" {
+				writes.Add(1)
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		defer target.Close()
+		prefix := strings.TrimPrefix(target.URL, "http://") + "/test"
+		opts := &SyncOptions{Registry: prefix, Config: &registryconfig.Config{Registry: prefix, Scheme: "http"}, SourceOptions: src}
+		if offline {
+			opts.Bundle = b
+			opts.SourceOptions = []crane.Option{crane.WithTransport(forbiddenSourceTransport{t})}
+		}
+		_, err = Sync(t.Context(), m, opts)
+		require.NoError(t, err)
+		before := writes.Load()
+		for _, arch := range []string{ArchAMD64, ArchARM64} {
+			opts.Arch = arch
+			result, err := Sync(t.Context(), m, opts)
+			require.NoError(t, err)
+			require.Equal(t, 3, result.Skipped)
+			require.Equal(t, before, writes.Load())
+			for _, g := range groupArtifacts(m.Artifacts) {
+				root, err := b.source(g.Target)
+				require.NoError(t, err)
+				got, err := crane.Head(prefix+"/"+g.Target, crane.Insecure)
+				require.NoError(t, err)
+				require.Equal(t, root.Digest, got.Digest)
+			}
+		}
+		single := prefix + "/single"
+		reverse := *opts
+		reverse.Registry = single
+		reverse.Config = &registryconfig.Config{Registry: single, Scheme: "http"}
+		reverse.Arch = ArchAMD64
+		_, err = Sync(t.Context(), m, &reverse)
+		require.NoError(t, err)
+		before = writes.Load()
+		reverse.Arch = ArchAll
+		_, err = Sync(t.Context(), m, &reverse)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "target tag conflict")
+		require.Equal(t, before, writes.Load())
+		ref := prefix + "/" + m.Artifacts[0].Target
+		amd := mutate.IndexAddendum{Add: bundleTestImage(t, ArchAMD64), Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: ArchAMD64}}}
+		arm := amd
+		arm.Descriptor.Platform = &v1.Platform{OS: "linux", Architecture: ArchARM64}
+		opts.Arch = ArchAMD64
+		for _, bad := range []any{mutate.AppendManifests(empty.Index, amd), mutate.AppendManifests(empty.Index, arm), mutate.AppendManifests(empty.Index, amd, amd)} {
+			require.NoError(t, writeContent(ref, bad, []crane.Option{crane.Insecure}))
+			before = writes.Load()
+			_, err = Sync(t.Context(), m, opts)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "target tag conflict")
+			require.Equal(t, before, writes.Load())
 		}
 	}
 }

@@ -21,7 +21,7 @@ import (
 )
 
 func NewCmdRegistryExport(o *RegistryOptions) *cobra.Command {
-	var manifestPath, output, username, password, packageRegistry string
+	var lockPath, manifestPath, output, username, password, packageRegistry string
 	cmd := &cobra.Command{
 		Use:   "export [--manifest <release-manifest.yaml>] [--output <directory>]",
 		Short: "export a complete multi-platform release and a separate Registry bootstrap bundle",
@@ -42,6 +42,9 @@ the offline Registry. Neither export nor import requires a container runtime.`,
 			if err != nil {
 				return err
 			}
+			if err = manifest.LoadLock(ctx, lockPath, releasemanifest.Downloader{}, packageRegistry == "" && manifestPath == ""); err != nil {
+				return err
+			}
 			source, err := sourceRegistryOptions(ctx, username, password)
 			if err != nil {
 				return err
@@ -56,6 +59,7 @@ the offline Registry. Neither export nor import requires a container runtime.`,
 			return err
 		},
 	}
+	cmd.Flags().StringVar(&lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "release manifest file overriding the embedded release inventory")
 	cmd.Flags().StringVar(&packageRegistry, "package-registry", "", "source registry prefix overriding KCZONE and manifest locations")
 	cmd.Flags().StringVar(&output, "output", "./offline", "output directory for the release and Registry bootstrap archives")

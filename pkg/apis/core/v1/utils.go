@@ -71,7 +71,7 @@ func getSteps(c component.Interface, action v1.StepAction) ([]v1.Step, error) {
 	}
 }
 
-func (h *handler) parseOperationFromCluster(extraMetadata *component.ExtraMetadata, c *v1.Cluster, action v1.StepAction, operator cluster.Operator) (*v1.Operation, error) {
+func (h *handler) parseOperationFromCluster(extraMetadata *component.ExtraMetadata, c *v1.Cluster, action v1.StepAction) (*v1.Operation, error) {
 	var steps []v1.Step
 	region := extraMetadata.Masters[0].Region
 	if c.Labels == nil {
@@ -93,7 +93,7 @@ func (h *handler) parseOperationFromCluster(extraMetadata *component.ExtraMetada
 		return nil, err
 	}
 	stepNodes := utils.UnwrapNodeList(extraMetadata.GetAllNodes())
-	cSteps, err := clusteroperation.GetCriStep(ctx, c, operator, action, stepNodes)
+	cSteps, err := clusteroperation.BuildCriStep(ctx, c, c.Status.Registries, action, stepNodes)
 	if err != nil {
 		return nil, err
 	}

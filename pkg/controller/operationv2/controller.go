@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 	"unicode/utf8"
 
@@ -147,6 +148,24 @@ func (r *OperationReconciler) reconcileOperation(
 	}
 	if !owned {
 		return reconcile.Result{RequeueAfter: defaultWaitRequeue}, nil
+	}
+	if op.Spec.Action == corev1.OperationUpgradeCluster {
+		if r.Clusters == nil {
+			return reconcile.Result{}, fmt.Errorf("cluster store required for upgrade")
+		}
+		c, readErr := r.Clusters.GetClusterEx(ctx, op.Spec.TargetRef.Name, "")
+		if readErr != nil && !apierrors.IsNotFound(readErr) {
+			return reconcile.Result{}, readErr
+		}
+		if readErr != nil || !operationbuilder.MatchesUpgrade(c, op) || c.Status.Phase != corev1.ClusterUpgrading || c.Status.Upgrade.RetryGeneration != op.Spec.RetryGeneration {
+			return r.failInvalidFacts(ctx, op, lock, tasks, fmt.Errorf("upgrade reservation lost"))
+		}
+		if c.Status.Upgrade.Stage != "Running" || c.Status.Upgrade.OperationUID == "" {
+			return reconcile.Result{RequeueAfter: conflictRequeue}, nil
+		}
+		if retryRequested && hasActiveTask(taskPointers(tasks)) {
+			return reconcile.Result{RequeueAfter: defaultWaitRequeue}, nil
+		}
 	}
 	component := operationbuilder.IsComponentAction(op.Spec.Action) &&
 		op.Annotations[operationbuilder.ComponentOwnerAnnotation] == string(op.Spec.TargetRef.UID)
@@ -593,6 +612,31 @@ func (r *OperationReconciler) createAttempts(
 		}
 		candidates = append(candidates, candidate{node: node, attempt: attempt})
 	}
+	if op.Spec.Action == corev1.OperationUpgradeCluster {
+		current, readErr := r.Clusters.GetClusterEx(ctx, op.Spec.TargetRef.Name, "")
+		if readErr != nil {
+			return false, false, readErr
+		}
+		if !operationbuilder.MatchesUpgrade(current, op) || current.Status.Phase != corev1.ClusterUpgrading || current.Status.Upgrade.Stage != "Running" || current.Status.Upgrade.RetryGeneration != op.Spec.RetryGeneration {
+			return false, false, &invalidExecutionFactsError{cause: fmt.Errorf("upgrade no longer owns cluster")}
+		}
+		candidate := current.DeepCopy()
+		prepareErr := operationbuilder.PrepareUpgradeStep(ctx, candidate, facts.Step)
+		if prepareErr != nil {
+			candidate.Status.Upgrade.LastError = prepareErr.Error()
+		}
+		if !reflect.DeepEqual(candidate.Status.Upgrade, current.Status.Upgrade) {
+			if _, err = r.Clusters.UpdateCluster(ctx, candidate); err != nil {
+				return false, false, err
+			}
+			if prepareErr == nil {
+				return true, true, nil
+			}
+		}
+		if prepareErr != nil {
+			return false, false, &invalidExecutionFactsError{cause: prepareErr}
+		}
+	}
 	payload, err := materializePayload(facts.Step, op.Spec.Steps, allTasks)
 	if err != nil {
 		return false, false, &invalidExecutionFactsError{cause: err}
@@ -690,6 +734,25 @@ func (r *OperationReconciler) finish(
 		}
 		if !complete {
 			return reconcile.Result{}, fmt.Errorf("refusing to mark incomplete operation %q succeeded", op.Name)
+		}
+	}
+	if phase == operations.OperationSucceeded && op.Spec.Action == corev1.OperationUpgradeCluster {
+		c, readErr := r.Clusters.GetClusterEx(ctx, op.Spec.TargetRef.Name, "")
+		if readErr != nil {
+			return reconcile.Result{}, readErr
+		}
+		if !operationbuilder.MatchesUpgrade(c, op) || c.Status.Phase != corev1.ClusterUpgrading || c.Status.Upgrade.Stage != "Running" || c.Status.Upgrade.RetryGeneration != op.Spec.RetryGeneration {
+			phase, reason, message = operations.OperationFailed, operations.OperationReasonInvalidExecutionFacts, "upgrade no longer owns cluster"
+		} else {
+			candidate := c.DeepCopy()
+			if recoveryErr := operationbuilder.RecoverUpgrade(ctx, candidate, true, false); recoveryErr != nil {
+				phase, reason, message = operations.OperationFailed, operations.OperationReasonStepFailed, "upgrade verification or node recovery failed; inspect cluster upgrade status"
+			}
+			if !reflect.DeepEqual(c.Status.Upgrade, candidate.Status.Upgrade) {
+				if _, err = r.Clusters.UpdateCluster(ctx, candidate); err != nil {
+					return resultForConflict(err)
+				}
+			}
 		}
 	}
 	status := op.Status

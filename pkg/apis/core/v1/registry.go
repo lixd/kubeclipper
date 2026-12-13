@@ -134,6 +134,10 @@ func SetupWebService(h *handler) *restful.WebService {
 			Required(false).DataType("boolean")).
 		Param(webservice.QueryParameter(corev1.AcceptPreflightWarningsParam, "accept cluster preflight warnings").
 			Required(false).DataType("boolean")).
+		Param(webservice.HeaderParameter(corev1.PreflightConfirmationHeader, "v1:<planDigest>:<warningDigest> from dryRun; required to accept warnings").Required(false).DataType("string")).
+		Returns(http.StatusBadRequest, "Invalid confirmation header", nil).
+		Returns(http.StatusConflict, "PreflightChanged", clusterPreflightRejection{}).
+		Returns(http.StatusUnprocessableEntity, "Preflight failed, unverified or not acknowledged", clusterPreflightRejection{}).
 		Returns(http.StatusOK, http.StatusText(http.StatusOK), corev1.ClusterCreatePreview{}))
 
 	webservice.Route(webservice.PUT("/clusters/{name}").
@@ -430,6 +434,7 @@ func SetupWebService(h *handler) *restful.WebService {
 		To(h.ResetClusterStatus).
 		Metadata(restfulspec.KeyOpenAPITags, []string{CoreClusterTag}).
 		Doc("reset cluster status.").
+		Param(webservice.QueryParameter("cancelUpgrade", "Cancel the named unpublished upgrade reservation.").Required(false).DataType("string")).
 		Param(webservice.QueryParameter(query.ParamDryRun, "dry run upgrade cluster.").
 			Required(false).DataType("boolean")).
 		Param(webservice.PathParameter(query.ParameterName, "cluster name").
@@ -1090,4 +1095,16 @@ func AddToContainer(c *restful.Container, clusterOperator cluster.Operator,
 	webservice := SetupWebService(h)
 	c.Add(webservice)
 	return nil
+}
+
+// ClusterConfirmationCORS advertises the POST headers to the front proxy.
+// Origin authorization remains with the proxy; never reflect arbitrary origins.
+func ClusterConfirmationCORS(req *restful.Request, resp *restful.Response, chain *restful.FilterChain) {
+	if req.Request.Method == http.MethodOptions && req.Request.URL.Path == runtime.APIRootPath+"/"+GroupVersion.String()+"/clusters" && req.HeaderParameter("Access-Control-Request-Method") == http.MethodPost {
+		resp.AddHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, "+corev1.PreflightConfirmationHeader)
+		resp.AddHeader("Access-Control-Allow-Methods", http.MethodPost)
+		resp.WriteHeader(http.StatusNoContent)
+		return
+	}
+	chain.ProcessFilter(req, resp)
 }

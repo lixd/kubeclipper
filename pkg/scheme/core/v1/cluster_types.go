@@ -116,6 +116,7 @@ const (
 )
 
 type ClusterStatus struct {
+	Upgrade *UpgradeStatus `json:"upgrade,omitempty"`
 	// Phase is a description of the current cluster status, summarizing the various conditions,
 	// possible active updates etc. This field is for informational purpose only and no logic
 	// should be tied to the phase.

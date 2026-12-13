@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -62,31 +63,58 @@ func TestUpgradeStepsPropagateCommandFailures(t *testing.T) {
 		t.Fatal("serialized Agent template command lost the UpgradeConfiguration flag")
 	}
 
-	var controlPlane, drain, workerUpgrade, uncordon *v1.Step
+	var controlVerify, controlPlane, drain, workerUpgrade, verify *v1.Step
 	steps := stepper.GetInstallSteps()
 	for index := range steps {
 		step := &steps[index]
 		switch step.Name {
+		case "VerifyUpgrade-master":
+			controlVerify = step
 		case "UpgradeControlPlane-master":
 			controlPlane = step
 		case "DrainNode-worker":
 			drain = step
 		case "UpgradeWorker-worker":
 			workerUpgrade = step
-		case "UncordonNode-worker":
-			uncordon = step
+		case "VerifyUpgrade-worker":
+			verify = step
 		}
 	}
-	if controlPlane == nil || drain == nil || workerUpgrade == nil || uncordon == nil {
+	if controlVerify == nil || controlPlane == nil || drain == nil || workerUpgrade == nil || verify == nil {
 		t.Fatalf("upgrade plan is missing an expected step: %#v", steps)
 	}
 
-	controlCommand := strings.Join(controlPlane.Commands[0].ShellCommand, " ")
+	// The API can reach the target before kubeadm replaces the other static Pods.
+	for _, stale := range []string{"kube-scheduler", "kube-controller-manager", "none"} {
+		fixture := `kubectl() {
+  case "$*" in
+    *--raw=/version*) echo '{"gitVersion":"v1.37.0"}' ;;
+    *status.nodeInfo.kubeletVersion*) echo v1.37.0 ;;
+    *containerStatuses*)
+      if [[ "$*" == *"$stale-master"* ]]; then echo registry:5000/image:v1.36.4; else echo registry:5000/image:v1.37.0; fi ;;
+  esac
+}
+sleep() { :; }
+kubeadm() { echo applied; }
+stale=` + stale + "\n"
+		run := func(step *v1.Step) ([]byte, error) {
+			return exec.Command("/bin/bash", "-euo", "pipefail", "-c", fixture+step.Commands[0].ShellCommand[4]).CombinedOutput()
+		}
+		out, err := run(controlPlane)
+		if err != nil || bytes.Contains(out, []byte("applied")) != (stale != "none") {
+			t.Errorf("retry with stale %s: %s %v", stale, out, err)
+		}
+		if out, err := run(controlVerify); (err == nil) != (stale == "none") {
+			t.Errorf("verification with stale %s: %s %v", stale, out, err)
+		}
+	}
+
+	controlCommand := strings.Join(controlPlane.Commands[0].ShellCommand, " ") + strings.Join(controlVerify.Commands[0].ShellCommand, " ")
 	for _, expected := range []string{
 		"set -euo pipefail",
 		"kubeadm upgrade apply v1.37.0 -y --ignore-preflight-errors all --config /tmp/.k8s/kubeadm.yaml",
-		"trap",
-		"kubectl get --raw=/readyz --request-timeout=3s",
+		"https://$local_ip:6443",
+		"get --raw=/readyz --request-timeout=3s",
 		"kubectl wait --for=condition=Ready \"node/$node\" --timeout=3s",
 		"kubectl wait --for=condition=Ready \"pod/kube-apiserver-$node\" -n kube-system --timeout=3s",
 		"ready_deadline=$((SECONDS + 240))",
@@ -113,15 +141,15 @@ func TestUpgradeStepsPropagateCommandFailures(t *testing.T) {
 	if !strings.Contains(strings.Join(drain.Commands[0].ShellCommand, " "), "--timeout=5m") {
 		t.Error("worker drain command lacks an explicit PDB wait timeout")
 	}
-	if uncordon.ErrIgnore {
-		t.Error("worker uncordon failure must fail the upgrade operation")
+	if verify.ErrIgnore {
+		t.Error("worker verify failure must fail the upgrade operation")
 	}
-	if uncordon.Timeout.Duration < 5*time.Minute {
-		t.Errorf("worker readiness timeout = %s, want at least 5m", uncordon.Timeout.Duration)
+	if verify.Timeout.Duration < 5*time.Minute {
+		t.Errorf("worker readiness timeout = %s, want at least 5m", verify.Timeout.Duration)
 	}
-	uncordonCommand := strings.Join(uncordon.Commands[0].ShellCommand, " ")
-	if !strings.Contains(uncordonCommand, "kubectl wait --for=condition=Ready") || !strings.Contains(uncordonCommand, "kubectl uncordon") {
-		t.Errorf("worker uncordon step must wait for the node to become Ready: %q", uncordonCommand)
+	verifyCommand := strings.Join(verify.Commands[0].ShellCommand, " ")
+	if !strings.Contains(verifyCommand, "kubectl wait --for=condition=Ready") || !strings.Contains(verifyCommand, "status.nodeInfo.kubeletVersion") {
+		t.Errorf("worker verify step must wait for the node to become Ready: %q", verifyCommand)
 	}
 	workerCommand := strings.Join(workerUpgrade.Commands[0].ShellCommand, " ")
 	if !strings.Contains(workerCommand, "-euo pipefail") {
@@ -148,8 +176,9 @@ func TestSingleNodeUpgradeMaintenance(t *testing.T) {
 			continue
 		}
 		found = true
-		command := strings.Join(step.Commands[0].ShellCommand, " ")
-		for _, want := range []string{"--disable-eviction", "was_unschedulable", "trap restore_node EXIT", "status.nodeInfo.kubeletVersion", "serverVersion"} {
+		data, _ := json.Marshal(steps)
+		command := string(data)
+		for _, want := range []string{"--disable-eviction", "status.nodeInfo.kubeletVersion", "/version"} {
 			if !strings.Contains(command, want) {
 				t.Errorf("missing %s", want)
 			}
@@ -163,5 +192,33 @@ func TestSingleNodeUpgradeMaintenance(t *testing.T) {
 	other.InitStepper(&metadata, cluster)
 	if err := other.InitSteps(component.WithExtraMetadata(context.Background(), metadata)); err == nil {
 		t.Fatal("maintenance must reject multiple nodes")
+	}
+}
+
+func TestUpgradeIsolation(t *testing.T) {
+	m := component.ExtraMetadata{Masters: component.NodeList{{ID: "m", Hostname: "master"}}, Workers: component.NodeList{{ID: "w", Hostname: "worker"}}, KubeVersion: "v1.37.0"}
+	u := &Upgrade{}
+	u.InitStepper(&m, &v1.Cluster{})
+	if err := u.InitSteps(component.WithExtraMetadata(context.Background(), m)); err != nil {
+		t.Fatal(err)
+	}
+	installs := 0
+	for _, step := range u.GetInstallSteps() {
+		b, _ := json.Marshal(step)
+		if strings.Contains(string(b), "kubectl uncordon") {
+			t.Error("unconditional shell uncordon")
+		}
+		if step.Name == "DownloadUpgradePackage" && (!bytes.Contains(step.Commands[0].CustomCommand, []byte("prepareOnly")) || len(step.BeforeRunCommands) > 0) {
+			t.Error("bulk download changes node files")
+		}
+		if strings.HasPrefix(step.Name, "InstallUpgradePackage-") {
+			installs++
+			if len(step.Nodes) != 1 {
+				t.Error("parallel installation")
+			}
+		}
+	}
+	if installs != 2 {
+		t.Fatalf("got %d isolated installs", installs)
 	}
 }

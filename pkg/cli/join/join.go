@@ -37,6 +37,7 @@ import (
 
 	"github.com/kubeclipper/kubeclipper/pkg/cli/deploy"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/kc"
 
 	"github.com/kubeclipper/kubeclipper/pkg/utils/autodetection"
@@ -109,6 +110,8 @@ agents:
 )
 
 type JoinOptions struct {
+	lockPath string
+	release  *releasemanifest.Manifest
 	options.IOStreams
 	deployConfig *options.DeployConfig
 	cliOpts      *options.CliOptions
@@ -182,6 +185,7 @@ func NewCmdJoin(streams options.IOStreams) *cobra.Command {
 	cmd.Flags().StringVar(&o.nodeIPDetect, "node-ip-detect", o.nodeIPDetect, nodeIPDetectDescription)
 	cmd.Flags().StringArrayVar(&o.agents, "agent", o.agents, "join agent node.")
 	cmd.Flags().StringArrayVar(&o.floatIPs, "float-ip", o.floatIPs, "Kc agent ip and float ip.")
+	cmd.Flags().StringVar(&o.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
 	cmd.Flags().StringVar(&o.packageRegistry, "package-registry", "", "OCI registry for KubeClipper packages. Default is inherited from the deploy config.")
 	cmd.Flags().StringVar(&o.packageRegistryFiles.Scheme, "package-registry-scheme", o.packageRegistryFiles.Scheme,
 		"Package Registry transport scheme: https or http (default https)")
@@ -373,6 +377,10 @@ func (c *JoinOptions) runJoinAgentNode() error {
 	if strings.TrimSpace(serverVersion.GitVersion) == "" {
 		return fmt.Errorf("running server has no package version")
 	}
+	c.release, err = releasemanifest.BootstrapManifest(context.Background(), serverVersion.GitVersion, c.deployConfig.PackageRegistry, c.lockPath)
+	if err != nil {
+		return err
+	}
 	for ip := range c.parseAgent {
 		metadata := c.parseAgent[ip]
 		metadata.AgentID = uuid.New().String()
@@ -413,6 +421,7 @@ func (c *JoinOptions) preCheckKcAgent(ip string) bool {
 
 func (c *JoinOptions) agentNodeFiles(node string, metadata options.Metadata, version string) error {
 	if err := bootstrap.InstallBootstrapAssetsFromRegistry(context.Background(), bootstrap.BootstrapInstallOptions{
+		Release:        c.release,
 		Registry:       c.deployConfig.PackageRegistry,
 		Arch:           bootstrap.RuntimeArch(),
 		Version:        version,

@@ -839,7 +839,7 @@ func TestUpgradeClusterRejectsSameVersionAndDowngradeThroughAPI(t *testing.T) {
 			if tt.current != "" {
 				clu.KubernetesVersion = tt.current
 			}
-			operator.EXPECT().GetClusterEx(gomock.Any(), "cluster", "0").Return(clu, nil)
+			operator.EXPECT().GetClusterEx(gomock.Any(), "cluster", "").Return(clu, nil)
 
 			container := restful.NewContainer()
 			ws := new(restful.WebService)

@@ -238,9 +238,9 @@ func (stepper *Package) installResolved(ctx context.Context, opts component.Opti
 	return nil, nil
 }
 
-func downloadAndUnpackResolvedPackage(ctx context.Context, stepper *Package, opts component.Options) error {
+func fetchResolvedPackage(ctx context.Context, stepper *Package, opts component.Options) (deliveryfetcher.ComponentFetchResult, error) {
 	contents := packageConfigContents(stepper.Contents)
-	result, err := deliveryfetcher.FetchComponent(ctx, runtime.GOARCH, deliveryapis.ResolvedComponent{
+	return deliveryfetcher.FetchComponent(ctx, runtime.GOARCH, deliveryapis.ResolvedComponent{
 		Kind:      K8s,
 		Name:      K8s,
 		Version:   stepper.Version,
@@ -248,6 +248,10 @@ func downloadAndUnpackResolvedPackage(ctx context.Context, stepper *Package, opt
 		Transport: stepper.Transport,
 		Contents:  contents,
 	}, opts.DryRun)
+}
+
+func downloadAndUnpackResolvedPackage(ctx context.Context, stepper *Package, opts component.Options) error {
+	result, err := fetchResolvedPackage(ctx, stepper, opts)
 	if err != nil {
 		return err
 	}

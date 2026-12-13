@@ -11,13 +11,23 @@ import (
 )
 
 func GetCriStep(ctx context.Context, c *v1.Cluster, cluOp cluster.Operator, action v1.StepAction, nodes []v1.StepNode) ([]v1.Step, error) {
+	var registries []v1.RegistrySpec
+	if action != v1.ActionUninstall {
+		var err error
+		registries, err = utils.GetClusterCRIRegistriesWithContext(ctx, c, cluOp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return BuildCriStep(ctx, c, registries, action, nodes)
+}
+
+// BuildCriStep uses the same registry snapshot as admission.
+func BuildCriStep(ctx context.Context, c *v1.Cluster, registries []v1.RegistrySpec, action v1.StepAction, nodes []v1.StepNode) ([]v1.Step, error) {
 	switch c.ContainerRuntime.Type {
 	case v1.CRIContainerd:
-		var registries []v1.RegistrySpec
-		if action != v1.ActionUninstall {
-			var err error
-			registries, err = utils.GetClusterCRIRegistriesWithContext(ctx, c, cluOp)
-			if err != nil { return nil, err }
+		if action == v1.ActionUninstall {
+			registries = nil
 		}
 		r := cri.ContainerdRunnable{}
 		err := r.InitStep(ctx, c, nodes, registries)

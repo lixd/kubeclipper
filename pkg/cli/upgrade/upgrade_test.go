@@ -478,3 +478,14 @@ func TestPlatformVersionVerificationMatchesUpgradeComponent(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeLockedManifestCannotDownloadMissingLocalLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manifest.yaml")
+	data := strings.Replace(testReleaseManifest, "metadata:", "metadata:\n  lockRequired: true", 1)
+	require.NoError(t, os.WriteFile(path, []byte(data), 0600))
+	o := UpgradeOptions{manifestPath: path, releaseBaseURL: "invalid"}
+	err := o.loadManifest()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "requires release-lock.yaml")
+	require.Nil(t, o.manifest)
+}

@@ -122,6 +122,7 @@ type RegistryOptions struct {
 
 	PackageRegistry      string
 	PackageRegistryFiles deliveryregistry.FileOptions
+	lockPath             string
 	BundlePath           string
 	Arch                 string
 
@@ -202,6 +203,7 @@ func NewCmdRegistryDeploy(o *RegistryOptions) *cobra.Command {
 	options.AddFlagsToSSH(o.SSHConfig, cmd.Flags())
 	cmd.Flags().StringVar(&o.Node, "node", o.Node, "node to deploy registry.")
 	cmd.Flags().StringVar(&o.PackageRegistry, "package-registry", "", "package registry prefix overriding the KCZONE preset")
+	cmd.Flags().StringVar(&o.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
 	cmd.Flags().StringVar(&o.BundlePath, "bundle", "", "separate Registry bootstrap OCI bundle")
 	cmd.Flags().StringVar(&o.Arch, "arch", "", "target architecture: amd64 or arm64; detected over SSH when omitted")
 	cmd.Flags().StringVar(&o.PackageRegistryFiles.Scheme, "package-registry-scheme", "", "package registry scheme: https or http")
@@ -704,7 +706,7 @@ func (o *RegistryOptions) obtainRegistryBinary() (string, func(), error) {
 	}
 	ctx := context.Background()
 	if o.BundlePath != "" {
-		bundle, err := releasemanifest.OpenBundle(ctx, o.BundlePath)
+		bundle, err := releasemanifest.OpenBundleWithLock(ctx, o.BundlePath, o.lockPath)
 		if err != nil {
 			return "", nil, err
 		}
@@ -728,7 +730,11 @@ func (o *RegistryOptions) obtainRegistryBinary() (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
-	return deliverybootstrap.FetchRegistryBinary(ctx, registry, o.Arch, cfg)
+	release, err := releasemanifest.BootstrapManifest(ctx, "", registry, o.lockPath)
+	if err != nil {
+		return "", nil, err
+	}
+	return deliverybootstrap.FetchRegistryBinary(ctx, registry, o.Arch, cfg, release)
 }
 
 func extractRegistryPackageBinary(image containerv1.Image, arch string) (binary string, cleanup func(), err error) {

@@ -118,6 +118,7 @@ const (
 )
 
 type UpgradeOptions struct {
+	lockPath     string
 	deployConfig *cmdoptions.DeployConfig
 	CliOpts      *cmdoptions.CliOptions
 	client       *kc.Client
@@ -169,6 +170,7 @@ func NewCmdUpgrade(stream cmdoptions.IOStreams) *cobra.Command {
 	cmd.Flags().StringVar(&o.releaseBaseURL, "release-base-url", o.releaseBaseURL,
 		"Release download base URL overriding KC_DOWNLOAD_URL and KCZONE")
 	cmd.Flags().StringVar(&o.packageRegistry, "package-registry", "", "package registry prefix overriding saved configuration and KCZONE")
+	cmd.Flags().StringVar(&o.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
 	cmd.Flags().StringVar(&o.manifestPath, "manifest", o.manifestPath, "Path to a local release manifest file; the supported path for offline Package Registries")
 	cmd.Flags().StringVar(&o.registryOpts.Scheme, "package-registry-scheme", o.registryOpts.Scheme,
 		"Package Registry transport scheme: https or http (default https)")
@@ -280,6 +282,12 @@ func (o *UpgradeOptions) loadManifest() error {
 	}
 	manifest, err := releasemanifest.Parse(data)
 	if err != nil {
+		return err
+	}
+	if o.version != "" && manifest.Metadata.Version != o.version {
+		return fmt.Errorf("release version expected=%s actual=%s", o.version, manifest.Metadata.Version)
+	}
+	if err = manifest.LoadLock(context.Background(), o.lockPath, releasemanifest.Downloader{BaseURL: o.releaseBaseURL}, o.manifestPath == ""); err != nil {
 		return err
 	}
 	registry := o.packageRegistry
@@ -694,7 +702,13 @@ func (o *UpgradeOptions) fetchPackageFiles(ctx context.Context, artifact *releas
 		return nil, fmt.Errorf("release manifest artifact tag %q does not match component version %q", tag, artifact.Component.Version)
 	}
 	indexer := deliveryindexer.NewRegistryPackageInventoryIndexerWithConfig(o.registryConfig)
-	inventory, err := indexer.IndexPackageRepositories(ctx, o.registry, []string{repository})
+	var inventory *deliveryapis.PackageInventory
+	var err error
+	if o.manifest.Locked() {
+		inventory, err = o.manifest.LockedInventory(ctx, o.registryConfig, arch, []string{repository})
+	} else {
+		inventory, err = indexer.IndexPackageRepositories(ctx, o.registry, []string{repository})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("index package repository %s/%s: %w", o.registry, repository, err)
 	}
@@ -831,6 +845,13 @@ func (o *UpgradeOptions) verifiesPlatform() bool {
 }
 
 func (o *UpgradeOptions) upgradeNodeBinary(host, role, localPath string) error {
+	if role == roleServer && o.manifest.Locked() {
+		if err := o.manifest.StageLock(func(local, remote string) error {
+			return o.SSHConfig.CopySudoWithTempDir(host, local, remote, upgradeStagingDir)
+		}); err != nil {
+			return err
+		}
+	}
 	binaryName := binaryForRole(role)
 	remoteBin := path.Join("/usr/local/bin", binaryName)
 	backupPath := path.Join(upgradeStagingDir, "backup", binaryName)

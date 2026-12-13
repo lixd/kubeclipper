@@ -386,3 +386,24 @@ func writeFetchedManifest(result ComponentFetchResult, contents []deliveryapis.A
 	}
 	return downloader.AtomicWriteFile(result.ManifestPath, data, fetchedFileMode)
 }
+
+// CheckPinnedPackage reads the installed manifest by digest even if a tag has
+// moved. No package payload is extracted on the server.
+func CheckPinnedPackage(ctx context.Context, transport deliveryapis.TransportRef) error {
+	ref, err := ociReference(transport)
+	if err != nil {
+		return err
+	}
+	img, err := (&OCIArtifactFetcher{}).pullImage(ctx, ref)
+	if err != nil {
+		return err
+	}
+	d, err := img.Digest()
+	if err != nil {
+		return err
+	}
+	if d.String() != transport.Digest {
+		return fmt.Errorf("expected %s, got %s", transport.Digest, d)
+	}
+	return nil
+}

@@ -29,7 +29,7 @@ func DefaultImageRegistryName(ctx context.Context, op core.ConfigMapReader) (str
 	return name, nil
 }
 
-// CompleteClusterImageRegistry resolves and persists an explicit choice for a new cluster.
+// CompleteClusterImageRegistry resolves the image repository and CRI snapshot together for a new cluster.
 func CompleteClusterImageRegistry(ctx context.Context, c *v1.Cluster, config core.ConfigMapReader, registries cluster.Operator) error {
 	name := strings.TrimSpace(c.ImageRegistry)
 	if name == "" {
@@ -42,11 +42,11 @@ func CompleteClusterImageRegistry(ctx context.Context, c *v1.Cluster, config cor
 			return fmt.Errorf("platform default image registry is not configured; select a Registry explicitly or configure the platform default")
 		}
 	}
-	registry, err := ResolveImageRegistry(ctx, name, registries)
+	c.ImageRegistry = name
+	snapshot, err := GetClusterCRIRegistriesWithContext(ctx, c, registries)
 	if err != nil {
 		return err
 	}
-	c.ImageRegistry = name
-	c.ResolvedImageRegistry = registry.ImageRepository()
+	c.Status.Registries = snapshot
 	return nil
 }

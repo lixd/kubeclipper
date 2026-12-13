@@ -73,7 +73,7 @@ func (h *handler) runClusterPreflight(
 	defer cancel()
 
 	var nodes []corev1.NodePreflightResult
-	seen := make(map[string]bool)
+	seen := make(map[string]string)
 	for _, group := range []struct {
 		role  string
 		nodes []component.Node
@@ -82,10 +82,10 @@ func (h *handler) runClusterPreflight(
 		{"worker", meta.Workers},
 	} {
 		for _, node := range group.nodes {
-			if seen[node.ID] {
+			if _, ok := seen[node.ID]; ok {
 				continue
 			}
-			seen[node.ID] = true
+			seen[node.ID] = node.UID
 			nodes = append(nodes, corev1.NodePreflightResult{ID: node.ID, IP: node.IPv4, Role: group.role})
 		}
 	}
@@ -101,7 +101,7 @@ func (h *handler) runClusterPreflight(
 			node := &nodes[i]
 			nodeInput := input
 			nodeInput.ControlPlane = node.Role == "control-plane"
-			checks, err := h.probeNode(ctx, node.ID, nodeInput)
+			checks, err := h.probeNode(ctx, node.ID, seen[node.ID], nodeInput)
 			if err != nil {
 				checks = []corev1.PreflightCheck{{
 					Name: "agent", Status: corev1.PreflightUnverified, Reason: err.Error(),
@@ -123,7 +123,7 @@ func (h *handler) runClusterPreflight(
 	return report
 }
 
-func (h *handler) probeNode(ctx context.Context, id string, input agentclient.NodePreflightRequest) ([]corev1.PreflightCheck, error) {
+func (h *handler) probeNode(ctx context.Context, id, uid string, input agentclient.NodePreflightRequest) ([]corev1.PreflightCheck, error) {
 	if h.preflightClient == nil {
 		return nil, fmt.Errorf("agent preflight client is unavailable")
 	}
@@ -133,6 +133,9 @@ func (h *handler) probeNode(ctx context.Context, id string, input agentclient.No
 	node, err := h.clusterOperator.GetNodeEx(ctx, id, "0")
 	if err != nil {
 		return nil, fmt.Errorf("read node for agent probe: %w", err)
+	}
+	if uid == "" || string(node.UID) != uid {
+		return nil, fmt.Errorf("node identity changed or missing during preflight")
 	}
 	endpoint, err := agentclient.Endpoint(node)
 	if err != nil {
@@ -204,7 +207,15 @@ func readNodePreflightChecks(body io.Reader, paths []string) ([]corev1.Preflight
 	return checks, nil
 }
 
-func rejectClusterPreflight(response *restful.Response, report corev1.ClusterPreflightReport, plan *runtime.RawExtension) {
+type clusterPreflightRejection struct {
+	kcerr.HTTPError
+	Preflight    *corev1.ClusterPreflightReport `json:"preflight"`
+	PackagePlan  *runtime.RawExtension          `json:"packagePlan"`
+	Confirmation *corev1.PreflightConfirmation  `json:"confirmation"`
+}
+
+func rejectClusterPreflight(response *restful.Response, preview corev1.ClusterCreatePreview, code int) {
+	report := preview.Preflight
 	var reasons []string
 	for _, node := range report.Nodes {
 		for _, check := range node.Checks {
@@ -214,19 +225,19 @@ func rejectClusterPreflight(response *restful.Response, report corev1.ClusterPre
 		}
 	}
 	message := "Cluster preflight did not pass"
-	if report.Status == corev1.PreflightWarning {
+	if report.Status == corev1.PreflightWarning || report.Status == corev1.PreflightPassed {
 		message = "Cluster preflight warnings require confirmation"
 	}
-	rejection := struct {
-		kcerr.HTTPError
-		Preflight   corev1.ClusterPreflightReport `json:"preflight"`
-		PackagePlan *runtime.RawExtension         `json:"packagePlan,omitempty"`
-	}{
-		HTTPError:   kcerr.HTTPError{Code: http.StatusUnprocessableEntity, Message: message, Reason: strings.Join(reasons, "\n")},
-		Preflight:   report,
-		PackagePlan: plan,
+	reason := strings.Join(reasons, "\n")
+	if code == http.StatusConflict {
+		message = "Cluster preflight changed; review the new preview and confirm again"
+		reason = "PreflightChanged"
 	}
-	if err := response.WriteHeaderAndEntity(http.StatusUnprocessableEntity, rejection); err != nil {
+	rejection := clusterPreflightRejection{
+		HTTPError: kcerr.HTTPError{Code: code, Message: message, Reason: reason},
+		Preflight: report, PackagePlan: preview.Status.PackagePlan, Confirmation: preview.Confirmation,
+	}
+	if err := response.WriteHeaderAndEntity(code, rejection); err != nil {
 		logger.Errorf("write cluster preflight rejection: %v", err)
 	}
 }

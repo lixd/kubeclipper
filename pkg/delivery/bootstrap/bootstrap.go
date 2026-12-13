@@ -33,6 +33,7 @@ import (
 	deliveryfetcher "github.com/kubeclipper/kubeclipper/pkg/delivery/fetcher"
 	deliveryindexer "github.com/kubeclipper/kubeclipper/pkg/delivery/indexer"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
 )
 
@@ -66,6 +67,7 @@ var joinBootstrapAssets = []bootstrapAsset{
 }
 
 type BootstrapInstallOptions struct {
+	Release        *releasemanifest.Manifest
 	Registry       string
 	Arch           string
 	Version        string
@@ -99,7 +101,17 @@ func InstallBootstrapAssetsFromRegistry(ctx context.Context, opts BootstrapInsta
 	}
 	logger.Infof("refresh bootstrap assets from OCI registry %s", opts.Registry)
 	indexer := deliveryindexer.NewRegistryPackageInventoryIndexerWithConfig(opts.RegistryConfig)
-	inventory, err := refreshBootstrapInventory(ctx, indexer, opts.Registry, assets)
+	var inventory *deliveryapis.PackageInventory
+	var err error
+	if opts.Release.Locked() {
+		var repos []string
+		for _, asset := range assets {
+			repos = append(repos, deliveryapis.PackageRepository(bootstrapKind, asset.PackageName))
+		}
+		inventory, err = opts.Release.LockedInventory(ctx, opts.RegistryConfig, opts.Arch, repos)
+	} else {
+		inventory, err = refreshBootstrapInventory(ctx, indexer, opts.Registry, assets)
+	}
 	if err != nil {
 		return fmt.Errorf("refresh bootstrap assets from registry %s: %w", opts.Registry, err)
 	}
@@ -309,10 +321,16 @@ func selectedBootstrapContents(contents []deliveryapis.ArtifactContent, assets [
 // FetchRegistryBinary reuses bootstrap discovery, package selection and verified
 // acquisition without requiring KubeClipper to have been installed first.
 func FetchRegistryBinary(
-	ctx context.Context, registry, arch string, cfg *deliveryregistry.Config,
+	ctx context.Context, registry, arch string, cfg *deliveryregistry.Config, manifest *releasemanifest.Manifest,
 ) (binaryPath string, release func(), err error) {
 	indexer := deliveryindexer.NewRegistryPackageInventoryIndexerWithConfig(cfg)
-	inventory, err := indexer.IndexRepositories(ctx, registry, []string{deliveryapis.PackageRepository("bootstrap", "registry")})
+	repos := []string{deliveryapis.PackageRepository("bootstrap", "registry")}
+	var inventory *deliveryapis.PackageInventory
+	if manifest.Locked() {
+		inventory, err = manifest.LockedInventory(ctx, cfg, arch, repos)
+	} else {
+		inventory, err = indexer.IndexRepositories(ctx, registry, repos)
+	}
 	if err != nil {
 		return "", nil, err
 	}

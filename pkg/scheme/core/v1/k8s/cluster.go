@@ -21,6 +21,7 @@ package k8s
 import (
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -56,7 +57,7 @@ var (
 )
 
 const (
-	upgradePackage = "upgradePackage"
+	upgradePackage = "rollingUpgradePackage"
 	actBackup      = "actBackup"
 	recovery       = "Recovery"
 )
@@ -81,6 +82,8 @@ type Upgrade struct {
 }
 
 type UpgradePackage struct {
+	PrepareOnly bool   `json:"prepareOnly,omitempty"`
+	BackupID    string `json:"backupID,omitempty"`
 	*Package
 }
 
@@ -176,11 +179,22 @@ func (stepper *Upgrade) InitSteps(ctx context.Context) error {
 	if len(stepper.installSteps) != 0 {
 		return nil
 	}
+	const readControlPlane = `api=$(kubectl --server="https://$local_ip:6443" get --raw=/version | sed -n 's/.*"gitVersion":[[:space:]]*"\([^"]*\)".*/\1/p')
+test -n "$api"
+aligned=true
+for component in kube-controller-manager kube-scheduler; do
+  image=$(kubectl -n kube-system get "pod/$component-$node" -o jsonpath='{.status.containerStatuses[0].image}' --request-timeout=10s)
+  test -n "$image"
+  if [[ "$image" != *":$target" ]]; then
+    echo "$component on $node runs $image, expected $target" >&2
+    aligned=false
+  fi
+done`
 	waitForControlPlaneReady := `
 ready_samples=0
 ready_deadline=$((SECONDS + 240))
 while (( SECONDS < ready_deadline && ready_samples < 7 )); do
-  if kubectl get --raw=/readyz --request-timeout=3s >/dev/null 2>&1 &&
+  if kubectl --server="https://$local_ip:6443" get --raw=/readyz --request-timeout=3s >/dev/null 2>&1 &&
      kubectl wait --for=condition=Ready "node/$node" --timeout=3s >/dev/null 2>&1 &&
      kubectl wait --for=condition=Ready "pod/kube-apiserver-$node" -n kube-system --timeout=3s >/dev/null 2>&1; then
     ready_samples=$((ready_samples + 1))
@@ -217,201 +231,82 @@ fi
 		packageDownload.Transport = resolved.Transport
 		packageDownload.Contents = resolved.Contents
 	}
+
+	packageDownload.PrepareOnly = true
 	download, err := json.Marshal(packageDownload)
 	if err != nil {
 		return err
 	}
-
-	stepper.installSteps = []v1.Step{
-		{
-			ID:        strutil.GetUUID(),
-			Name:      "UpgradePreflight",
-			Nodes:     utils.UnwrapNodeList(masters)[:1],
-			Action:    v1.ActionInstall,
-			Timeout:   metav1.Duration{Duration: 2 * time.Minute},
-			ErrIgnore: false,
-			Commands: []v1.Command{
-				{
-					Type:         v1.CommandShell,
-					ShellCommand: []string{"/bin/bash", "-euo", "pipefail", "-c", preflightCommand},
-				},
-			},
-		},
-		{
-			ID:        strutil.GetUUID(),
-			Name:      "DownloadUpgradePackage",
-			Nodes:     utils.UnwrapNodeList(extraMetadata.GetAllNodes()),
-			Action:    v1.ActionInstall,
-			Timeout:   metav1.Duration{Duration: 15 * time.Minute},
-			ErrIgnore: false,
-			BeforeRunCommands: []v1.Command{
-				{
-					Type:         v1.CommandShell,
-					ShellCommand: []string{"rm", "-rf", ManifestDir},
-				},
-			},
-			Commands: []v1.Command{
-				{
-					Type:          v1.CommandCustom,
-					Identity:      fmt.Sprintf(component.RegisterStepKeyFormat, upgradePackage, version, component.TypeStep),
-					CustomCommand: download,
-				},
-				{
-					Type:         v1.CommandShell,
-					ShellCommand: []string{"chmod", "+x", "/usr/bin/kubelet-pre-start.sh", "/usr/bin/kubelet", "/usr/bin/kubeadm", "/usr/bin/kubectl", "/usr/bin/conntrack"},
-				},
-			},
-			RetryTimes: 1,
-		},
+	identity := fmt.Sprintf(component.RegisterStepKeyFormat, upgradePackage, version, component.TypeStep)
+	shell := func(script string) v1.Command {
+		return v1.Command{Type: v1.CommandShell, ShellCommand: []string{"/bin/bash", "-euo", "pipefail", "-c", script}}
 	}
-
+	add := func(name string, nodes []v1.StepNode, minutes time.Duration, commands ...v1.Command) {
+		stepper.installSteps = append(stepper.installSteps, v1.Step{ID: strutil.GetUUID(), Name: name, Nodes: nodes, Action: v1.ActionInstall, Timeout: metav1.Duration{Duration: minutes * time.Minute}, Commands: commands})
+	}
+	first := utils.UnwrapNodeList(masters)[:1]
+	add("UpgradePreflight", first, 2, shell(preflightCommand))
+	add("DownloadUpgradePackage", utils.UnwrapNodeList(extraMetadata.GetAllNodes()), 15, v1.Command{Type: v1.CommandCustom, Identity: identity, CustomCommand: download})
 	kubeadmBytes, err := json.Marshal(stepper.Kubeadm)
 	if err != nil {
 		return err
 	}
-	stepper.installSteps = append(stepper.installSteps, []v1.Step{
-		{
-			ID:        strutil.GetUUID(),
-			Name:      "RenderUpgradeKubeadm",
-			Nodes:     []v1.StepNode{utils.UnwrapNodeList(masters)[0]},
-			Action:    v1.ActionInstall,
-			Timeout:   metav1.Duration{Duration: 10 * time.Minute},
-			ErrIgnore: false,
-			Commands: []v1.Command{
-				{
-					Type: v1.CommandTemplateRender,
-					Template: &v1.TemplateCommand{
-						Identity: fmt.Sprintf(component.RegisterTemplateKeyFormat, kubeadmConfig, version, component.TypeTemplate),
-						Data:     kubeadmBytes,
-					},
-				},
-			},
-			RetryTimes: 1,
-		},
-		{
-			ID:        strutil.GetUUID(),
-			Name:      fmt.Sprintf("UpgradeControlPlane-%s", extraMetadata.GetMasterHostname(masters[0].ID)),
-			Nodes:     []v1.StepNode{utils.UnwrapNodeList(masters)[0]},
-			Action:    v1.ActionInstall,
-			Timeout:   metav1.Duration{Duration: 15 * time.Minute},
-			ErrIgnore: false,
-			Commands: []v1.Command{
-				{
-					Type: v1.CommandShell,
-					ShellCommand: []string{"/bin/bash", "-c", fmt.Sprintf(`
-set -euo pipefail
+	add("RenderUpgradeKubeadm", first, 10, v1.Command{Type: v1.CommandTemplateRender, Template: &v1.TemplateCommand{Identity: fmt.Sprintf(component.RegisterTemplateKeyFormat, kubeadmConfig, version, component.TypeTemplate), Data: kubeadmBytes}})
+	packageDownload.PrepareOnly = false
+	for i, n := range extraMetadata.GetAllNodes() {
+		target := utils.UnwrapNodeList(component.NodeList{n})
+		host := n.Hostname
+		add("DrainNode-"+host, first, 6, v1.Command{Type: v1.CommandShell, ShellCommand: append([]string{"kubectl", "drain", host, "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=5m"}, strings.Fields(drainOptions)...)})
+		packageDownload.BackupID = fmt.Sprintf("%x", sha256.Sum256([]byte(extraMetadata.OperationID+"/"+n.ID)))
+		install, err := json.Marshal(packageDownload)
+		if err != nil {
+			return err
+		}
+		add("InstallUpgradePackage-"+host, target, 15, v1.Command{Type: v1.CommandCustom, Identity: identity, CustomCommand: install}, shell("chmod +x /usr/bin/kubelet-pre-start.sh /usr/bin/kubelet /usr/bin/kubeadm /usr/bin/kubectl /usr/bin/conntrack"))
+		command := "kubeadm upgrade node"
+		if i == 0 {
+			command = fmt.Sprintf("kubeadm upgrade apply %s -y --ignore-preflight-errors all --config /tmp/.k8s/kubeadm.yaml", stepper.Version)
+		}
+		if i < len(masters) {
+			ip := n.NodeIPv4
+			if ip == "" {
+				ip = n.IPv4
+			}
+			command = fmt.Sprintf(`set -euo pipefail
 node=%q
-was_unschedulable=$(kubectl get node "$node" -o jsonpath='{.spec.unschedulable}')
-restore_node() {
-  rc=$?
-  echo "Observed control plane and kubelet versions after upgrade attempt"
-  kubectl version -o json || true
-  kubectl get node "$node" -o jsonpath='{.status.nodeInfo.kubeletVersion}' || true
-  if [[ "$was_unschedulable" != "true" ]]; then
-    kubectl uncordon "$node" || { if (( rc == 0 )); then rc=1; fi; }
-  fi
-  exit "$rc"
-}
-trap restore_node EXIT
-kubeadm upgrade apply %s -y --ignore-preflight-errors all --config /tmp/.k8s/kubeadm.yaml
-sleep 10
-kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --force --timeout=120s%s
-systemctl stop kubelet
-systemctl daemon-reload && systemctl restart kubelet
-%s
-[[ "$(kubectl get node "$node" -o jsonpath='{.status.nodeInfo.kubeletVersion}')" == %q ]]
-kubectl version -o json | sed -n '/"serverVersion"/,$p' | grep -F '"gitVersion": "%s"'
-`, extraMetadata.GetMasterHostname(masters[0].ID), stepper.Version, drainOptions, waitForControlPlaneReady, stepper.Version, stepper.Version)},
-				},
-			},
-			RetryTimes: 0,
-		},
-	}...)
-
-	for i := 1; i < len(masters); i++ {
-		stepper.installSteps = append(stepper.installSteps, v1.Step{
-			ID:        strutil.GetUUID(),
-			Name:      fmt.Sprintf("UpgradeControlPlane-%s", extraMetadata.GetMasterHostname(masters[i].ID)),
-			Nodes:     []v1.StepNode{utils.UnwrapNodeList(masters)[i]},
-			Action:    v1.ActionInstall,
-			Timeout:   metav1.Duration{Duration: 15 * time.Minute},
-			ErrIgnore: false,
-			Commands: []v1.Command{
-				{
-					Type: v1.CommandShell,
-					ShellCommand: []string{"/bin/bash", "-c", fmt.Sprintf(`
-set -euo pipefail
-node=%q
-trap 'rc=$?; kubectl uncordon "$node" || true; exit "$rc"' EXIT
-kubeadm upgrade node
-sleep 10
-kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --force --timeout=120s
-systemctl stop kubelet
-systemctl daemon-reload && systemctl restart kubelet
-%s
-					`, extraMetadata.GetMasterHostname(masters[i].ID), waitForControlPlaneReady)},
-				},
-			},
-			RetryTimes: 0,
-		})
-	}
-
-	for i := range workers {
-		stepper.installSteps = append(stepper.installSteps, []v1.Step{
-			{
-				ID:        strutil.GetUUID(),
-				Name:      fmt.Sprintf("DrainNode-%s", extraMetadata.GetWorkerHostname(workers[i].ID)),
-				Nodes:     []v1.StepNode{utils.UnwrapNodeList(masters)[0]},
-				Action:    v1.ActionInstall,
-				Timeout:   metav1.Duration{Duration: 6 * time.Minute},
-				ErrIgnore: false,
-				Commands: []v1.Command{
-					{
-						Type: v1.CommandShell,
-						// The node always runs DaemonSet pods (CNI, kube-proxy):
-						// a plain drain can never succeed there.
-						ShellCommand: []string{"kubectl", "drain", extraMetadata.GetWorkerHostname(workers[i].ID),
-							"--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=5m"},
-					},
-				},
-				RetryTimes: 0,
-			},
-			{
-				ID:        strutil.GetUUID(),
-				Name:      fmt.Sprintf("UpgradeWorker-%s", extraMetadata.GetWorkerHostname(workers[i].ID)),
-				Nodes:     []v1.StepNode{utils.UnwrapNodeList(workers)[i]},
-				Action:    v1.ActionInstall,
-				Timeout:   metav1.Duration{Duration: 10 * time.Minute},
-				ErrIgnore: false,
-				Commands: []v1.Command{
-					{
-						Type: v1.CommandShell,
-						ShellCommand: []string{"/bin/bash", "-euo", "pipefail", "-c", `
-kubeadm upgrade node
-systemctl stop kubelet
-systemctl daemon-reload
-systemctl restart kubelet`},
-					},
-				},
-				RetryTimes: 0,
-			},
-			{
-				ID:        strutil.GetUUID(),
-				Name:      fmt.Sprintf("UncordonNode-%s", extraMetadata.GetWorkerHostname(workers[i].ID)),
-				Nodes:     []v1.StepNode{utils.UnwrapNodeList(masters)[0]},
-				Action:    v1.ActionInstall,
-				Timeout:   metav1.Duration{Duration: 6 * time.Minute},
-				ErrIgnore: false,
-				Commands: []v1.Command{
-					{
-						Type: v1.CommandShell,
-						ShellCommand: []string{"/bin/bash", "-euo", "pipefail", "-c", fmt.Sprintf(
-							"kubectl wait --for=condition=Ready node/%q --timeout=5m\nkubectl uncordon %q",
-							extraMetadata.GetWorkerHostname(workers[i].ID), extraMetadata.GetWorkerHostname(workers[i].ID))},
-					},
-				},
-				RetryTimes: 0,
-			}}...)
+local_ip=%q
+target=%q
+`+readControlPlane+`
+if [[ "$api" != "$target" || "$aligned" != true ]]; then
+  %s
+fi`, host, ip, stepper.Version, command)
+			add("UpgradeControlPlane-"+host, target, 15, shell(command))
+		} else {
+			add("UpgradeWorker-"+host, target, 10, shell(command))
+		}
+		add("RestartKubelet-"+host, target, 5, shell("systemctl daemon-reload\nsystemctl restart kubelet"))
+		verify := fmt.Sprintf(`node=%q
+kubectl wait --for=condition=Ready "node/$node" --timeout=5m >/dev/null
+kubectl wait --for=jsonpath='{.status.nodeInfo.kubeletVersion}'=%s "node/$node" --timeout=3m >/dev/null
+kubelet=$(kubectl get node "$node" -o jsonpath='{.status.nodeInfo.kubeletVersion}')
+[[ "$kubelet" == %q ]]
+api=""
+`, host, stepper.Version, stepper.Version)
+		observer := first
+		if i < len(masters) {
+			observer = target
+			ip := n.NodeIPv4
+			if ip == "" {
+				ip = n.IPv4
+			}
+			verify += fmt.Sprintf("local_ip=%q\n", ip) + waitForControlPlaneReady + fmt.Sprintf(`target=%q
+kubectl wait -n kube-system --for=condition=Ready "pod/kube-controller-manager-$node" "pod/kube-scheduler-$node" --timeout=3m >/dev/null
+`+readControlPlane+`
+[[ "$api" == "$target" && "$aligned" == true ]] || exit 1
+`, stepper.Version)
+		}
+		verify += `echo "$node $kubelet $api"`
+		add("VerifyUpgrade-"+host, observer, 15, shell(verify))
 	}
 	return nil
 }
@@ -421,29 +316,33 @@ func (stepper *Upgrade) GetInstallSteps() []v1.Step {
 }
 
 func (stepper *UpgradePackage) Install(ctx context.Context, opts component.Options) ([]byte, error) {
-	// backup kubernetes binary tools
-	_, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", "mkdir -pv /tmp/.k8s-bak && cp -rf /usr/bin/kubeadm /usr/bin/kubelet /usr/bin/kubectl /tmp/.k8s-bak/")
+	if stepper.Package == nil || stepper.Transport.Type == "" {
+		return nil, fmt.Errorf("upgrade requires resolved OCI artifact transport")
+	}
+	if stepper.PrepareOnly {
+		result, err := fetchResolvedPackage(ctx, stepper.Package, opts)
+		if err != nil {
+			return nil, err
+		}
+		defer result.Release()
+		_, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-euo", "pipefail", "-c", `needed=$(gzip -dc "$1" | wc -c)
+available=$(df -Pk /usr/bin | awk 'NR==2 {print $4}')
+(( available * 1024 > needed ))`, "check", result.Files["configs"])
+		return nil, err
+	}
+	if len(stepper.BackupID) != 64 || strings.Trim(stepper.BackupID, "0123456789abcdef") != "" {
+		return nil, fmt.Errorf("invalid upgrade backup identity")
+	}
+	_, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-euo", "pipefail", "-c", `dir=/var/lib/kubeclipper/upgrade-backups/$1
+if [[ ! -d "$dir" ]]; then
+ mkdir -p -m 700 "$dir.tmp"
+ cp -p /usr/bin/{kubeadm,kubelet,kubectl} "$dir.tmp/"
+ mv -T "$dir.tmp" "$dir"
+fi`, "backup", stepper.BackupID)
 	if err != nil {
 		return nil, err
 	}
-	if stepper.Transport.Type != "" {
-		if err = downloadAndUnpackResolvedPackage(ctx, stepper.Package, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		if resolved, ok := componentcommon.FindResolvedComponent(component.GetResolvedArtifactPlan(ctx), K8s, K8s, stepper.Version); ok {
-			stepper.Arch = resolved.Arch
-			stepper.Transport = resolved.Transport
-			stepper.Contents = resolved.Contents
-			if err = downloadAndUnpackResolvedPackage(ctx, stepper.Package, opts); err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, fmt.Errorf("upgrade Kubernetes %s requires resolved OCI artifact transport", stepper.Version)
-		}
-	}
-
-	return nil, nil
+	return nil, downloadAndUnpackResolvedPackage(ctx, stepper.Package, opts)
 }
 
 func (stepper *UpgradePackage) Uninstall(ctx context.Context, opts component.Options) ([]byte, error) {

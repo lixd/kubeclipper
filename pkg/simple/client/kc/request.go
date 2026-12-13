@@ -27,6 +27,8 @@ import (
 	"net/http"
 	"net/url"
 
+	"k8s.io/apimachinery/pkg/runtime"
+
 	"github.com/kubeclipper/kubeclipper/pkg/query"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 
@@ -39,7 +41,9 @@ type headers map[string][]string
 
 type ClusterPreflightError struct {
 	*apierror.StatusError
-	Report corev1.ClusterPreflightReport
+	Report       corev1.ClusterPreflightReport
+	Confirmation *corev1.PreflightConfirmation
+	PackagePlan  *runtime.RawExtension
 }
 
 func (e *ClusterPreflightError) Unwrap() error {
@@ -181,7 +185,9 @@ func (cli *Client) checkResponseErr(serverResp serverResponse) error {
 	}
 	var httpError struct {
 		apierror.HTTPError
-		Preflight *corev1.ClusterPreflightReport `json:"preflight"`
+		Preflight    *corev1.ClusterPreflightReport `json:"preflight"`
+		Confirmation *corev1.PreflightConfirmation  `json:"confirmation"`
+		PackagePlan  *runtime.RawExtension          `json:"packagePlan"`
 	}
 	if err := json.Unmarshal(body, &httpError); err != nil {
 		return err
@@ -193,7 +199,7 @@ func (cli *Client) checkResponseErr(serverResp serverResponse) error {
 		Code:    int32(httpError.Code),
 	}
 	if httpError.Preflight != nil {
-		return &ClusterPreflightError{StatusError: status, Report: *httpError.Preflight}
+		return &ClusterPreflightError{StatusError: status, Report: *httpError.Preflight, Confirmation: httpError.Confirmation, PackagePlan: httpError.PackagePlan}
 	}
 	return status
 }

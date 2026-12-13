@@ -237,6 +237,8 @@ jobs:
           set -euo pipefail
           manifest="$RUNNER_TEMP/kc-release/release-manifest.yaml"
           test -f "$manifest"
+          test -s "$RUNNER_TEMP/kc-release/qualification-lock.yaml"
+          mv "$RUNNER_TEMP/kc-release/qualification-lock.yaml" "$RUNNER_TEMP/kc-release/release-lock.yaml"
           scripts/open-packaging/verify-release-manifest.sh \
             --manifest "$manifest" \
             --registry "$REGISTRY_PREFIX"
@@ -247,6 +249,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kc-release/release-manifest.yaml
             ${{ runner.temp }}/kc-release/release-manifest.yaml.sha256
+            ${{ runner.temp }}/kc-release/release-lock.yaml
           retention-days: 2
 
   cn-registry:
@@ -282,6 +285,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/cn-cli/kcctl-linux-amd64"
           KCZONE=global "$RUNNER_TEMP/cn-cli/kcctl-linux-amd64" registry import \
             --manifest "$RUNNER_TEMP/cn-manifest/release-manifest.yaml" \
+            --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml" \
             --source-username "$GITHUB_ACTOR" --source-password "$GITHUB_TOKEN" \
             --target "$CN_PACKAGE_REGISTRY" --arch all \
             --target-username "$ACR_USERNAME" --target-password-file "$credentials/password"
@@ -334,6 +338,8 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/release"
           mv release-manifest.yaml "release-manifest-${GITHUB_REF_NAME}.yaml"
+          mv release-lock.yaml "release-lock-${GITHUB_REF_NAME}.yaml"
+          sha256sum "release-lock-${GITHUB_REF_NAME}.yaml" > "release-lock-${GITHUB_REF_NAME}.yaml.sha256"
           rm release-manifest.yaml.sha256
           sha256sum "release-manifest-${GITHUB_REF_NAME}.yaml" > "release-manifest-${GITHUB_REF_NAME}.yaml.sha256"
       - name: Create GitHub Release
@@ -355,11 +361,13 @@ jobs:
             --pattern 'kcctl-linux-amd64' --pattern 'kcctl-linux-arm64' \
             --pattern 'kcctl-checksums.txt' --pattern 'get-kubeclipper.sh' \
             --pattern "release-manifest-${GITHUB_REF_NAME}.yaml" \
+            --pattern "release-lock-${GITHUB_REF_NAME}.yaml" --pattern "release-lock-${GITHUB_REF_NAME}.yaml.sha256" \
             --pattern "release-manifest-${GITHUB_REF_NAME}.yaml.sha256"
       - name: Verify release checksums
         run: |
           cd "$RUNNER_TEMP/oss-release"
           sha256sum --check kcctl-checksums.txt
+          sha256sum --check "release-lock-${GITHUB_REF_NAME}.yaml.sha256"
           sha256sum --check "release-manifest-${GITHUB_REF_NAME}.yaml.sha256"
       - name: Setup ossutil
         uses: manyuanrong/setup-ossutil@v3.0
@@ -374,6 +382,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/oss-release"
           for asset in kcctl-linux-amd64 kcctl-linux-arm64 kcctl-checksums.txt "release-manifest-${GITHUB_REF_NAME}.yaml" \
+            "release-lock-${GITHUB_REF_NAME}.yaml" "release-lock-${GITHUB_REF_NAME}.yaml.sha256" \
             "release-manifest-${GITHUB_REF_NAME}.yaml.sha256" get-kubeclipper.sh; do
             ossutil cp -f "$asset" "oss://${OSS_BUCKET}/kc/${GITHUB_REF_NAME}/$asset"
           done
@@ -384,6 +393,7 @@ jobs:
           trap 'rm -rf "$check_dir"' EXIT
           base_url="${OSS_DOWNLOAD_URL%/}/${GITHUB_REF_NAME}"
           for asset in kcctl-linux-amd64 kcctl-linux-arm64 kcctl-checksums.txt "release-manifest-${GITHUB_REF_NAME}.yaml" \
+            "release-lock-${GITHUB_REF_NAME}.yaml" "release-lock-${GITHUB_REF_NAME}.yaml.sha256" \
             "release-manifest-${GITHUB_REF_NAME}.yaml.sha256" get-kubeclipper.sh; do
             curl --fail --location --show-error --connect-timeout 15 --max-time 300 --retry 3 \
               --output "$check_dir/$asset" "$base_url/$asset"
@@ -391,6 +401,7 @@ jobs:
           done
           cd "$check_dir"
           sha256sum --check kcctl-checksums.txt
+          sha256sum --check "release-lock-${GITHUB_REF_NAME}.yaml.sha256"
           sha256sum --check "release-manifest-${GITHUB_REF_NAME}.yaml.sha256"
           for zone in global cn; do
             mkdir "bin-$zone"

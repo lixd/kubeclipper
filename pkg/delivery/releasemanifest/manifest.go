@@ -48,6 +48,8 @@ const (
 var stableVersionPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 
 type Manifest struct {
+	lock       *ReleaseLock
+	lockData   []byte
 	APIVersion string     `json:"apiVersion"`
 	Kind       string     `json:"kind"`
 	Metadata   Metadata   `json:"metadata"`
@@ -56,6 +58,7 @@ type Manifest struct {
 }
 
 type Metadata struct {
+	LockRequired   bool   `json:"lockRequired,omitempty"`
 	Name           string `json:"name"`
 	Version        string `json:"version"`
 	SourceRevision string `json:"sourceRevision,omitempty"`

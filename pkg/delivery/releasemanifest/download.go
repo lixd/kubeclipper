@@ -37,6 +37,9 @@ type Downloader struct {
 }
 
 func (d Downloader) Download(ctx context.Context, version string) ([]byte, error) {
+	return d.asset(ctx, version, "release-manifest")
+}
+func (d Downloader) asset(ctx context.Context, version, asset string) ([]byte, error) {
 	if !IsStableVersion(version) {
 		return nil, fmt.Errorf("kcctl version %q is not a stable vX.Y.Z release; use --manifest", version)
 	}
@@ -51,7 +54,7 @@ func (d Downloader) Download(ctx context.Context, version string) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	filename := "release-manifest-" + version + ".yaml"
+	filename := asset + "-" + version + ".yaml"
 	manifestURL := baseURL + "/" + version + "/" + filename
 	data, err := download(ctx, &client, manifestURL)
 	if err != nil {
