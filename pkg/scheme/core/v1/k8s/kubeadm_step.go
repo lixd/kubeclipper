@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -159,8 +160,10 @@ func (runnable *Runnable) makeInstallSteps(ctx context.Context, metadata *compon
 	nodes := utils.UnwrapNodeList(metadata.GetAllNodes())
 	masters := utils.UnwrapNodeList(metadata.Masters)
 
-	var installSteps []v1.Step
-	installSteps = append(installSteps, nodeReadinessStep(nodes, &c))
+	installSteps := []v1.Step{nodeReadinessStep(masters, &c, true)}
+	if len(metadata.Workers) > 0 {
+		installSteps = append(installSteps, nodeReadinessStep(utils.UnwrapNodeList(metadata.Workers), &c, false))
+	}
 	steps, err := EnvSetupSteps(nodes)
 	if err != nil {
 		return nil, err
@@ -1423,21 +1426,30 @@ func (d *KubeadmConfigUpdater) NewInstance() component.ObjectMeta {
 	return new(KubeadmConfigUpdater)
 }
 
-// NodeReadinessPaths returns the filesystems touched when installing Kubernetes.
-func NodeReadinessPaths(c *v1.Cluster) []string {
-	return []string{
-		"/usr/local",
-		"/tmp",
-		strutil.StringDefaultIfEmpty(EtcdDefaultDataDir, c.Etcd.DataDir),
+// NodeReadinessPaths lists installation directories for the target node's role.
+func NodeReadinessPaths(c *v1.Cluster, controlPlane bool) []string {
+	paths := []string{"/usr/local", "/tmp"}
+	if controlPlane {
+		dir := strutil.StringDefaultIfEmpty(EtcdDefaultDataDir, c.Etcd.DataDir)
+		if !slices.Contains(paths, dir) {
+			paths = append(paths, dir)
+		}
+	}
+	for _, dir := range []string{
 		strutil.StringDefaultIfEmpty(KubeletDefaultDataDir, c.Kubelet.RootDir),
 		strutil.StringDefaultIfEmpty("/var/lib/containerd", c.ContainerRuntime.DataRootDir),
+	} {
+		if !slices.Contains(paths, dir) {
+			paths = append(paths, dir)
+		}
 	}
+	return paths
 }
 
 // nodeReadinessStep runs before environment changes and package installation.
-func nodeReadinessStep(nodes []v1.StepNode, c *v1.Cluster) v1.Step {
+func nodeReadinessStep(nodes []v1.StepNode, c *v1.Cluster, controlPlane bool) v1.Step {
 	// TimeSyncCommand exits its shell; run it in a subshell so hostname is checked.
-	script := "set -e\n" + preflight.DiskCommand(NodeReadinessPaths(c)...) + "(\n" + preflight.TimeSyncCommand + ")\n"
+	script := "set -e\n" + preflight.DiskCommand(NodeReadinessPaths(c, controlPlane)...) + "(\n" + preflight.TimeSyncCommand + ")\n"
 	if !c.Kubelet.IPAsName {
 		script += `
 name=$(hostname | tr '[:upper:]' '[:lower:]')

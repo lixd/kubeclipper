@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/emicklei/go-restful"
@@ -53,7 +54,14 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 	node.Status.Ipv4DefaultIP = node.Status.NodeIpv4DefaultIP
 	node.Status.NodeInfo.Arch = "amd64"
 	node.Status.NodeInfo.Hostname = node.Name
-	h, operator := newCheckHandler(t, []v1.Node{node})
+	worker := node
+	worker.Name = "node-b"
+	worker.UID = "worker-uid"
+	worker.Status.NodeInfo.Hostname = worker.Name
+	worker.Status.Ipv4DefaultIP = "192.168.4.12"
+	worker.Status.NodeIpv4DefaultIP = worker.Status.Ipv4DefaultIP
+	h, operator := newCheckHandler(t, []v1.Node{node, worker})
+	operator.EXPECT().GetNodeEx(gomock.Any(), worker.Name, gomock.Any()).Return(&worker, nil).AnyTimes()
 	h.genericConfig = &generic.ServerRunOptions{}
 	operator.EXPECT().GetRegistry(gomock.Any(), "kc-package-registry").Return(&v1.Registry{
 		RegistrySpec: v1.RegistrySpec{Host: registryHost, Scheme: "https"},
@@ -68,6 +76,8 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 	cluster.KubernetesVersion = kubeVersion
 	cluster.Annotations = map[string]string{common.AnnotationOnlyInstallKubernetesComp: "true"}
 	cluster.ContainerRuntime.DataRootDir = "/srv/containerd"
+	cluster.Workers = v1.WorkerNodeList{{ID: worker.Name}}
+	cluster.Etcd.DataDir = "/srv/etcd"
 	body, err := json.Marshal(cluster)
 	require.NoError(t, err)
 	ws := new(restful.WebService).Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON)
@@ -115,9 +125,9 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 		}
 		before := writes.created
 		indexer.calls = 0
-		probes := 0
+		var probes atomic.Int32
 		h.preflightClient = &http.Client{Transport: preflightRoundTripper(func(request *http.Request) (*http.Response, error) {
-			probes++
+			probes.Add(1)
 			var input agentclient.NodePreflightRequest
 			assert.Equal(t, v1.AgentClusterPreflightPath, request.URL.Path)
 			if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
@@ -128,7 +138,12 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 			}
 			assert.Equal(t, cri.Transport, input.Containerd.Transport)
 			assert.Equal(t, criVersion, input.Containerd.Version)
-			assert.True(t, input.ControlPlane)
+			assert.Equal(t, node.Status.Ipv4DefaultIP == request.URL.Hostname(), input.ControlPlane)
+			if input.ControlPlane {
+				assert.Contains(t, input.DataPaths, cluster.Etcd.DataDir)
+			} else {
+				assert.NotContains(t, input.DataPaths, cluster.Etcd.DataDir)
+			}
 			assert.Contains(t, input.DataPaths, "/srv/containerd")
 			checks := []v1.PreflightCheck{
 				{Name: "cpu", Status: v1.PreflightPassed}, {Name: "memory", Status: tc.status},
@@ -157,7 +172,7 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 			operator.EXPECT().GetNodeEx(gomock.Any(), node.Name, "").Return(&node, nil)
 			operator.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c *v1.Cluster) (*v1.Cluster, error) {
 				creates++
-				require.Equal(t, 1, probes, "a fresh probe must precede persistence")
+				require.Equal(t, int32(2), probes.Load(), "a fresh probe must precede persistence")
 				c.UID = "cluster-uid"
 				return c, nil
 			})
@@ -180,11 +195,11 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 		require.Equal(t, creates, writes.created-before)
 		if tc.http == 400 {
 			require.Zero(t, indexer.calls)
-			require.Zero(t, probes)
+			require.Zero(t, probes.Load())
 			continue
 		}
 		require.Equal(t, 1, indexer.calls, "one inventory resolution per preview or create")
-		require.Equal(t, 1, probes)
+		require.Equal(t, int32(2), probes.Load())
 		if creates == 0 {
 			var preview v1.ClusterCreatePreview
 			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &preview))

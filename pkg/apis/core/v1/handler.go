@@ -735,12 +735,11 @@ func (h *handler) CreateClusters(request *restful.Request, response *restful.Res
 		return
 	}
 
-	input, err := nodePreflightPlan(&c)
+	report, err := h.runClusterPreflight(request.Request.Context(), &c, extraMeta)
 	if err != nil {
 		restplus.HandleInternalError(response, request, err)
 		return
 	}
-	report := h.runClusterPreflight(request.Request.Context(), input, extraMeta)
 	visible, err := previewCluster(&c)
 	if err != nil {
 		restplus.HandleInternalError(response, request, err)

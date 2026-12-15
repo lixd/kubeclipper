@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 
@@ -47,28 +46,17 @@ const (
 	maxPreflightResponse        = 64 << 10
 )
 
-func nodePreflightPlan(c *corev1.Cluster) (agentclient.NodePreflightRequest, error) {
+func (h *handler) runClusterPreflight(
+	ctx context.Context, c *corev1.Cluster, meta *component.ExtraMetadata,
+) (corev1.ClusterPreflightReport, error) {
 	plan, err := deliveryapis.DecodeResolvedArtifactPlan(c.Status.PackagePlan)
 	if err != nil {
-		return agentclient.NodePreflightRequest{}, fmt.Errorf("decode the resolved artifact plan: %w", err)
+		return corev1.ClusterPreflightReport{}, fmt.Errorf("decode the resolved artifact plan: %w", err)
 	}
 	containerd, err := componentcommon.RequireResolvedComponent(plan, "cri", c.ContainerRuntime.Type, c.ContainerRuntime.Version)
 	if err != nil {
-		return agentclient.NodePreflightRequest{}, err
+		return corev1.ClusterPreflightReport{}, err
 	}
-	dataPaths := k8s.NodeReadinessPaths(c)
-	paths := make([]string, 0, len(dataPaths))
-	for _, dataPath := range dataPaths {
-		if !slices.Contains(paths, dataPath) {
-			paths = append(paths, dataPath)
-		}
-	}
-	return agentclient.NodePreflightRequest{DataPaths: paths, Containerd: &containerd}, nil
-}
-
-func (h *handler) runClusterPreflight(
-	ctx context.Context, input agentclient.NodePreflightRequest, meta *component.ExtraMetadata,
-) corev1.ClusterPreflightReport {
 	ctx, cancel := context.WithTimeout(ctx, corev1.ClusterPreflightTimeout)
 	defer cancel()
 
@@ -99,8 +87,12 @@ func (h *handler) runClusterPreflight(
 			defer probes.Done()
 			defer func() { <-slots }()
 			node := &nodes[i]
-			nodeInput := input
-			nodeInput.ControlPlane = node.Role == "control-plane"
+			controlPlane := node.Role == "control-plane"
+			nodeInput := agentclient.NodePreflightRequest{
+				ControlPlane: controlPlane,
+				DataPaths:    k8s.NodeReadinessPaths(c, controlPlane),
+				Containerd:   &containerd,
+			}
 			checks, err := h.probeNode(ctx, node.ID, seen[node.ID], nodeInput)
 			if err != nil {
 				checks = []corev1.PreflightCheck{{
@@ -120,7 +112,7 @@ func (h *handler) runClusterPreflight(
 	for _, node := range nodes {
 		report.Status = report.Status.Combine(node.Status)
 	}
-	return report
+	return report, nil
 }
 
 func (h *handler) probeNode(ctx context.Context, id, uid string, input agentclient.NodePreflightRequest) ([]corev1.PreflightCheck, error) {

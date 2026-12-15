@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,7 +31,7 @@ func TestNodeReadinessStep(t *testing.T) {
 	c.Etcd.DataDir = "/var/tmp/r45/etcd custom"
 	c.Kubelet.RootDir = "/var/tmp/r45/kubelet"
 	c.ContainerRuntime.DataRootDir = "/var/tmp/r45/runtime"
-	step := nodeReadinessStep([]v1.StepNode{{ID: "test-node"}}, c)
+	step := nodeReadinessStep([]v1.StepNode{{ID: "test-node"}}, c, true)
 	if step.ErrIgnore || step.RetryTimes != 0 || len(step.Nodes) != 1 {
 		t.Fatalf("preflight must stop install: %#v", step)
 	}
@@ -41,7 +42,7 @@ func TestNodeReadinessStep(t *testing.T) {
 		}
 	}
 	c.Kubelet.IPAsName = true
-	if strings.Contains(nodeReadinessStep(nil, c).Commands[0].ShellCommand[2], "invalid Kubernetes node hostname") {
+	if strings.Contains(nodeReadinessStep(nil, c, true).Commands[0].ShellCommand[2], "invalid Kubernetes node hostname") {
 		t.Fatal("hostname check must not reject nodes configured to use their IP as name")
 	}
 	// When explicitly enabled, execute the exact generated production step on a
@@ -68,5 +69,24 @@ func TestNodeReadinessStep(t *testing.T) {
 		}
 		t.Logf("real CommandStep/v1 executor result: %v", execErr)
 
+	}
+}
+
+func TestNodeReadinessWorker(t *testing.T) {
+	c := &v1.Cluster{}
+	c.Etcd.DataDir = "/srv/etcd"
+	step := nodeReadinessStep([]v1.StepNode{{ID: "worker"}}, c, false)
+	if strings.Contains(step.Commands[0].ShellCommand[2], c.Etcd.DataDir) {
+		t.Fatal("worker checks the etcd data directory")
+	}
+
+	for _, path := range []string{"/usr/local", "/tmp", KubeletDefaultDataDir, "/var/lib/containerd"} {
+		if !strings.Contains(step.Commands[0].ShellCommand[2], path) {
+			t.Errorf("worker missing %s", path)
+		}
+	}
+	c.Kubelet.RootDir = c.Etcd.DataDir
+	if !slices.Contains(NodeReadinessPaths(c, false), c.Kubelet.RootDir) {
+		t.Fatal("worker must still check kubelet directory shared with etcd")
 	}
 }
