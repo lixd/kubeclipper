@@ -1221,12 +1221,12 @@ func (d *DeployOptions) deployKcServer() {
 	}
 
 	for _, host := range d.deployConfig.ServerIPs {
-		data, err := d.deployConfig.GetKcServerConfigTemplateContent(host)
-		if err != nil {
-			logger.Fatal(err)
+		const configPath = "/etc/kubeclipper-server/kubeclipper-server.yaml"
+		if err := d.copyKcServerConfig(host, configPath); err != nil {
+			logger.Fatalf("[%s]write kc server config: %s", host, err.Error())
 		}
-		cmd := sshutils.WrapEcho(data, "/etc/kubeclipper-server/kubeclipper-server.yaml") +
-			"&& systemctl daemon-reload && systemctl enable kc-server --now"
+		cmd := "chown root:root " + configPath + " && chmod 600 " + configPath +
+			" && systemctl daemon-reload && systemctl enable kc-server --now"
 		ret, err := sshutils.SSHCmdWithSudo(d.deployConfig.SSHConfig, host, cmd)
 		if err != nil {
 			logger.Fatalf("[%s]deploy kc server failed due to %s", host, err.Error())
@@ -1243,6 +1243,30 @@ func (d *DeployOptions) deployKcServer() {
 			logger.Fatalf("kc server status is not ready: %s", err.Error())
 		}
 	}
+}
+
+func (d *DeployOptions) copyKcServerConfig(host, remotePath string) error {
+	data, err := d.deployConfig.GetKcServerConfigTemplateContent(host)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "kc-server-config-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	localPath := filepath.Join(dir, filepath.Base(remotePath))
+	if err := os.WriteFile(localPath, []byte(data), 0600); err != nil {
+		return err
+	}
+	matches, err := d.deployConfig.SSHConfig.CopyForMD5V2WithTempDir(host, localPath, remotePath, "", d.deployConfig.TempDir)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("copied config does not match the generated file")
+	}
+	return nil
 }
 
 func (d *DeployOptions) waitServerRunning(host string) error {

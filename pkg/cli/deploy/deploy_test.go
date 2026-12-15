@@ -239,6 +239,7 @@ func TestKcServerConfigUsesAuthenticationJWTSecret(t *testing.T) {
 }
 
 func TestKcServerConfigIncludesOAuthOptions(t *testing.T) {
+	const clientSecret = "kc-test-'quoted'&secret"
 	d := NewDeployOptions(options.IOStreams{})
 	d.deployConfig.AuthenticationOpts.OAuthOptions.AccessTokenMaxAge = 15 * time.Second
 	d.deployConfig.AuthenticationOpts.OAuthOptions.IdentityProviders = []oauth.IdentityProviderOptions{{
@@ -248,7 +249,11 @@ func TestKcServerConfigIncludesOAuthOptions(t *testing.T) {
 		Provider: oauth.DynamicOptions{
 			"issuer":       "http://127.0.0.1:5556",
 			"clientID":     "kc-test-client",
-			"clientSecret": "kc-test-secret",
+			"clientSecret": clientSecret,
+			"endpoint": oauth.DynamicOptions{
+				"authURL":       "https://issuer.example.test/auth?one=1&two=2",
+				"endSessionURL": "",
+			},
 		},
 	}}
 
@@ -279,8 +284,12 @@ func TestKcServerConfigIncludesOAuthOptions(t *testing.T) {
 		t.Fatalf("identityProviders = %d, want 1", len(options.IdentityProviders))
 	}
 	provider := options.IdentityProviders[0]
-	if provider.Name != "r34-oidc" || provider.Provider["issuer"] != "http://127.0.0.1:5556" || provider.Provider["clientSecret"] != "kc-test-secret" {
-		t.Errorf("OAuth provider options were not preserved: name=%q issuer=%v clientSecretPresent=%t", provider.Name, provider.Provider["issuer"], provider.Provider["clientSecret"] == "kc-test-secret")
+	if provider.Name != "r34-oidc" || provider.Provider["issuer"] != "http://127.0.0.1:5556" || provider.Provider["clientSecret"] != clientSecret {
+		t.Errorf("OAuth provider options were not preserved: name=%q issuer=%v clientSecretMatches=%t", provider.Name, provider.Provider["issuer"], provider.Provider["clientSecret"] == clientSecret)
+	}
+	endpoint, ok := provider.Provider["endpoint"].(map[interface{}]interface{})
+	if !ok || endpoint["endSessionURL"] != "" || endpoint["authURL"] != "https://issuer.example.test/auth?one=1&two=2" {
+		t.Errorf("OIDC endpoints were not preserved: %#v", provider.Provider["endpoint"])
 	}
 }
 
