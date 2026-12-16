@@ -25,6 +25,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/yaml"
+
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 )
 
 func TestReleaseVerifierPlatforms(t *testing.T) {
@@ -79,7 +81,7 @@ func TestReleaseVerifierPlatforms(t *testing.T) {
 					prefix := strings.TrimPrefix(server.URL, "http://") + "/release"
 					bootstrap := Artifact{Type: ArtifactTypePackage,
 						Component: Component{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.11"},
-						Target:    "package-bootstrap-kubeclipper:v2.0.11", Platforms: []string{PlatformAMD64, PlatformARM64}}
+						Target:    "package-v2-bootstrap-kubeclipper:v2.0.11", Platforms: []string{PlatformAMD64, PlatformARM64}}
 					bootstrap.Source = prefix + "/" + bootstrap.Target
 					manifest := &Manifest{APIVersion: APIVersion, Kind: Kind,
 						Metadata:   Metadata{Name: "verifier", Version: "v2.0.11"},
@@ -124,7 +126,9 @@ func verifierImage(t *testing.T, arch string, dataOnly bool) v1.Image {
 	config, err := empty.Image.ConfigFile()
 	require.NoError(t, err)
 	config.Config.Labels = map[string]string{"test.platform": arch}
-	if !dataOnly {
+	if dataOnly {
+		return imagetest.Bootstrap(t, "kubeclipper", "v2.0.11", arch, "", []byte(arch))
+	} else {
 		config.OS, config.Architecture = "linux", arch
 	}
 	image, err := mutate.ConfigFile(empty.Image, config)

@@ -33,6 +33,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 	registryconfig "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 )
 
@@ -68,8 +69,8 @@ func TestSyncMultiArchAuthenticatedTarget(t *testing.T) { //nolint:gocyclo,funle
 	sourceTransport := rewriteTransport{target: sourceURL, base: sourceServer.Client().Transport}
 	sourceOptions := []crane.Option{crane.WithAuth(authn.Anonymous), crane.WithTransport(sourceTransport)}
 
-	amd64 := revisionImage(t, "release-revision")
-	arm64 := revisionImage(t, "release-revision")
+	amd64 := imagetest.Bootstrap(t, "kubeclipper", "v2.0.0", "amd64", "release-revision", []byte("amd64"))
+	arm64 := imagetest.Bootstrap(t, "kubeclipper", "v2.0.0", "arm64", "release-revision", []byte("arm64"))
 	amd64Digest, err := amd64.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +87,7 @@ func TestSyncMultiArchAuthenticatedTarget(t *testing.T) { //nolint:gocyclo,funle
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := OfficialSourcePrefix + "/package-bootstrap-kubeclipper:v2.0.0"
+	source := OfficialSourcePrefix + "/package-v2-bootstrap-kubeclipper:v2.0.0"
 	sourceRef, err := name.ParseReference(source)
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +126,7 @@ func TestSyncMultiArchAuthenticatedTarget(t *testing.T) { //nolint:gocyclo,funle
 		Registries: Registries{Package: OfficialSourcePrefix, Image: OfficialSourcePrefix},
 		Artifacts: []Artifact{{
 			Type: "package-image", Component: Component{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.0"},
-			Source: source, Target: "package-bootstrap-kubeclipper:v2.0.0",
+			Source: source, Target: "package-v2-bootstrap-kubeclipper:v2.0.0",
 			Platforms: []string{"linux/amd64", "linux/arm64"}, Digest: indexDigest.String(), SourceRevision: "release-revision",
 		}, {
 			Type: "runtime-image", Component: Component{Kind: "k8s", Name: "k8s", Version: "v1.36.1"},
@@ -147,7 +148,7 @@ func TestSyncMultiArchAuthenticatedTarget(t *testing.T) { //nolint:gocyclo,funle
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			artifact := manifest.Artifacts[0]
-			artifact.Target = "package-bootstrap-kubeclipper:" + test.arch
+			artifact.Target = "package-v2-bootstrap-kubeclipper:" + test.arch
 			runtimeAMD64 := manifest.Artifacts[1]
 			runtimeARM64 := manifest.Artifacts[2]
 			runtimeAMD64.Target = "pause:" + test.arch
@@ -187,7 +188,7 @@ func TestSyncMultiArchAuthenticatedTarget(t *testing.T) { //nolint:gocyclo,funle
 
 	conflictManifest := *manifest
 	conflictArtifact := manifest.Artifacts[0]
-	conflictArtifact.Target = "package-bootstrap-kubeclipper:conflict"
+	conflictArtifact.Target = "package-v2-bootstrap-kubeclipper:conflict"
 	conflictManifest.Artifacts = []Artifact{conflictArtifact}
 	destinationOptions, optionErr := config.CraneOptions(t.Context())
 	if optionErr != nil {
@@ -210,15 +211,6 @@ func TestSyncMultiArchAuthenticatedTarget(t *testing.T) { //nolint:gocyclo,funle
 	}
 }
 
-func revisionImage(t *testing.T, revision string) v1.Image {
-	t.Helper()
-	image, err := mutate.Config(empty.Image, v1.Config{Labels: map[string]string{"org.opencontainers.image.revision": revision}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return image
-}
-
 func TestTagSourcesRejectWrongOrMissingPlatforms(t *testing.T) {
 	for _, artifactType := range []string{ArtifactTypePackage, ArtifactTypeRuntime} {
 		t.Run(artifactType, func(t *testing.T) {
@@ -231,6 +223,9 @@ func TestTagSourcesRejectWrongOrMissingPlatforms(t *testing.T) {
 			}
 			image, err := mutate.ConfigFile(empty.Image, config)
 			require.NoError(t, err)
+			if artifactType == ArtifactTypePackage {
+				image = imagetest.Bootstrap(t, "kubeclipper", "v2.0.11", "amd64", "", []byte("payload"))
+			}
 			source := &artifactSource{Descriptor: v1.Descriptor{MediaType: types.DockerManifestSchema2}, image: image}
 			artifact := Artifact{Type: artifactType,
 				Component: Component{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.11"},
@@ -258,7 +253,7 @@ func TestTagSourcesRejectWrongOrMissingPlatforms(t *testing.T) {
 	}
 }
 
-func TestTagPackageReadsPlatformFromPayload(t *testing.T) {
+func TestTagPackageRejectsLegacyPlatformInPayload(t *testing.T) {
 	var payload bytes.Buffer
 	tw := tar.NewWriter(&payload)
 	body := []byte(`{"platform":{"os":"linux","arch":"arm64"}}`)
@@ -281,8 +276,5 @@ func TestTagPackageReadsPlatformFromPayload(t *testing.T) {
 		Component: Component{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.11"},
 		Platforms: []string{PlatformAMD64, PlatformARM64}}
 	_, _, err = validateSource(source, []Artifact{artifact}, ArchARM64)
-	require.NoError(t, err)
-	_, _, err = validateSource(source, []Artifact{artifact}, ArchAMD64)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "platform mismatch")
 }

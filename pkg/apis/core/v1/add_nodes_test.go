@@ -15,6 +15,31 @@ import (
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 )
 
+func TestAddNodesRejectsUnresolvedUpgrade(t *testing.T) {
+	operator := mock.NewMockOperator(gomock.NewController(t))
+	cluster := &corev1.Cluster{
+		ObjectMeta:        metav1.ObjectMeta{Name: "target"},
+		KubernetesVersion: "v1.36.4",
+		Status: corev1.ClusterStatus{
+			Phase:   corev1.ClusterUpgradeFailed,
+			Upgrade: &corev1.UpgradeStatus{Stage: "Failed", OperationName: "upgrade-1", TargetVersion: "v1.37.0"},
+		},
+	}
+	operator.EXPECT().GetClusterEx(gomock.Any(), "target", "0").Return(cluster, nil)
+	h := &handler{clusterOperator: operator}
+	ws := new(restful.WebService).Path("/").Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON)
+	ws.Route(ws.PUT("/clusters/{name}/nodes").To(h.AddOrRemoveNodes))
+	container := restful.NewContainer()
+	container.Add(ws)
+	req := httptest.NewRequest(http.MethodPut, "/clusters/target/nodes", strings.NewReader(`{"operation":"add","role":"worker","nodes":[{"id":"new-worker"}]}`))
+	req.Header.Set("Content-Type", restful.MIME_JSON)
+	res := httptest.NewRecorder()
+	container.ServeHTTP(res, req)
+	if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "upgrade-1") {
+		t.Fatalf("expected conflict identifying the unresolved upgrade: status=%d body=%s", res.Code, res.Body.String())
+	}
+}
+
 func TestAddNodesRejectsNodeOwnedByAnotherCluster(t *testing.T) {
 	for _, role := range []string{"master", "worker"} {
 		t.Run(role, func(t *testing.T) {

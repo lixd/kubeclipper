@@ -8,6 +8,28 @@ trap 'rm -rf "$workdir"' EXIT
 mkdir -p "$workdir/bin"
 export COPY_TEST_DIR="$workdir"
 
+cat > "$workdir/config.py" <<'PY'
+import json, sys
+arch, name, version, revision = sys.argv[1:]
+digest = "sha256:" + "1" * 64
+pkg = {"schemaVersion": 2, "kind": "bootstrap", "name": name, "version": version, "sourceRevision": revision,
+       "platform": {"os": "linux", "arch": arch}, "contents": [{"layerDigest": digest}]}
+labels = {"org.opencontainers.image.title": "bootstrap/" + name,
+          "org.opencontainers.image.version": version, "org.opencontainers.image.revision": revision,
+          "org.opencontainers.image.source": "https://github.com/example/kubeclipper",
+          "io.kubeclipper.package.manifest": json.dumps(pkg)}
+print(json.dumps({"os": "linux", "architecture": arch, "rootfs": {"type": "layers", "diff_ids": [digest]}, "config": {"Labels": labels}}))
+PY
+
+cat > "$workdir/manifest.py" <<'PY'
+import json, os
+codec = "gzip" if os.environ.get("COPY_TEST_MODE") == "legacy" else "zstd"
+print(json.dumps({"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                  "config": {"mediaType": "application/vnd.oci.image.config.v1+json"},
+                  "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+" + codec,
+                              "digest": "sha256:" + "1" * 64}]}))
+PY
+
 cat > "$workdir/bin/crane" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -24,10 +46,13 @@ digest)
   fi
   ;;
 manifest)
-  echo '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"platform":{"os":"linux","architecture":"arm64"}}]}'
+  if [[ "$2" == --platform ]]; then
+    exec python3 "$COPY_TEST_DIR/manifest.py"
+  fi
+  echo '{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"platform":{"os":"linux","architecture":"amd64"}},{"platform":{"os":"linux","architecture":"arm64"}}]}'
   ;;
 config)
-  printf '{"config":{"Labels":{"org.opencontainers.image.title":"bootstrap/registry","org.opencontainers.image.version":"3.1.1","org.opencontainers.image.source":"https://github.com/example/kubeclipper","org.opencontainers.image.revision":"%040d"}}}\n' 1
+  python3 "$COPY_TEST_DIR/config.py" "${3#linux/}" registry 3.1.1 "$(printf '%040d' 1)"
   ;;
 copy)
   count=0
@@ -48,7 +73,7 @@ chmod +x "$workdir/bin/"*
 export PATH="$workdir/bin:$PATH"
 export KC_SOURCE_URL=https://github.com/example/kubeclipper
 
-for mode in transient permanent conflict; do
+for mode in transient permanent legacy conflict; do
   rm -f "$workdir/copied" "$workdir/count"
   export COPY_TEST_MODE="$mode"
   status=0
@@ -60,6 +85,9 @@ for mode in transient permanent conflict; do
     [[ "$status" != 0 && ! -f "$workdir/copied" && "$(cat "$workdir/count")" == 3 ]]
   else
     [[ "$status" != 0 && ! -f "$workdir/count" ]]
+    if [[ "$mode" == legacy ]]; then
+      grep -q 'not a standard zstd image' "$workdir/$mode.log"
+    fi
   fi
 done
 
@@ -75,7 +103,7 @@ export COPY_TEST_VERSION=v1.6.1-test
 cat > "$workdir/bin/crane" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-repository=package-bootstrap-console
+repository=package-v2-bootstrap-console
 canonical="canonical/$repository:$COPY_TEST_VERSION"
 built="$COPY_TEST_BUILD_PREFIX/$repository:$COPY_TEST_VERSION"
 case "$1" in
@@ -90,12 +118,15 @@ digest)
   fi
   ;;
 manifest)
+  if [[ "$2" == --platform ]]; then
+    exec python3 "$COPY_TEST_DIR/manifest.py"
+  fi
   echo "manifest $2" >> "$COPY_TEST_DIR/events"
   python3 - "$COPY_TEST_DIR/platforms" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as stream:
     architectures = stream.read().splitlines()
-print(json.dumps({"manifests": [
+print(json.dumps({"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
     {"platform": {"os": "linux", "architecture": arch}}
     for arch in architectures
 ]}))
@@ -104,8 +135,7 @@ PY
 config)
   [[ "$2" == --platform ]]
   echo "config $3 $4" >> "$COPY_TEST_DIR/events"
-  printf '{"config":{"Labels":{"org.opencontainers.image.title":"bootstrap/console","org.opencontainers.image.version":"%s","org.opencontainers.image.source":"%s","org.opencontainers.image.revision":"%s"}}}\n' \
-    "$COPY_TEST_VERSION" "$KC_SOURCE_URL" "$KC_SOURCE_REVISION"
+  python3 "$COPY_TEST_DIR/config.py" "${3#linux/}" console "$COPY_TEST_VERSION" "$KC_SOURCE_REVISION"
   ;;
 copy)
   echo "copy $2 $3" >> "$COPY_TEST_DIR/events"
@@ -157,7 +187,7 @@ for target_prefix in candidate canonical; do
   [[ "$(grep -c '^build ' "$workdir/events")" == 2 ]]
   if [[ "$target_prefix" == canonical ]]; then
     [[ -f "$workdir/promoted" && "$(grep -c '^copy ' "$workdir/events")" == 1 ]]
-    grep -Fq "copy $COPY_TEST_BUILD_PREFIX/package-bootstrap-console@" "$workdir/events"
+    grep -Fq "copy $COPY_TEST_BUILD_PREFIX/package-v2-bootstrap-console@" "$workdir/events"
   else
     [[ ! -f "$workdir/promoted" ]]
     if grep -q '^copy ' "$workdir/events"; then

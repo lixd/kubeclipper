@@ -215,6 +215,9 @@ jobs:
       REGISTRY_PREFIX: ghcr.io/${{ github.repository_owner }}/kubeclipper/qualification-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -241,6 +244,7 @@ jobs:
           mv "$RUNNER_TEMP/kc-release/qualification-lock.yaml" "$RUNNER_TEMP/kc-release/release-lock.yaml"
           scripts/open-packaging/verify-release-manifest.sh \
             --manifest "$manifest" \
+            --release-lock "$RUNNER_TEMP/kc-release/release-lock.yaml" \
             --registry "$REGISTRY_PREFIX"
           sha256sum "$manifest" > "$manifest.sha256"
       - uses: actions/upload-artifact@v6
@@ -257,6 +261,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - uses: imjasonh/setup-crane@v0.4
       - name: Install manifest dependency
         run: |
@@ -270,6 +277,47 @@ jobs:
         with:
           name: release-manifest-${{ github.run_id }}
           path: ${{ runner.temp }}/cn-manifest
+      - name: Probe ACR with the locked core package before syncing release tags
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$CN_PACKAGE_REGISTRY/qualification-kubeclipper"
+          ref="$repo:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          root="$(python3 - "$RUNNER_TEMP/cn-manifest/release-lock.yaml" <<'PY'
+          import os, sys, yaml
+          with open(sys.argv[1]) as stream:
+              lock = yaml.safe_load(stream)
+          target = "package-v2-bootstrap-kubeclipper:" + os.environ["GITHUB_REF_NAME"]
+          entry, = [a for a in lock["artifacts"] if a["target"] == target and a["type"] == "package-image"]
+          if sorted(p["platform"] for p in entry["platforms"]) != ["linux/amd64", "linux/arm64"]:
+              raise SystemExit("core package requires both locked platforms")
+          print(entry["rootDigest"])
+          PY
+          )"
+          source="ghcr.io/$GITHUB_REPOSITORY/qualification-$GITHUB_SHA/package-v2-bootstrap-kubeclipper"
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/probe.XXXXXXXX")"
+          export DOCKER_CONFIG
+          (
+            export DOCKER_CONFIG="$DOCKER_CONFIG/writer"
+            mkdir -m 700 "$DOCKER_CONFIG"
+            trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+            printf '%s' "$GITHUB_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            printf '%s' "$ACR_PASSWORD" | crane auth login "${CN_PACKAGE_REGISTRY%%/*}" -u "$ACR_USERNAME" --password-stdin
+            crane copy --no-clobber "$source@$root" "$ref"
+          )
+          [[ "$(crane digest "$ref")" == "$root" ]]
+          for arch in amd64 arm64; do
+            docker pull --platform "linux/$arch" "$ref"
+            id="$(docker create --platform "linux/$arch" "$ref" /bin/true)"
+            docker cp "$id:/opt/kubeclipper/resource/kubeclipper-agent" "$RUNNER_TEMP/agent-$arch"
+            docker rm "$id"
+            digest="$(crane config --platform "linux/$arch" "$repo@$root" | jq -er \
+              '.config.Labels["io.kubeclipper.package.manifest"] | fromjson | .contents[] | select(.name == "kubeclipper-agent") | .digest')"
+            printf '%s  %s\n' "${digest#sha256:}" "$RUNNER_TEMP/agent-$arch" | sha256sum --check
+          done
       - name: Import and verify domestic registry
         env:
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
@@ -283,7 +331,7 @@ jobs:
           trap 'rm -rf "$credentials"' EXIT
           printf '%s' "$ACR_PASSWORD" > "$credentials/password"
           chmod +x "$RUNNER_TEMP/cn-cli/kcctl-linux-amd64"
-          KCZONE=global "$RUNNER_TEMP/cn-cli/kcctl-linux-amd64" registry import \
+          KCZONE=global "$RUNNER_TEMP/cn-cli/kcctl-linux-amd64" registry sync \
             --manifest "$RUNNER_TEMP/cn-manifest/release-manifest.yaml" \
             --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml" \
             --source-username "$GITHUB_ACTOR" --source-password "$GITHUB_TOKEN" \
@@ -291,7 +339,23 @@ jobs:
             --target-username "$ACR_USERNAME" --target-password-file "$credentials/password"
           DOCKER_CONFIG="$credentials" scripts/open-packaging/verify-release-manifest.sh \
             --manifest "$RUNNER_TEMP/cn-manifest/release-manifest.yaml" \
+            --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml" \
             --registry "$CN_PACKAGE_REGISTRY"
+      - name: Verify anonymous ACR sync to an empty local Registry
+        run: |
+          set -euo pipefail
+          cli="$RUNNER_TEMP/cn-cli/kcctl-linux-amd64"
+          KCZONE=cn "$cli" registry export \
+            --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml" --output "$RUNNER_TEMP/direct"
+          docker run -d --name kc-acr-mirror -p 127.0.0.1:5000:5000 registry:2
+          curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:5000/v2/
+          args=(--manifest "$RUNNER_TEMP/cn-manifest/release-manifest.yaml"
+                --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml"
+                --target 127.0.0.1:5000/kc --target-scheme http --arch all)
+          KCZONE=cn "$cli" registry sync "${args[@]}"
+          bash test/e2e/oci/registry-roundtrip.sh "$cli" \
+            "$RUNNER_TEMP/cn-manifest/release-manifest.yaml" \
+            "$RUNNER_TEMP/cn-manifest/release-lock.yaml" kc-acr-mirror 127.0.0.1:5000/kc "$RUNNER_TEMP/direct"
 
   github-release:
     needs: [build-cli, manifest, cn-registry]
@@ -420,7 +484,7 @@ jobs:
           if actual != expected:
               raise SystemExit(f"kcctl version mismatch: expected={expected} actual={actual}")
           PY
-            KCZONE="$zone" "bin-$zone/kcctl" registry import --target verification.invalid/kubeclipper --dry-run
+            KCZONE="$zone" "bin-$zone/kcctl" registry sync --target verification.invalid/kubeclipper --release-lock "release-lock-${GITHUB_REF_NAME}.yaml" --dry-run
           done
       - name: Publish root installer
         env:

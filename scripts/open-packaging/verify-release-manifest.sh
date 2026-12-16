@@ -3,6 +3,7 @@
 set -euo pipefail
 
 manifest=""
+lock=""
 registry=""
 arch=""
 insecure=false
@@ -19,6 +20,7 @@ cluster creation.
 
 Flags:
   --manifest <file>       release-manifest.yaml.
+  --release-lock <file>   Validate the inventory and approved digests (requires Go).
   --registry <prefix>     Destination Registry prefix.
   --arch <amd64|arm64>    Verify only artifacts supporting this architecture.
   --tool <crane|skopeo>   Registry inspection tool. Default: auto-detect.
@@ -39,6 +41,7 @@ need_value() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --manifest) need_value "$@"; manifest="$2"; shift 2 ;;
+  --release-lock) need_value "$@"; lock="$2"; shift 2 ;;
   --registry) need_value "$@"; registry="${2%/}"; shift 2 ;;
   --arch) need_value "$@"; arch="$2"; shift 2 ;;
   --tool) need_value "$@"; tool="$2"; shift 2 ;;
@@ -67,7 +70,15 @@ if [[ -z "$tool" ]]; then
 fi
 command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 
-python3 - "$manifest" "$registry" "$arch" "$tool" "$insecure" <<'PY'
+if [[ -n "$lock" ]]; then
+  [[ -f "$lock" ]] || die "release lock not found: $lock"
+  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  manifest="$(realpath "$manifest")"
+  lock="$(realpath "$lock")"
+  go -C "$root" run ./tools/release-lock --manifest "$manifest" --verify-lock "$lock"
+fi
+
+python3 - "$manifest" "$registry" "$arch" "$tool" "$insecure" "$lock" <<'PY'
 import hashlib
 import json
 import subprocess
@@ -78,13 +89,20 @@ try:
 except ImportError:
     raise SystemExit("PyYAML is required; install python3-yaml or pyyaml")
 
-manifest, registry, arch, tool, insecure = sys.argv[1:]
+manifest, registry, arch, tool, insecure, lock = sys.argv[1:]
 with open(manifest, "r", encoding="utf-8") as stream:
     document = yaml.safe_load(stream) or {}
 if document.get("kind") != "ReleaseManifest":
     raise SystemExit("kind must be ReleaseManifest")
 if tool not in ("crane", "skopeo"):
     raise SystemExit(f"unsupported tool: {tool}")
+locked = {}
+if lock:
+    with open(lock, encoding="utf-8") as stream:
+        approval = yaml.safe_load(stream)
+    locked = {entry["target"]: entry for entry in approval["artifacts"]}
+elif document.get("metadata", {}).get("lockRequired"):
+    raise SystemExit("--release-lock is required")
 
 
 def inspect(reference, mode, platform=None):
@@ -115,6 +133,20 @@ def verify(artifact, reference, platforms):
     raw = inspect(reference, "manifest")
     image = json.loads(raw)
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    entry = locked.get(artifact["target"])
+    if entry:
+        if tool == "crane":
+            digest = inspect(reference, "digest").decode().strip()
+        if digest != entry["rootDigest"] or image.get("mediaType") != entry["mediaType"]:
+            raise ValueError(f"locked root mismatch: expected={entry['rootDigest']} actual={digest}")
+        reference = reference.rsplit(":", 1)[0] + "@" + digest
+        pinned = inspect(reference, "manifest")
+        # Some crane versions append a newline to the manifest on stdout.
+        if ("sha256:" + hashlib.sha256(pinned).hexdigest() != digest
+                and not (tool == "crane" and pinned.endswith(b"\n")
+                         and "sha256:" + hashlib.sha256(pinned[:-1]).hexdigest() == digest)):
+            raise ValueError("manifest bytes do not match the locked digest")
+        image = json.loads(pinned)
     descriptors = image.get("manifests")
     indexed = isinstance(descriptors, list)
     if platforms and not indexed and len(platforms) > 1:
@@ -124,18 +156,22 @@ def verify(artifact, reference, platforms):
             raise ValueError(f"unsupported platform {platform}")
         if indexed:
             os_name, architecture = platform.split("/", 1)
-            child = next((item for item in descriptors
-                          if (item.get("platform") or {}).get("os") == os_name
-                          and (item.get("platform") or {}).get("architecture") == architecture), None)
-            if child is None:
+            children = [item for item in descriptors
+                        if (item.get("platform") or {}).get("os") == os_name
+                        and (item.get("platform") or {}).get("architecture") == architecture]
+            if not children:
                 raise ValueError(f"source index does not contain platform {platform}")
+            if len(children) != 1:
+                raise ValueError(f"duplicate platform {platform}")
+            child = children[0]
             if artifact["type"] == "runtime-image":
                 digest = child["digest"]
+        if entry:
+            expected = [p["digest"] for p in entry["platforms"] if p["platform"] == platform]
+            if expected != [child["digest"] if indexed else digest]:
+                raise ValueError(f"locked platform mismatch for {platform}")
         config = json.loads(inspect(reference, "config", platform))
         actual = f'{config.get("os", "")}/{config.get("architecture", "")}'
-        # Data-only package configs use their index descriptors for platform metadata.
-        if artifact["type"] == "package-image" and indexed and actual == "/":
-            continue
         if actual != platform:
             raise ValueError(f"source platform mismatch: expected={platform} actual={actual}")
     expected = artifact.get("digest")

@@ -21,11 +21,13 @@ import (
 )
 
 func NewCmdRegistryExport(o *RegistryOptions) *cobra.Command {
-	var lockPath, manifestPath, output, username, password, packageRegistry string
+	var output string
+	opts := &ImportOptions{}
 	cmd := &cobra.Command{
 		Use:   "export [--manifest <release-manifest.yaml>] [--output <directory>]",
 		Short: "export a complete multi-platform release and a separate Registry bootstrap bundle",
-		Long: `Export all artifacts and every platform referenced by their original image indexes.
+		Long: `Export directly from a remote or local registry. No prior sync is required.
+Include all artifacts and every platform referenced by their original image indexes.
 Release binaries use their embedded release manifest unless --manifest is provided.
 The output directory receives kubeclipper-offline-<version>.tar.gz and
 registry-<version>.tar.gz for bootstrapping
@@ -34,18 +36,11 @@ the offline Registry. Neither export nor import requires a container runtime.`,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
-			manifest, err := releasemanifest.Load(manifestPath)
+			manifest, err := opts.loadSource(ctx)
 			if err != nil {
 				return err
 			}
-			manifest, err = manifest.WithRegistry(packageRegistry)
-			if err != nil {
-				return err
-			}
-			if err = manifest.LoadLock(ctx, lockPath, releasemanifest.Downloader{}, packageRegistry == "" && manifestPath == ""); err != nil {
-				return err
-			}
-			source, err := sourceRegistryOptions(ctx, username, password)
+			source, err := opts.sourceCraneOptions(ctx, manifest)
 			if err != nil {
 				return err
 			}
@@ -59,11 +54,8 @@ the offline Registry. Neither export nor import requires a container runtime.`,
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
-	cmd.Flags().StringVar(&manifestPath, "manifest", "", "release manifest file overriding the embedded release inventory")
-	cmd.Flags().StringVar(&packageRegistry, "package-registry", "", "source registry prefix overriding KCZONE and manifest locations")
+	opts.addSourceFlags(cmd)
+	cmd.Flags().StringVar(&opts.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
 	cmd.Flags().StringVar(&output, "output", "./offline", "output directory for the release and Registry bootstrap archives")
-	cmd.Flags().StringVar(&username, "source-username", "", "source registry username (default: anonymous)")
-	cmd.Flags().StringVar(&password, "source-password", "", "source registry password or token")
 	return cmd
 }

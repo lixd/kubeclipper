@@ -65,10 +65,10 @@ func TestRefreshBootstrapInventoryFallsBackWhenCatalogDenied(t *testing.T) {
 		t.Fatal("the fallback inventory was not used")
 	}
 	want := []string{
-		"package-bootstrap-kubeclipper",
-		"package-bootstrap-etcd",
-		"package-bootstrap-console",
-		"package-bootstrap-registry",
+		"package-v2-bootstrap-kubeclipper",
+		"package-v2-bootstrap-etcd",
+		"package-v2-bootstrap-console",
+		"package-v2-bootstrap-registry",
 	}
 	if len(fake.fallbackRepos) != len(want) {
 		t.Fatalf("fallback repositories = %v, want %v", fake.fallbackRepos, want)

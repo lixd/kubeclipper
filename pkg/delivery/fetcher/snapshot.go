@@ -17,7 +17,6 @@
 package fetcher
 
 import (
-	"archive/tar"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -27,19 +26,17 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	apis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/downloader"
 )
 
@@ -48,7 +45,7 @@ const (
 	maxPackageFile    int64 = 8 << 30
 	maxPayload        int64 = 16 << 30
 	maxRootFS         int64 = 32 << 30
-	extractionVersion       = 1
+	extractionVersion       = 2
 )
 
 func snapshotResult(osName, arch string, c apis.ResolvedComponent) (ComponentFetchResult, []apis.ArtifactContent, error) {
@@ -142,9 +139,11 @@ func (f *OCIArtifactFetcher) fetchComponent(ctx context.Context, osName, arch st
 		if e != nil {
 			return r, e
 		}
-		if e = json.Unmarshal(data, &manifest); e != nil {
+		parsed, e := packageimage.Manifest(data)
+		if e != nil {
 			return r, &corruptCache{manifestPath}
 		}
+		manifest = *parsed
 	} else if !os.IsNotExist(statErr) {
 		return r, statErr
 	} else {
@@ -159,75 +158,113 @@ func (f *OCIArtifactFetcher) fetchComponent(ctx context.Context, osName, arch st
 		if int64(len(data)) > maxManifestSize || digest.FromBytes(data) != manifestDigest {
 			return r, fmt.Errorf("platform manifest size/digest mismatch")
 		}
-		if e = json.Unmarshal(data, &manifest); e != nil {
+		parsed, e := packageimage.Manifest(data)
+		if e != nil {
 			return r, e
 		}
+		manifest = *parsed
 		if e = store.put(ctx, ocispec.Descriptor{Digest: manifestDigest, Size: int64(len(data))}, data); e != nil {
 			return r, e
 		}
 	}
-	if len(manifest.Layers) != 1 {
-		return r, fmt.Errorf("unsupported package layer layout: want one rootfs layer")
+	cfg := ocispec.Descriptor{Digest: digest.Digest(manifest.Config.Digest.String()), Size: manifest.Config.Size}
+	if cfg.Size <= 0 || cfg.Size > packageimage.MaxConfigSize {
+		return r, fmt.Errorf("invalid package config size")
 	}
-	layer := manifest.Layers[0]
-	descriptor := ocispec.Descriptor{Digest: digest.Digest(layer.Digest.String()), Size: layer.Size, MediaType: string(layer.MediaType)}
-	if descriptor.Size > maxRootFS {
-		return r, fmt.Errorf("compressed package layer exceeds limit")
+	cached, err := store.verified(ctx, cfg)
+	if err != nil {
+		return r, err
+	}
+	var raw []byte
+	if cached {
+		raw, err = os.ReadFile(store.path(cfg.Digest))
+	} else {
+		if image == nil {
+			image, err = f.pullImage(ctx, ref)
+			if err != nil {
+				return r, safeNetworkError(err)
+			}
+		}
+		raw, err = image.RawConfigFile()
+	}
+	if err != nil {
+		return r, err
+	}
+	pkg, err := packageimage.Parse(&manifest, raw)
+	if err != nil {
+		return r, err
+	}
+	selected := c
+	selected.Contents = contents
+	if err = validateFetchedManifest(pkg.PackageManifest, selected, osName, arch); err != nil {
+		return r, err
+	}
+	if !cached {
+		if err = store.put(ctx, cfg, raw); err != nil {
+			return r, err
+		}
 	}
 	var client *http.Client
 	var endpoint string
-	open := func(offset int64) (*http.Response, error) {
-		if f.PullImage != nil {
-			if image == nil {
-				image, err = f.pullImage(ctx, ref)
-				if err != nil {
-					return nil, err
-				}
-			}
-			layers, e := image.Layers()
-			if e != nil {
-				return nil, e
-			}
-			body, e := layers[0].Compressed()
-			if e != nil {
-				return nil, e
-			}
-			if offset > 0 {
-				if _, e = io.CopyN(io.Discard, body, offset); e != nil {
-					body.Close()
-					return nil, e
-				}
-			}
-			h := http.Header{}
-			code := 200
-			if offset > 0 {
-				code = 206
-				h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, descriptor.Size-1, descriptor.Size))
-			}
-			return &http.Response{StatusCode: code, Body: body, ContentLength: descriptor.Size - offset, Header: h}, nil
-		}
-		if client == nil {
-			client, endpoint, err = f.blobClient(ctx, ref)
-			if err != nil {
-				return nil, err
-			}
-		}
-		req, e := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+descriptor.Digest.String(), nil)
-		if e != nil {
-			return nil, e
-		}
-		req.Header.Set("Accept-Encoding", "identity")
-		if offset > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		}
-		return client.Do(req)
-	}
 	source, err := name.ParseReference(ref)
 	if err != nil {
 		return r, err
 	}
-	if err = store.fetch(ctx, descriptor, source.Context().Name(), open); err != nil {
-		return r, err
+	for _, x := range contents {
+		layer, ok := pkg.Layers[x.Name]
+		if !ok || layer.Size > maxRootFS {
+			return r, fmt.Errorf("missing or oversized layer for %s", x.Name)
+		}
+		descriptor := ocispec.Descriptor{Digest: digest.Digest(layer.Digest.String()), Size: layer.Size, MediaType: string(layer.MediaType)}
+		open := func(offset int64) (*http.Response, error) {
+			if f.PullImage != nil {
+				if image == nil {
+					image, err = f.pullImage(ctx, ref)
+					if err != nil {
+						return nil, err
+					}
+				}
+				payload, e := image.LayerByDigest(layer.Digest)
+				if e != nil {
+					return nil, e
+				}
+				body, e := payload.Compressed()
+				if e != nil {
+					return nil, e
+				}
+				if offset > 0 {
+					if _, e = io.CopyN(io.Discard, body, offset); e != nil {
+						body.Close()
+						return nil, e
+					}
+				}
+				h := http.Header{}
+				code := 200
+				if offset > 0 {
+					code = 206
+					h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, descriptor.Size-1, descriptor.Size))
+				}
+				return &http.Response{StatusCode: code, Body: body, ContentLength: descriptor.Size - offset, Header: h}, nil
+			}
+			if client == nil {
+				client, endpoint, err = f.blobClient(ctx, ref)
+				if err != nil {
+					return nil, err
+				}
+			}
+			req, e := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+descriptor.Digest.String(), nil)
+			if e != nil {
+				return nil, e
+			}
+			req.Header.Set("Accept-Encoding", "identity")
+			if offset > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+			}
+			return client.Do(req)
+		}
+		if err = store.fetch(ctx, descriptor, source.Context().Name(), open); err != nil {
+			return r, err
+		}
 	}
 	if err = downloader.CheckCacheSpace(0); err != nil {
 		return r, err
@@ -243,13 +280,12 @@ func (f *OCIArtifactFetcher) fetchComponent(ctx context.Context, osName, arch st
 	if err = os.MkdirAll(filepath.Join(tmp, "contents"), 0700); err != nil {
 		return r, err
 	}
-	pkg, err := extractSnapshot(ctx, store.path(descriptor.Digest), tmp, c, osName, arch, contents)
-	if err != nil {
+	if err = extractSnapshot(ctx, store, tmp, pkg, contents); err != nil {
 		return r, err
 	}
 	tempResult := r
 	tempResult.ManifestPath = filepath.Join(tmp, "receipt.json")
-	if err = writeFetchedManifest(tempResult, contents, pkg, false); err != nil {
+	if err = writeFetchedManifest(tempResult, contents, pkg.PackageManifest, false); err != nil {
 		return r, err
 	}
 	if err = downloader.SyncDirectory(filepath.Join(tmp, "contents")); err != nil {
@@ -267,122 +303,40 @@ func (f *OCIArtifactFetcher) fetchComponent(ctx context.Context, osName, arch st
 	return r, nil
 }
 
-func extractSnapshot(ctx context.Context, blob, tmp string, c apis.ResolvedComponent, osName, arch string, contents []apis.ArtifactContent) (apis.PackageManifest, error) {
-	var pkg apis.PackageManifest
-	layer, err := tarball.LayerFromFile(blob)
-	if err != nil {
-		return pkg, err
-	}
-	reader, err := layer.Uncompressed()
-	if err != nil {
-		return pkg, err
-	}
-	defer reader.Close()
-	limited := &io.LimitedReader{R: contextReader{ctx, reader}, N: maxRootFS + 1}
-	tr := tar.NewReader(limited)
-	selected := map[string]apis.ArtifactContent{}
+func extractSnapshot(ctx context.Context, store *localContent, tmp string, pkg packageimage.Package, contents []apis.ArtifactContent) error {
 	for _, x := range contents {
-		selected[path.Join("opt/kubeclipper/resource", contentFile(x))] = x
-	}
-	seen := map[string]bool{}
-	foundManifest := false
-	for {
-		if err = ctx.Err(); err != nil {
-			return pkg, err
-		}
-		h, e := tr.Next()
-		if limited.N <= 0 {
-			return pkg, fmt.Errorf("rootfs exceeds expansion limit")
-		}
-		if e == io.EOF {
-			if _, err = copyContext(ctx, io.Discard, limited, limited.N-1); err != nil {
-				return pkg, err
-			}
-			break
-		}
-
-		if e != nil {
-			return pkg, e
-		}
-		if limited.N <= 0 {
-			return pkg, fmt.Errorf("rootfs exceeds expansion limit")
-		}
-		if path.IsAbs(h.Name) || strings.Contains(h.Name, "\\") {
-			return pkg, fmt.Errorf("unsafe rootfs path")
-		}
-		for _, part := range strings.Split(h.Name, "/") {
-			if part == ".." {
-				return pkg, fmt.Errorf("unsafe rootfs path")
-			}
-		}
-		name := path.Clean(h.Name)
-		if h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink {
-			return pkg, fmt.Errorf("package rootfs contains link")
-		}
-		if name == packageManifestPath() {
-			if foundManifest || h.Typeflag != tar.TypeReg || h.Size > maxManifestSize {
-				return pkg, fmt.Errorf("invalid or duplicate package manifest")
-			}
-			foundManifest = true
-			data, e := io.ReadAll(io.LimitReader(tr, maxManifestSize+1))
-			if e != nil {
-				return pkg, e
-			}
-			if e = json.Unmarshal(data, &pkg); e != nil {
-				return pkg, e
-			}
-			continue
-		}
-		x, ok := selected[name]
-		if !ok {
-			continue
-		}
-		if seen[name] || h.Typeflag != tar.TypeReg || h.Size < 0 || h.Size > maxPackageFile {
-			return pkg, fmt.Errorf("invalid or duplicate package target")
-		}
-		seen[name] = true
+		layer := pkg.Layers[x.Name]
 		target := filepath.Join(tmp, "contents", contentFile(x))
-		if err = downloader.CheckCacheSpace(h.Size); err != nil {
-			return pkg, err
-		}
-		err = downloader.AtomicWrite(target, 0600, func(w io.Writer) error {
-			n, e := copyContext(ctx, w, tr, h.Size)
-			if e == nil && n != h.Size {
-				return io.ErrUnexpectedEOF
+		err := downloader.AtomicWrite(target, 0600, func(w io.Writer) error {
+			f, err := os.Open(store.path(digest.Digest(layer.Digest.String())))
+			if err != nil {
+				return err
 			}
-			return e
+			defer f.Close()
+			return layer.Extract(contextReader{ctx, f}, contentFile(x), w, maxPackageFile)
 		})
 		if err != nil {
-			return pkg, err
+			return err
+		}
+		if err = verifyPayload(ctx, target, manifestFile(pkg.PackageManifest, x.Name)); err != nil {
+			return err
 		}
 	}
-	if !foundManifest {
-		return pkg, fmt.Errorf("package manifest missing")
-	}
-	layerComponent := c
-	layerComponent.Contents = contents
-	if err = validateFetchedManifest(pkg, layerComponent, osName, arch); err != nil {
-		return pkg, err
-	}
-	for _, x := range contents {
-		p := filepath.Join(tmp, "contents", contentFile(x))
-		if err = verifyPayload(ctx, p, x.Name, manifestFileDigest(pkg, x.Name)); err != nil {
-			return pkg, err
-		}
-	}
-	return pkg, nil
+	return nil
 }
 
-func manifestFileDigest(pkg apis.PackageManifest, name string) string {
+func manifestFile(pkg apis.PackageManifest, name string) apis.PackageManifestFile {
 	for _, x := range pkg.Contents {
 		if x.Name == name {
-			return x.Digest
+			return x
 		}
 	}
-	return ""
+	return apis.PackageManifestFile{}
 }
-func verifyPayload(ctx context.Context, p, name, expected string) error {
-	d := digest.Digest(expected)
+
+func verifyPayload(ctx context.Context, p string, file apis.PackageManifestFile) error {
+	name := file.Name
+	d := digest.Digest(file.Digest)
 	if err := d.Validate(); err != nil {
 		return fmt.Errorf("invalid %s payload digest", name)
 	}
@@ -399,8 +353,10 @@ func verifyPayload(ctx context.Context, p, name, expected string) error {
 		return fmt.Errorf("invalid package file")
 	}
 	var r io.Reader = f
+	var archive digest.Digester
 	if !isPlainFileContent(name) {
-		gz, e := gzip.NewReader(f)
+		archive = digest.SHA256.Digester()
+		gz, e := gzip.NewReader(io.TeeReader(f, archive.Hash()))
 		if e != nil {
 			return e
 		}
@@ -413,6 +369,9 @@ func verifyPayload(ctx context.Context, p, name, expected string) error {
 	}
 	if digest.NewDigest(d.Algorithm(), h) != d {
 		return fmt.Errorf("%s payload digest mismatch", name)
+	}
+	if archive != nil && archive.Digest().String() != file.FileDigest {
+		return fmt.Errorf("%s archive digest mismatch", name)
 	}
 	return nil
 }
@@ -437,7 +396,7 @@ func validateSnapshot(ctx context.Context, r ComponentFetchResult, contents []ap
 		if receipt.Files[x.Name] != r.Files[x.Name] {
 			return fmt.Errorf("snapshot path mismatch")
 		}
-		if err = verifyPayload(ctx, r.Files[x.Name], x.Name, manifestFileDigest(receipt.Package, x.Name)); err != nil {
+		if err = verifyPayload(ctx, r.Files[x.Name], manifestFile(receipt.Package, x.Name)); err != nil {
 			return err
 		}
 	}

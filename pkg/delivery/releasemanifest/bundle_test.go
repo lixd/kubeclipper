@@ -37,6 +37,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 	registryconfig "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 )
 
@@ -111,7 +112,7 @@ func bundleSourceFixture(t *testing.T) (*Manifest, []crane.Option, func()) {
 		if component == "registry" {
 			version = "3.1.1"
 		}
-		target := "package-bootstrap-" + component + ":" + version
+		target := "package-v2-bootstrap-" + component + ":" + version
 		manifest.Artifacts = append(manifest.Artifacts, Artifact{
 			Type: ArtifactTypePackage, Component: Component{Kind: "bootstrap", Name: component, Version: version},
 			Source: OfficialSourcePrefix + "/" + target, Target: target,
@@ -129,16 +130,11 @@ func bundleSourceFixture(t *testing.T) (*Manifest, []crane.Option, func()) {
 		if artifact := group.Artifacts[0]; artifact.Type == ArtifactTypePackage {
 			var labeled v1.ImageIndex = empty.Index
 			for _, arch := range []string{ArchAMD64, ArchARM64} {
-				config, configErr := images[arch].ConfigFile()
-				require.NoError(t, configErr)
-				config.Config.Labels["org.opencontainers.image.title"] = artifact.Component.Kind + "/" + artifact.Component.Name
-				config.Config.Labels["org.opencontainers.image.version"] = artifact.Component.Version
-				image, imageErr := mutate.ConfigFile(images[arch], config)
-				require.NoError(t, imageErr)
+				image := imagetest.Bootstrap(t, artifact.Component.Name, artifact.Component.Version, arch, "bundle-revision", []byte("payload for "+arch))
 				labeled = mutate.AppendManifests(labeled, mutate.IndexAddendum{Add: image,
 					Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: arch}}})
 			}
-			published = mutate.IndexMediaType(labeled, types.DockerManifestList)
+			published = mutate.IndexMediaType(labeled, types.OCIImageIndex)
 		}
 		ref, parseErr := name.ParseReference(group.Source)
 		require.NoError(t, parseErr)
@@ -208,7 +204,7 @@ func TestExportRejectsInvalidExistingRegistryBundle(t *testing.T) {
 				local, layoutErr := layout.Write(t.TempDir(), empty.Index)
 				require.NoError(t, layoutErr)
 				if mode == "different-reference" {
-					target = "package-bootstrap-etcd:3.5.21"
+					target = "package-v2-bootstrap-etcd:3.5.21"
 				}
 				require.NoError(t, appendBundleContent(local, target, bundleTestImage(t, ArchAMD64)))
 				require.NoError(t, writeBundleArchive(t.Context(), string(local), paths.RegistryBundle))
@@ -258,6 +254,61 @@ func TestExportOutputDirectory(t *testing.T) {
 	_, _, err = exportPaths(manifest, result.Bundle)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "output must be a directory")
+}
+
+func TestOfflineSyncResumesAfterCommittedManifestResponseLost(t *testing.T) {
+	_, result := exportFixture(t)
+	bundle, err := OpenBundle(t.Context(), result.Bundle)
+	require.NoError(t, err)
+	defer bundle.Close()
+
+	reg := registryserver.New()
+	var writes, firstTagWrites atomic.Int32
+	var dropResponses atomic.Bool
+	dropResponses.Store(true)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writes.Add(1)
+		}
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/package-v2-bootstrap-kubeclipper/manifests/v2.0.11") {
+			firstTagWrites.Add(1)
+			if dropResponses.Load() {
+				// The transport retries 502s, so hide every acknowledgement until restart.
+				rec := httptest.NewRecorder()
+				reg.ServeHTTP(rec, r)
+				if rec.Code != http.StatusCreated {
+					t.Errorf("manifest commit failed: %d %s", rec.Code, rec.Body.String())
+				}
+				http.Error(w, "acknowledgement lost", http.StatusBadGateway)
+				return
+			}
+		}
+		reg.ServeHTTP(w, r)
+	}))
+	defer target.Close()
+	prefix := strings.TrimPrefix(target.URL, "http://") + "/offline"
+	opts := &SyncOptions{Registry: prefix, Arch: ArchAll, Bundle: bundle,
+		Config:        &registryconfig.Config{Registry: prefix, Scheme: "http"},
+		SourceOptions: []crane.Option{crane.WithTransport(forbiddenSourceTransport{t})},
+	}
+	var report bytes.Buffer
+	opts.Out = &report
+	_, err = Sync(t.Context(), bundle.Manifest, opts)
+	require.Error(t, err)
+	require.Contains(t, report.String(), "unknown: "+prefix+"/package-v2-bootstrap-kubeclipper")
+	require.Equal(t, 2, strings.Count(report.String(), "not-run: "))
+	attempts := firstTagWrites.Load()
+	require.Positive(t, attempts)
+	dropResponses.Store(false)
+	resumed, err := Sync(t.Context(), bundle.Manifest, opts)
+	require.NoError(t, err)
+	require.Equal(t, SyncResult{Copied: 2, Skipped: 1}, resumed)
+	require.Equal(t, attempts, firstTagWrites.Load())
+	writes.Store(0)
+	repeated, err := Sync(t.Context(), bundle.Manifest, opts)
+	require.NoError(t, err)
+	require.Equal(t, SyncResult{Skipped: 3}, repeated)
+	require.Zero(t, writes.Load())
 }
 
 func TestBundleMultiArchRoundTrip(t *testing.T) {
@@ -313,7 +364,7 @@ func TestBundleMultiArchRoundTrip(t *testing.T) {
 			require.NoError(t, getErr)
 			require.Equal(t, expected, actual.Digest)
 			if arch == ArchAll {
-				checkBundleLayers(t, actual)
+				checkBundleLayers(t, actual, group.Artifacts[0].Type)
 			}
 		}
 		skipped, err := Sync(t.Context(), bundle.Manifest, opts)
@@ -328,9 +379,13 @@ func TestBundleMultiArchRoundTrip(t *testing.T) {
 	}
 }
 
-func checkBundleLayers(t *testing.T, actual *remote.Descriptor) {
+func checkBundleLayers(t *testing.T, actual *remote.Descriptor, kind string) {
 	t.Helper()
-	require.Equal(t, types.DockerManifestList, actual.MediaType)
+	if kind == ArtifactTypePackage {
+		require.Equal(t, types.OCIImageIndex, actual.MediaType)
+	} else {
+		require.Equal(t, types.DockerManifestList, actual.MediaType)
+	}
 	index, err := actual.ImageIndex()
 	require.NoError(t, err)
 	for _, platform := range []string{PlatformAMD64, PlatformARM64} {

@@ -11,11 +11,11 @@ target_prefix="${3%/}"
 version="$4"
 unset KC_PUBLISHED_PACKAGE_DIGEST
 case "$component" in
-  bootstrap-etcd|bootstrap-console|bootstrap-registry) kind=bootstrap; name="${component#bootstrap-}"; repository="package-$component" ;;
-  resource-k8s) kind=k8s; name=k8s; repository=package-k8s ;;
-  resource-containerd) kind=cri; name=containerd; repository=package-containerd ;;
-  resource-k8s-extension) kind=k8s-extension; name=k8s-extension; repository=package-k8s-extension ;;
-  resource-calico) kind=cni; name=calico; repository=package-calico ;;
+  bootstrap-etcd|bootstrap-console|bootstrap-registry) kind=bootstrap; name="${component#bootstrap-}"; repository="package-v2-$component" ;;
+  resource-k8s) kind=k8s; name=k8s; repository=package-v2-k8s ;;
+  resource-containerd) kind=cri; name=containerd; repository=package-v2-containerd ;;
+  resource-k8s-extension) kind=k8s-extension; name=k8s-extension; repository=package-v2-k8s-extension ;;
+  resource-calico) kind=cni; name=calico; repository=package-v2-calico ;;
   *) echo "unsupported versioned package component: $component" >&2; exit 2 ;;
 esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +45,8 @@ verify_package() {
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as stream:
     index = json.load(stream)
+if index.get("mediaType") != "application/vnd.oci.image.index.v1+json" or index.get("artifactType"):
+    raise SystemExit("versioned package must be an OCI image index")
 platforms = [(item.get("platform", {}).get("os"), item.get("platform", {}).get("architecture"))
              for item in index.get("manifests", [])]
 allowed = {("linux", "amd64"), ("linux", "arm64")}
@@ -59,6 +61,7 @@ PY
   local status=$?
   [[ "$status" == 0 ]] || return "$status"
   for arch in $architectures; do
+    crane manifest --platform "linux/$arch" "$ref" > "$workdir/$arch-manifest.json" || return $?
     crane config --platform "linux/$arch" "$ref" > "$workdir/$arch.json" || return $?
   done
   python3 - "$workdir" "$version" "${KC_SOURCE_URL:?KC_SOURCE_URL is required}" "$kind" "$name" "$architectures" "$expected_revision" <<'PY'
@@ -66,14 +69,33 @@ import json, re, sys
 directory, version, source, kind, name, architectures, expected_revision = sys.argv[1:]
 revisions = set()
 for arch in architectures.split():
+    with open(f"{directory}/{arch}-manifest.json", encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    if (manifest.get("mediaType") != "application/vnd.oci.image.manifest.v1+json" or manifest.get("artifactType")
+            or manifest["config"]["mediaType"] != "application/vnd.oci.image.config.v1+json"
+            or any(layer["mediaType"] != "application/vnd.oci.image.layer.v1.tar+zstd" for layer in manifest["layers"])):
+        raise SystemExit(f"versioned package {arch} is not a standard zstd image")
     with open(f"{directory}/{arch}.json", encoding="utf-8") as stream:
-        labels = (json.load(stream).get("config") or {}).get("Labels") or {}
+        config = json.load(stream)
+        labels = (config.get("config") or {}).get("Labels") or {}
+    package = json.loads(labels.get("io.kubeclipper.package.manifest", "{}"))
+    if (config.get("os") != "linux" or config.get("architecture") != arch
+            or package.get("schemaVersion") != 2 or package.get("platform") != {"os": "linux", "arch": arch}
+            or (package.get("kind"), package.get("name"), package.get("version")) != (kind, name, version)):
+        raise SystemExit(f"versioned package {arch} has incompatible KC metadata")
+    layers = [f.get("layerDigest") for f in package.get("contents", []) if not f.get("transport", {}).get("type")]
+    diff_ids = config.get("rootfs", {}).get("diff_ids", [])
+    if (not layers or len(set(layers)) != len(layers) or len(layers) != len(diff_ids)
+            or not all(re.fullmatch("sha256:[0-9a-f]{64}", d or "") for d in layers + diff_ids)
+            or config["rootfs"].get("type") != "layers"
+            or sorted(layers) != sorted(layer["digest"] for layer in manifest["layers"])):
+        raise SystemExit(f"versioned package {arch} has invalid layer mappings")
     expected = {"title": f"{kind}/{name}", "version": version, "source": source}
     for key, value in expected.items():
         if labels.get("org.opencontainers.image." + key) != value:
             raise SystemExit(f"versioned package {arch} has unexpected {key}")
     revision = labels.get("org.opencontainers.image.revision", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or package.get("sourceRevision") != revision:
         raise SystemExit(f"versioned package {arch} has no full source revision")
     if expected_revision and revision != expected_revision:
         raise SystemExit(f"candidate package {arch} source revision mismatch")

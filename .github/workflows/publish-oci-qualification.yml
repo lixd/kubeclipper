@@ -49,6 +49,9 @@ jobs:
       REGISTRY_PREFIX: ghcr.io/${{ github.repository_owner }}/kubeclipper/qualification-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
 
       - uses: docker/login-action@v4
         with:
@@ -91,6 +94,7 @@ jobs:
           go run ./tools/release-lock --manifest "$RESOURCE_DIR/release-manifest.yaml" > "$RESOURCE_DIR/qualification-lock.yaml"
           scripts/open-packaging/verify-release-manifest.sh \
             --manifest "$RESOURCE_DIR/release-manifest.yaml" \
+            --release-lock "$RESOURCE_DIR/qualification-lock.yaml" \
             --registry "$REGISTRY_PREFIX"
           sha256sum "$RESOURCE_DIR/release-manifest.yaml" | tee "$RESOURCE_DIR/release-manifest.yaml.sha256"
           cat "$RESOURCE_DIR/release-manifest.yaml"
@@ -103,9 +107,7 @@ jobs:
             ${{ env.RESOURCE_DIR }}/release-manifest.yaml
             ${{ env.RESOURCE_DIR }}/qualification-lock.yaml
 
-  # Round-trip the published qualification release through `kcctl registry
-  # import` into a fresh local registry: proves the offline/mirror path users
-  # rely on (ghcr pull auth, digest verification, idempotent re-sync).
+  # Check direct export and export from the mirror against the same lock.
   sync-roundtrip:
     needs: manifest
     runs-on: ubuntu-24.04
@@ -145,9 +147,17 @@ jobs:
           fi
           grep -Fq 'output must be a directory' "$RUNNER_TEMP/export-default.log"
 
+      - name: Export directly from GHCR before starting a local Registry
+        run: |
+          "$RUNNER_TEMP/kcctl" registry export \
+            --manifest "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
+            --release-lock "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
+            --source-username "$GITHUB_ACTOR" --source-password "$GITHUB_TOKEN" \
+            --output "$RUNNER_TEMP/direct"
+
       - name: Start local sync target registry
         run: |
-          docker run -d --name kc-sync-target --publish 5000:5000 registry:2
+          docker run -d --name kc-sync-target --publish 127.0.0.1:5000:5000 registry:2
           for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:5000/v2/ >/dev/null && exit 0
             sleep 1
@@ -155,9 +165,9 @@ jobs:
           echo "local registry did not become ready" >&2
           exit 1
 
-      - name: Import release from ghcr into local registry
+      - name: Sync release from ghcr into local registry
         run: |
-          "$RUNNER_TEMP/kcctl" registry import \
+          "$RUNNER_TEMP/kcctl" registry sync \
             --manifest "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
             --release-lock "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
             --source-username "$GITHUB_ACTOR" \
@@ -166,11 +176,11 @@ jobs:
             --target-scheme http \
             --arch all \
             | tee "$RUNNER_TEMP/sync.log"
-          grep -qE 'import complete: [1-9][0-9]* copied' "$RUNNER_TEMP/sync.log"
+          grep -qE 'sync complete: [1-9][0-9]* copied' "$RUNNER_TEMP/sync.log"
 
-      - name: Verify idempotent re-import
+      - name: Verify idempotent re-sync
         run: |
-          "$RUNNER_TEMP/kcctl" registry import \
+          "$RUNNER_TEMP/kcctl" registry sync \
             --manifest "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
             --release-lock "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
             --source-username "$GITHUB_ACTOR" \
@@ -179,7 +189,11 @@ jobs:
             --target-scheme http \
             --arch all \
             | tee "$RUNNER_TEMP/sync2.log"
-          grep -qE 'import complete: 0 copied' "$RUNNER_TEMP/sync2.log"
+          grep -qE 'sync complete: 0 copied' "$RUNNER_TEMP/sync2.log"
 
-      - name: Show synced catalog
-        run: curl -sf http://127.0.0.1:5000/v2/_catalog | head -c 2000
+      - name: Verify mirror and restore both exports without upstream access
+        run: |
+          bash test/e2e/oci/registry-roundtrip.sh "$RUNNER_TEMP/kcctl" \
+            "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
+            "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
+            kc-sync-target 127.0.0.1:5000 "$RUNNER_TEMP/direct"

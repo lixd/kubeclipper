@@ -23,23 +23,21 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
-	"github.com/google/go-containerregistry/pkg/v1/tarball"
-	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/opencontainers/go-digest"
 
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 )
 
 const (
@@ -49,7 +47,7 @@ const (
 
 func TestRegistryPackageIndexerIndex(t *testing.T) {
 	img := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -64,14 +62,14 @@ func TestRegistryPackageIndexerIndex(t *testing.T) {
 	})
 	client := &fakeRegistryClient{
 		repositories: []string{
-			"package-containerd",
+			"package-v2-containerd",
 			"library/nginx",
 		},
 		tags: map[string][]string{
-			"package-containerd": {"2.1.0"},
+			"package-v2-containerd": {"2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-containerd:2.1.0": {{
+			"registry.local/package-v2-containerd:2.1.0": {{
 				Digest: testDigest,
 				Platform: &v1.Platform{
 					OS:           "linux",
@@ -95,7 +93,7 @@ func TestRegistryPackageIndexerIndex(t *testing.T) {
 	if pkg.Kind != "cri" || pkg.Name != "containerd" || pkg.Version != "2.1.0" || pkg.Arch != "amd64" {
 		t.Fatalf("package identity = %+v", pkg)
 	}
-	if pkg.Transport.Ref != "registry.local/package-containerd:2.1.0" {
+	if pkg.Transport.Ref != "registry.local/package-v2-containerd:2.1.0" {
 		t.Fatalf("transport ref = %q", pkg.Transport.Ref)
 	}
 	if pkg.Transport.Digest == "" {
@@ -111,7 +109,7 @@ func TestRegistryPackageIndexerIndex(t *testing.T) {
 
 func TestRegistryPackageIndexerIndexesKnownRepositoriesWithoutCatalog(t *testing.T) {
 	img := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "bootstrap",
 		Name:           "kubeclipper",
 		Version:        "v2.0.0",
@@ -122,11 +120,11 @@ func TestRegistryPackageIndexerIndexesKnownRepositoriesWithoutCatalog(t *testing
 			{Name: "kubeclipper-agent", File: "kubeclipper-agent", Digest: testDigest},
 		},
 	})
-	repository := "team-a/package-bootstrap-kubeclipper"
+	repository := "team-a/package-v2-bootstrap-kubeclipper"
 	client := &fakeRegistryClient{
 		tags: map[string][]string{repository: {"v2.0.0"}},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"harbor.example.com/team-a/package-bootstrap-kubeclipper:v2.0.0": {{
+			"harbor.example.com/team-a/package-v2-bootstrap-kubeclipper:v2.0.0": {{
 				Digest:   testDigest,
 				Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
 				Image:    img,
@@ -137,7 +135,7 @@ func TestRegistryPackageIndexerIndexesKnownRepositoriesWithoutCatalog(t *testing
 	inventory, err := NewRegistryPackageInventoryIndexer(client).IndexPackageRepositories(
 		context.Background(),
 		"harbor.example.com/team-a",
-		[]string{"package-bootstrap-kubeclipper", "package-bootstrap-kubeclipper"},
+		[]string{"package-v2-bootstrap-kubeclipper", "package-v2-bootstrap-kubeclipper"},
 	)
 	if err != nil {
 		t.Fatalf("IndexPackageRepositories() error: %+v", err)
@@ -197,7 +195,7 @@ func TestRegistryPackageIndexerIndexesKnownHelmRepositoryWithoutCatalog(t *testi
 
 func TestRegistryPackageIndexerScopesProjectPrefix(t *testing.T) {
 	img := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -209,14 +207,14 @@ func TestRegistryPackageIndexerScopesProjectPrefix(t *testing.T) {
 	})
 	client := &fakeRegistryClient{
 		repositories: []string{
-			"team-a/package-containerd",
-			"team-b/package-containerd",
+			"team-a/package-v2-containerd",
+			"team-b/package-v2-containerd",
 		},
 		tags: map[string][]string{
-			"team-a/package-containerd": {"2.1.0"},
+			"team-a/package-v2-containerd": {"2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"harbor.example.com/team-a/package-containerd:2.1.0": {{
+			"harbor.example.com/team-a/package-v2-containerd:2.1.0": {{
 				Digest: testDigest,
 				Image:  img,
 			}},
@@ -229,7 +227,7 @@ func TestRegistryPackageIndexerScopesProjectPrefix(t *testing.T) {
 	if len(inventory.Spec.Packages) != 1 {
 		t.Fatalf("package count = %d, want 1", len(inventory.Spec.Packages))
 	}
-	if got := inventory.Spec.Packages[0].Transport.Ref; got != "harbor.example.com/team-a/package-containerd:2.1.0" {
+	if got := inventory.Spec.Packages[0].Transport.Ref; got != "harbor.example.com/team-a/package-v2-containerd:2.1.0" {
 		t.Fatalf("transport ref = %q", got)
 	}
 	if client.tagCalls != 1 || client.resolveCalls != 1 {
@@ -239,7 +237,7 @@ func TestRegistryPackageIndexerScopesProjectPrefix(t *testing.T) {
 
 func TestRegistryPackageIndexerProjectsMultiArchArtifacts(t *testing.T) {
 	amd64Image := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -253,7 +251,7 @@ func TestRegistryPackageIndexerProjectsMultiArchArtifacts(t *testing.T) {
 		},
 	})
 	arm64Image := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -267,12 +265,12 @@ func TestRegistryPackageIndexerProjectsMultiArchArtifacts(t *testing.T) {
 		},
 	})
 	client := &fakeRegistryClient{
-		repositories: []string{"package-containerd"},
+		repositories: []string{"package-v2-containerd"},
 		tags: map[string][]string{
-			"package-containerd": {"2.1.0"},
+			"package-v2-containerd": {"2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-containerd:2.1.0": {
+			"registry.local/package-v2-containerd:2.1.0": {
 				{
 					Digest: testDigest,
 					Platform: &v1.Platform{
@@ -363,7 +361,7 @@ func TestRegistryPackageIndexerProjectsKnownHelmChartAsComponent(t *testing.T) {
 
 func TestRegistryPackageIndexerSkipsInvalidArtifact(t *testing.T) {
 	validImage := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -377,12 +375,12 @@ func TestRegistryPackageIndexerSkipsInvalidArtifact(t *testing.T) {
 		},
 	})
 	client := &fakeRegistryClient{
-		repositories: []string{"package-containerd"},
+		repositories: []string{"package-v2-containerd"},
 		tags: map[string][]string{
-			"package-containerd": {"2.1.0"},
+			"package-v2-containerd": {"2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-containerd:2.1.0": {
+			"registry.local/package-v2-containerd:2.1.0": {
 				{
 					Digest: testDigest2,
 					Image:  empty.Image,
@@ -412,7 +410,7 @@ func TestRegistryPackageIndexerSkipsInvalidArtifact(t *testing.T) {
 
 func TestRegistryPackageIndexerDoesNotDownloadPayloads(t *testing.T) {
 	img := testPackageImageWithoutPayloads(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -426,12 +424,12 @@ func TestRegistryPackageIndexerDoesNotDownloadPayloads(t *testing.T) {
 		},
 	})
 	client := &fakeRegistryClient{
-		repositories: []string{"package-containerd"},
+		repositories: []string{"package-v2-containerd"},
 		tags: map[string][]string{
-			"package-containerd": {"2.1.0"},
+			"package-v2-containerd": {"2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-containerd:2.1.0": {{
+			"registry.local/package-v2-containerd:2.1.0": {{
 				Digest: testDigest,
 				Image:  img,
 			}},
@@ -448,7 +446,7 @@ func TestRegistryPackageIndexerDoesNotDownloadPayloads(t *testing.T) {
 
 func TestRegistryPackageIndexerSkipsUnresolvableTag(t *testing.T) {
 	validImage := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -462,12 +460,12 @@ func TestRegistryPackageIndexerSkipsUnresolvableTag(t *testing.T) {
 		},
 	})
 	client := &fakeRegistryClient{
-		repositories: []string{"package-containerd"},
+		repositories: []string{"package-v2-containerd"},
 		tags: map[string][]string{
-			"package-containerd": {"broken", "2.1.0"},
+			"package-v2-containerd": {"broken", "2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-containerd:2.1.0": {{
+			"registry.local/package-v2-containerd:2.1.0": {{
 				Digest: testDigest,
 				Image:  validImage,
 			}},
@@ -487,7 +485,7 @@ func TestRegistryPackageIndexerSkipsUnresolvableTag(t *testing.T) {
 
 func TestRegistryPackageIndexerFailsOnDuplicateIdentity(t *testing.T) {
 	first := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -501,7 +499,7 @@ func TestRegistryPackageIndexerFailsOnDuplicateIdentity(t *testing.T) {
 		},
 	})
 	second := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -515,12 +513,12 @@ func TestRegistryPackageIndexerFailsOnDuplicateIdentity(t *testing.T) {
 		},
 	})
 	client := &fakeRegistryClient{
-		repositories: []string{"package-containerd"},
+		repositories: []string{"package-v2-containerd"},
 		tags: map[string][]string{
-			"package-containerd": {"2.1.0"},
+			"package-v2-containerd": {"2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-containerd:2.1.0": {
+			"registry.local/package-v2-containerd:2.1.0": {
 				{
 					Digest: testDigest,
 					Image:  first,
@@ -539,7 +537,7 @@ func TestRegistryPackageIndexerFailsOnDuplicateIdentity(t *testing.T) {
 
 func TestReadPackageManifest(t *testing.T) {
 	img := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		Kind:          "k8s",
 		Name:          "k8s",
 		Version:       "v1.36.0",
@@ -564,40 +562,15 @@ func TestReadPackageManifest(t *testing.T) {
 func testPackageImage(t *testing.T, manifest deliveryapis.PackageManifest) v1.Image {
 	t.Helper()
 	manifest, payloads := testPayloadFiles(t, manifest)
-	layerPath := testPackageRootFSLayer(t, manifest, payloads)
-	layer, err := tarball.LayerFromFile(layerPath, tarball.WithMediaType(types.OCILayer))
-	if err != nil {
-		t.Fatalf("LayerFromFile() error: %+v", err)
-	}
-	img := mutate.MediaType(empty.Image, types.OCIManifestSchema1)
-	img = mutate.ConfigMediaType(img, types.OCIConfigJSON)
-	img, err = mutate.Append(img, mutate.Addendum{
-		Layer:     layer,
-		MediaType: types.OCILayer,
-	})
-	if err != nil {
-		t.Fatalf("mutate.Append() error: %+v", err)
-	}
-	return img
+	return imagetest.Build(t, manifest, payloads)
 }
 
+type metadataOnly struct{ v1.Image }
+
+func (metadataOnly) Layers() ([]v1.Layer, error)             { panic("index read payload layers") }
+func (metadataOnly) LayerByDigest(v1.Hash) (v1.Layer, error) { panic("index read payload layer") }
 func testPackageImageWithoutPayloads(t *testing.T, manifest deliveryapis.PackageManifest) v1.Image {
-	t.Helper()
-	layerPath := testPackageRootFSLayer(t, manifest, nil)
-	layer, err := tarball.LayerFromFile(layerPath, tarball.WithMediaType(types.OCILayer))
-	if err != nil {
-		t.Fatalf("LayerFromFile() error: %+v", err)
-	}
-	img := mutate.MediaType(empty.Image, types.OCIManifestSchema1)
-	img = mutate.ConfigMediaType(img, types.OCIConfigJSON)
-	img, err = mutate.Append(img, mutate.Addendum{
-		Layer:     layer,
-		MediaType: types.OCILayer,
-	})
-	if err != nil {
-		t.Fatalf("mutate.Append() error: %+v", err)
-	}
-	return img
+	return metadataOnly{testPackageImage(t, manifest)}
 }
 
 func testPayloadFiles(t *testing.T, manifest deliveryapis.PackageManifest) (deliveryapis.PackageManifest, map[string][]byte) {
@@ -613,69 +586,21 @@ func testPayloadFiles(t *testing.T, manifest deliveryapis.PackageManifest) (deli
 		}
 		payloadContent := fmt.Sprintf("%s/%s:%s/%s/%s", manifest.Kind, manifest.Name, manifest.Version, manifest.Platform.Arch, content.Name)
 		payload := []byte(payloadContent)
-		if content.Name != deliveryapis.ContentBinary {
-			payload = testGzipArchive(t, payloadContent)
+		content.Digest = digest.FromBytes(payload).String()
+		if content.Name == deliveryapis.ContentConfigs || content.Name == deliveryapis.ContentCharts {
+			payload, content.Digest = testGzipArchive(t, payloadContent)
 		}
-		digest, err := packageFilePayloadDigest(payload, content.Name)
-		if err != nil {
-			t.Fatalf("packageFilePayloadDigest() error: %+v", err)
-		}
-		content.Digest = digest
 		payloads[content.File] = payload
 	}
 	return manifest, payloads
 }
 
-func testPackageRootFSLayer(t *testing.T, manifest deliveryapis.PackageManifest, payloads map[string][]byte) string {
-	t.Helper()
-	data, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatalf("marshal manifest: %+v", err)
-	}
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	for _, dir := range []string{"opt/", "opt/kubeclipper/", "opt/kubeclipper/resource/"} {
-		if err = tw.WriteHeader(&tar.Header{Name: dir, Typeflag: tar.TypeDir, Mode: 0755}); err != nil {
-			t.Fatalf("write package dir: %+v", err)
-		}
-	}
-	if err = tw.WriteHeader(&tar.Header{
-		Name: "opt/kubeclipper/resource/kc-package-manifest.json",
-		Mode: 0644,
-		Size: int64(len(data)),
-	}); err != nil {
-		t.Fatalf("write header: %+v", err)
-	}
-	if _, err = tw.Write(data); err != nil {
-		t.Fatalf("write manifest: %+v", err)
-	}
-	for file, payload := range payloads {
-		if err = tw.WriteHeader(&tar.Header{
-			Name: "opt/kubeclipper/resource/" + file,
-			Mode: 0644,
-			Size: int64(len(payload)),
-		}); err != nil {
-			t.Fatalf("write payload header: %+v", err)
-		}
-		if _, err = tw.Write(payload); err != nil {
-			t.Fatalf("write payload: %+v", err)
-		}
-	}
-	if err = tw.Close(); err != nil {
-		t.Fatalf("close tar: %+v", err)
-	}
-	path := t.TempDir() + "/manifest.tar"
-	if err = os.WriteFile(path, buf.Bytes(), 0644); err != nil {
-		t.Fatalf("write layer: %+v", err)
-	}
-	return path
-}
-
-func testGzipArchive(t *testing.T, content string) []byte {
+func testGzipArchive(t *testing.T, content string) ([]byte, string) {
 	t.Helper()
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
+	sum := digest.SHA256.Digester()
+	tw := tar.NewWriter(io.MultiWriter(gw, sum.Hash()))
 	data := []byte(content)
 	if err := tw.WriteHeader(&tar.Header{Name: "payload.txt", Mode: 0644, Size: int64(len(data))}); err != nil {
 		t.Fatalf("write gzip payload header: %+v", err)
@@ -689,7 +614,7 @@ func testGzipArchive(t *testing.T, content string) []byte {
 	if err := gw.Close(); err != nil {
 		t.Fatalf("close gzip: %+v", err)
 	}
-	return buf.Bytes()
+	return buf.Bytes(), sum.Digest().String()
 }
 
 type fakeRegistryClient struct {
@@ -735,7 +660,7 @@ func (f *fakeRegistryClient) Resolve(ctx context.Context, ref string) ([]Registr
 
 func TestRegistryPackageIndexerCachesResultsUntilRefresh(t *testing.T) {
 	img := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		Kind:          "cri",
 		Name:          "containerd",
 		Version:       "2.1.0",
@@ -748,12 +673,12 @@ func TestRegistryPackageIndexerCachesResultsUntilRefresh(t *testing.T) {
 		},
 	})
 	client := &fakeRegistryClient{
-		repositories: []string{"package-containerd"},
+		repositories: []string{"package-v2-containerd"},
 		tags: map[string][]string{
-			"package-containerd": {"2.1.0"},
+			"package-v2-containerd": {"2.1.0"},
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-containerd:2.1.0": {{
+			"registry.local/package-v2-containerd:2.1.0": {{
 				Digest: testDigest,
 				Image:  img,
 			}},
@@ -792,7 +717,7 @@ func TestIndexRepositoriesToleratesMissingRepositories(t *testing.T) {
 		},
 	}
 	img := testPackageImage(t, deliveryapis.PackageManifest{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		Kind:          "k8s",
 		Name:          "k8s",
 		Version:       "v1.37.0",
@@ -806,13 +731,13 @@ func TestIndexRepositoriesToleratesMissingRepositories(t *testing.T) {
 	})
 	client := &fakeRegistryClient{
 		tags: map[string][]string{
-			"package-k8s": {"v1.37.0"},
+			"package-v2-k8s": {"v1.37.0"},
 		},
 		tagErrors: map[string]error{
-			"package-k8s-extension": nameUnknown,
+			"package-v2-k8s-extension": nameUnknown,
 		},
 		artifacts: map[string][]RegistryPackageArtifact{
-			"registry.local/package-k8s:v1.37.0": {{
+			"registry.local/package-v2-k8s:v1.37.0": {{
 				Digest: testDigest,
 				Image:  img,
 			}},
@@ -820,8 +745,8 @@ func TestIndexRepositoriesToleratesMissingRepositories(t *testing.T) {
 	}
 	indexer := NewRegistryPackageInventoryIndexer(client)
 	inventory, err := indexer.IndexRepositories(context.Background(), "registry.local", []string{
-		"package-k8s",
-		"package-k8s-extension",
+		"package-v2-k8s",
+		"package-v2-k8s-extension",
 	})
 	if err != nil {
 		t.Fatalf("IndexRepositories() error: %+v", err)
@@ -843,11 +768,11 @@ func TestIndexRepositoriesPropagatesRegistryErrors(t *testing.T) {
 	}
 	client := &fakeRegistryClient{
 		tagErrors: map[string]error{
-			"package-k8s": unauthorized,
+			"package-v2-k8s": unauthorized,
 		},
 	}
 	indexer := NewRegistryPackageInventoryIndexer(client)
-	_, err := indexer.IndexRepositories(context.Background(), "registry.local", []string{"package-k8s"})
+	_, err := indexer.IndexRepositories(context.Background(), "registry.local", []string{"package-v2-k8s"})
 	if err == nil {
 		t.Fatalf("IndexRepositories() expected error for unauthorized registry")
 	}
@@ -861,7 +786,7 @@ func TestPolicyRepositoryInventoryUsesScopedCache(t *testing.T) {
 	client := &fakeRegistryClient{}
 	indexer := NewRegistryPackageInventoryIndexer(client)
 	ctx := context.Background()
-	repos := []string{"package-k8s", "package-containerd"}
+	repos := []string{"package-v2-k8s", "package-v2-containerd"}
 	first, err := indexer.IndexRepositories(ctx, "registry.local", repos)
 	if err != nil {
 		t.Fatal(err)
@@ -900,9 +825,9 @@ func TestPolicyRepositoryInventoryUsesScopedCache(t *testing.T) {
 }
 
 func TestPolicyRepositoryInventoryFailureIsNotCached(t *testing.T) {
-	client := &fakeRegistryClient{tagErrors: map[string]error{"package-k8s": errors.New("registry unavailable")}}
+	client := &fakeRegistryClient{tagErrors: map[string]error{"package-v2-k8s": errors.New("registry unavailable")}}
 	indexer := NewRegistryPackageInventoryIndexer(client)
-	repositories := []string{"package-k8s"}
+	repositories := []string{"package-v2-k8s"}
 	if _, err := indexer.IndexRepositories(context.Background(), "registry.local", repositories); err == nil {
 		t.Fatal("registry failure was hidden")
 	}
@@ -939,7 +864,7 @@ func (c *blockedRepositoryClient) ListTags(ctx context.Context, _, _ string) ([]
 func TestRepositoryReadsCoalesceAndWaitersCancel(t *testing.T) {
 	client := &blockedRepositoryClient{started: make(chan struct{}), release: make(chan struct{})}
 	indexer := NewRegistryPackageInventoryIndexer(client)
-	repositories := []string{"package-k8s"}
+	repositories := []string{"package-v2-k8s"}
 	results := make(chan error, 9)
 	go func() {
 		_, err := indexer.IndexRepositories(context.Background(), "registry.local", repositories)
@@ -985,7 +910,7 @@ func TestCanceledRepositoryScanDoesNotPublishCache(t *testing.T) {
 	defer cancel()
 	client := &cancelingRepositoryClient{cancel: cancel}
 	indexer := NewRegistryPackageInventoryIndexer(client)
-	repositories := []string{"package-k8s"}
+	repositories := []string{"package-v2-k8s"}
 	if _, err := indexer.IndexRepositories(ctx, "registry.local", repositories); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled scan returned %v", err)
 	}

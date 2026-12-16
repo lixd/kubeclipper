@@ -81,7 +81,12 @@ func PublishHelmChart(req HelmChartPublishRequest) (*HelmChartPublishResult, err
 	if prefix == "" {
 		return nil, fmt.Errorf("repository prefix is required")
 	}
-	ref := fmt.Sprintf("%s/%s/%s:%s", strings.TrimRight(req.Registry, "/"), prefix, metadata.Name, metadata.Version)
+	tag, err := deliveryapis.HelmChartTag(metadata.Version)
+	if err != nil {
+		return nil, err
+	}
+	repository := fmt.Sprintf("%s/%s/%s", strings.TrimRight(req.Registry, "/"), prefix, metadata.Name)
+	ref := repository + ":" + tag
 	img := newHelmChartImage(configData, chartData)
 	digest, err := img.Digest()
 	if err != nil {
@@ -115,7 +120,7 @@ func PublishHelmChart(req HelmChartPublishRequest) (*HelmChartPublishResult, err
 	return &HelmChartPublishResult{
 		Name:      metadata.Name,
 		Version:   metadata.Version,
-		Ref:       strings.TrimSuffix(ref, ":"+metadata.Version),
+		Ref:       repository,
 		Digest:    digest.String(),
 		ChartHash: chartHash.String(),
 	}, nil

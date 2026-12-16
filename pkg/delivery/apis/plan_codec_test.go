@@ -36,7 +36,7 @@ func TestResolvedArtifactPlanCodecRoundTrip(t *testing.T) {
 			Required: true,
 			Transport: TransportRef{
 				Type:   TransportOCI,
-				Ref:    "registry.example/package-k8s:v1.36.1",
+				Ref:    "registry.example/package-v2-k8s:v1.36.1",
 				Digest: "sha256:package",
 			},
 			Contents: []ArtifactContent{{Name: ContentConfigs, File: "configs.tar.gz", Digest: "sha256:config"}},
@@ -60,6 +60,7 @@ func TestResolvedArtifactPlanCodecNil(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeResolvedArtifactPlan(nil) error: %v", err)
 	}
+
 	if raw != nil {
 		t.Fatalf("EncodeResolvedArtifactPlan(nil) = %#v, want nil", raw)
 	}
@@ -69,6 +70,18 @@ func TestResolvedArtifactPlanCodecNil(t *testing.T) {
 	}
 	if got != nil {
 		t.Fatalf("DecodeResolvedArtifactPlan(nil) = %#v, want nil", got)
+	}
+}
+
+func TestDecodeRejectsLegacyPackagePlan(t *testing.T) {
+	raw, err := EncodeResolvedArtifactPlan(&ResolvedArtifactPlan{Components: []ResolvedComponent{
+		{Transport: TransportRef{Type: TransportOCI, Ref: "registry.local:5000/kc/package-k8s:v1.36.1"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = DecodeResolvedArtifactPlan(raw); err == nil {
+		t.Fatal("legacy plan was accepted")
 	}
 }
 

@@ -34,7 +34,7 @@ else:
     assert "--config" in args
     assert args[args.index("--override-os") + 1] == "linux"
     arch = args[args.index("--override-arch") + 1]
-    config = {} if name == "package" else {"os": "linux", "architecture": os.getenv("FAKE_RUNTIME_ARCH") or arch}
+    config = {"os": "linux", "architecture": arch if name == "package" else os.getenv("FAKE_RUNTIME_ARCH") or arch}
     print(json.dumps(config))
 EOF
 chmod +x "$workdir/bin/skopeo"

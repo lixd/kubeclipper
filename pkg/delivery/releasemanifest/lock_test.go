@@ -11,6 +11,7 @@ package releasemanifest
 import (
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,11 +22,15 @@ import (
 	"github.com/google/go-containerregistry/pkg/crane"
 	registryserver "github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/yaml"
 
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/fetcher"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/publisher"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
+	"github.com/kubeclipper/kubeclipper/pkg/simple/downloader"
 )
 
 func TestLockedRelease(t *testing.T) {
@@ -89,13 +94,106 @@ func TestLockedRelease(t *testing.T) {
 	}
 }
 
+func publishCompressionFixture(t *testing.T, cfg *registry.Config) *Manifest {
+	t.Helper()
+	const version = "v2.0.13"
+	m := &Manifest{APIVersion: APIVersion, Kind: Kind, Metadata: Metadata{Name: "test", Version: version, LockRequired: true},
+		Registries: Registries{Package: cfg.Registry, Image: cfg.Registry}}
+	pub := publisher.NewOCIArtifactPublisher()
+	for _, name := range []string{"kubeclipper", "registry"} {
+		target := apis.PackageRepository("bootstrap", name) + ":" + version
+		m.Artifacts = append(m.Artifacts, Artifact{Type: ArtifactTypePackage, Target: target, Source: cfg.Registry + "/" + target,
+			Component: Component{"bootstrap", name, version}, Platforms: []string{PlatformAMD64, PlatformARM64}})
+		for _, arch := range []string{ArchAMD64, ArchARM64} {
+			dir := t.TempDir()
+			path := filepath.Join(dir, version, arch)
+			require.NoError(t, os.MkdirAll(path, 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(path, name), []byte(name+"-"+arch), 0600))
+			req := publisher.PublishRequest{PackagePath: damagedBundleArchive(t, dir), Kind: "bootstrap", Name: name,
+				Version: version, Arch: arch, Registry: cfg.Registry, RegistryConfig: cfg, SourceRevision: "fixture"}
+			_, err := pub.Publish(req)
+			require.NoError(t, err)
+			if name == "kubeclipper" {
+				req.SourceRevision = "different"
+				_, err = pub.Publish(req)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "package tag conflict")
+			}
+		}
+	}
+	return m
+}
+
+func TestLockedPackageCompression(t *testing.T) {
+	const repo = "package-v2-bootstrap-kubeclipper"
+	magicBytes := []byte{0x28, 0xb5, 0x2f, 0xfd}
+	t.Setenv(downloader.CacheDirEnv, t.TempDir())
+	src := httptest.NewServer(quietRegistry())
+	defer src.Close()
+	host := strings.TrimPrefix(src.URL, "http://")
+	cfg := &registry.Config{Registry: host, Scheme: "http"}
+	m := publishCompressionFixture(t, cfg)
+	opts, err := cfg.CraneOptions(t.Context())
+	require.NoError(t, err)
+	lock, err := m.Qualify(opts)
+	require.NoError(t, err)
+	data, err := yaml.Marshal(lock)
+	require.NoError(t, err)
+	require.NoError(t, m.BindLock(data))
+	exported, err := Export(t.Context(), m, ExportOptions{Output: t.TempDir(), SourceOptions: opts})
+	require.NoError(t, err)
+	src.Close()
+	b, err := OpenBundle(t.Context(), exported.Bundle)
+	require.NoError(t, err)
+	defer b.Close()
+	dst := httptest.NewServer(quietRegistry())
+	defer dst.Close()
+	mirror := &registry.Config{Registry: strings.TrimPrefix(dst.URL, "http://") + "/offline", Scheme: "http"}
+	_, err = Sync(t.Context(), b.Manifest, &SyncOptions{Registry: mirror.Registry, Config: mirror, Bundle: b})
+	require.NoError(t, err)
+	report, err := Verify(t.Context(), b.Manifest, VerifyOptions{Config: mirror, Bundle: b, Arch: ArchAll, Deep: true})
+	require.NoError(t, err)
+	require.True(t, report.OK(), "%+v", report.Items)
+	local, err := b.Manifest.WithRegistry(mirror.Registry)
+	require.NoError(t, err)
+	inv, err := local.LockedInventory(t.Context(), mirror, "", []string{repo})
+	require.NoError(t, err)
+	require.Len(t, inv.Spec.Packages, 2)
+	client := fetcher.NewOCIArtifactFetcherWithConfig(false, mirror)
+	for _, p := range inv.Spec.Packages {
+		require.Contains(t, lock.Artifacts[0].Platforms, LockedPlatform{"linux/" + p.Arch, p.Transport.Digest})
+		img, err := crane.Pull(mirror.Registry+"/"+repo+"@"+p.Transport.Digest, crane.Insecure)
+		require.NoError(t, err)
+		manifest, err := img.Manifest()
+		require.NoError(t, err)
+		require.Len(t, manifest.Layers, 1)
+		require.Equal(t, types.OCILayerZStd, manifest.Layers[0].MediaType)
+		layer, err := img.LayerByDigest(manifest.Layers[0].Digest)
+		require.NoError(t, err)
+		reader, err := layer.Compressed()
+		require.NoError(t, err)
+		magic := make([]byte, len(magicBytes))
+		_, err = io.ReadFull(reader, magic)
+		require.NoError(t, reader.Close())
+		require.NoError(t, err)
+		require.Equal(t, magicBytes, magic)
+		c := apis.ResolvedComponent{Kind: p.Kind, Name: p.Name, Version: p.Version, Transport: p.Transport, Contents: p.Contents}
+		result, err := client.Fetch(t.Context(), &apis.ResolvedArtifactPlan{OS: p.OS, Arch: p.Arch, Components: []apis.ResolvedComponent{c}})
+		require.NoError(t, err)
+		got, err := os.ReadFile(result.Components[0].Files[p.Name])
+		require.NoError(t, result.Release())
+		require.NoError(t, err)
+		require.Equal(t, "kubeclipper-"+p.Arch, string(got))
+	}
+}
+
 func TestLockedInventoryMirror(t *testing.T) {
 	server := httptest.NewServer(registryserver.New())
 	defer server.Close()
 	source := strings.TrimPrefix(server.URL, "http://") + "/qualification"
 	cfg := &registry.Config{Registry: source, Scheme: "http"}
 	const version = "v2.0.13"
-	const repo = "package-bootstrap-kubeclipper"
+	const repo = "package-v2-bootstrap-kubeclipper"
 	const target = repo + ":" + version
 	m := &Manifest{APIVersion: APIVersion, Kind: Kind, Metadata: Metadata{Name: "release", Version: version, LockRequired: true}, Registries: Registries{Package: source, Image: source}, Artifacts: []Artifact{{Type: ArtifactTypePackage, Target: target, Source: source + "/" + target, Component: Component{"bootstrap", "kubeclipper", version}, Platforms: []string{PlatformAMD64, PlatformARM64}}}}
 	for _, arch := range []string{ArchAMD64, ArchARM64} {
@@ -211,7 +309,7 @@ func TestLockedSyncValidatesWholeReleaseBeforeWriting(t *testing.T) {
 	defer server.Close()
 	location := strings.TrimPrefix(server.URL, "http://") + "/mirror"
 	cfg := &registry.Config{Registry: location, Scheme: "http"}
-	result, err := Sync(t.Context(), m, &SyncOptions{Registry: location, Config: cfg, SourceOptions: opts})
+	result, err := Sync(t.Context(), m, &SyncOptions{Registry: location, Config: cfg, SourceOptions: opts, Jobs: 4})
 	require.Error(t, err)
 	require.Equal(t, 0, result.Copied)
 }

@@ -2,6 +2,8 @@
 
 本文记录提交前候选实现的验收结果，不替代已定稿的 `oci-acquisition-design.md`。Git 交付不代表已完成平台部署或集群创建验证。
 
+以下是首期单层包的历史记录。新版包从 Image Config 读取清单并按文件下载，见[当前交付协议](oci-delivery.md#package-format-migration)。
+
 ## 实现范围
 
 - 使用现有 containerd v1.6.19 独立本地 content store；不依赖 daemon，不新增依赖。

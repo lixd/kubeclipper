@@ -40,40 +40,53 @@ registries:
 artifacts:
 - type: package-image
   component: {kind: bootstrap, name: kubeclipper, version: v2.0.0}
-  source: ghcr.io/kubeclipper/kubeclipper/package-bootstrap-kubeclipper:v2.0.0
-  target: package-bootstrap-kubeclipper:v2.0.0
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-bootstrap-kubeclipper:v2.0.0
+  target: package-v2-bootstrap-kubeclipper:v2.0.0
   sourceRevision: 72589807386d3a8919e26e68782a02d717d17f4c
   digest: sha256:ca1f23cd9cfc48c0d594431d1b570148cd6a0178985c7050f1fb7cd980a946da
   platforms: ["linux/amd64"]
 - type: package-image
   component: {kind: bootstrap, name: etcd, version: 3.5.21}
-  source: ghcr.io/kubeclipper/kubeclipper/package-bootstrap-etcd:3.5.21
-  target: package-bootstrap-etcd:3.5.21
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-bootstrap-etcd:3.5.21
+  target: package-v2-bootstrap-etcd:3.5.21
   sourceRevision: 72589807386d3a8919e26e68782a02d717d17f4c
   digest: sha256:ca1f23cd9cfc48c0d594431d1b570148cd6a0178985c7050f1fb7cd980a946db
   platforms: ["linux/amd64"]
 - type: package-image
   component: {kind: bootstrap, name: console, version: v1.6.0}
-  source: ghcr.io/kubeclipper/kubeclipper/package-bootstrap-console:v1.6.0
-  target: package-bootstrap-console:v1.6.0
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-bootstrap-console:v1.6.0
+  target: package-v2-bootstrap-console:v1.6.0
   sourceRevision: 72589807386d3a8919e26e68782a02d717d17f4c
   digest: sha256:ca1f23cd9cfc48c0d594431d1b570148cd6a0178985c7050f1fb7cd980a946dc
   platforms: ["linux/amd64"]
 - type: package-image
   component: {kind: bootstrap, name: registry, version: 3.1.1}
-  source: ghcr.io/kubeclipper/kubeclipper/package-bootstrap-registry:3.1.1
-  target: package-bootstrap-registry:3.1.1
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-bootstrap-registry:3.1.1
+  target: package-v2-bootstrap-registry:3.1.1
   sourceRevision: 72589807386d3a8919e26e68782a02d717d17f4c
   digest: sha256:ca1f23cd9cfc48c0d594431d1b570148cd6a0178985c7050f1fb7cd980a946dd
   platforms: ["linux/amd64"]
 - type: package-image
   component: {kind: k8s, name: k8s, version: v1.37.0}
-  source: ghcr.io/kubeclipper/kubeclipper/package-k8s:v1.37.0
-  target: package-k8s:v1.37.0
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.0
+  target: package-v2-k8s:v1.37.0
   sourceRevision: 72589807386d3a8919e26e68782a02d717d17f4c
   digest: sha256:e2ab0e717011d1a2906cec37da949756b368904e4c30a49cf2e2f5704d466468
   platforms: ["linux/amd64"]
 `
+
+func TestImportJobs(t *testing.T) {
+	cmd := NewCmdRegistryImport(&RegistryOptions{})
+	if got := cmd.Flag("jobs"); got == nil || got.DefValue != "1" {
+		t.Fatalf("expected serial default, got %v", got)
+	}
+	for _, jobs := range []string{"-1", "0"} {
+		cmd.SetArgs([]string{"--target", "localhost:5000/test", "--jobs", jobs, "--dry-run"})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--jobs must be positive") {
+			t.Fatalf("jobs=%s: %v", jobs, err)
+		}
+	}
+}
 
 func TestImportValidateArgs(t *testing.T) {
 	cases := []struct {
@@ -115,7 +128,7 @@ func TestImportDryRunUsesZoneAndExplicitRegistry(t *testing.T) {
 		if registry == "" {
 			registry = "registry.cn-hangzhou.aliyuncs.com/kubeclipper-release"
 		}
-		if !strings.Contains(out.String(), "would copy "+registry+"/package-k8s:v1.37.0") {
+		if !strings.Contains(out.String(), "would copy "+registry+"/package-v2-k8s:v1.37.0") {
 			t.Fatalf("unexpected source plan: %s", out.String())
 		}
 	}
@@ -143,8 +156,8 @@ func TestImportDryRunPlan(t *testing.T) {
 	}
 	got := out.String()
 	for _, want := range []string{
-		"would copy ghcr.io/kubeclipper/kubeclipper/package-k8s:v1.37.0",
-		"-> harbor.local/kubeclipper/package-k8s:v1.37.0",
+		"would copy ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.0",
+		"-> harbor.local/kubeclipper/package-v2-k8s:v1.37.0",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("dry-run output %q missing %q", got, want)

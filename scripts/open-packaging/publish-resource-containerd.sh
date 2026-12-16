@@ -17,7 +17,7 @@ Usage:
   publish-resource-containerd.sh [flags]
 
 Builds and publishes:
-  <registry-prefix>/package-containerd:<version>
+  <registry-prefix>/package-v2-containerd:<version>
 
 Flags:
   --registry-prefix <ref>  Package Registry prefix. Default: ghcr.io/kubeclipper/kubeclipper.

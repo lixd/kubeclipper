@@ -24,10 +24,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/printer"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
-	"github.com/spf13/cobra"
 )
 
 func TestNewCmdResourceOnlyExposesInventoryCommands(t *testing.T) {
@@ -83,7 +84,7 @@ func TestResourceListFromRegistry(t *testing.T) {
 							Arch:    "amd64",
 							Transport: deliveryapis.TransportRef{
 								Type:   deliveryapis.TransportOCI,
-								Ref:    "registry.local:5000/package-containerd:2.1.0",
+								Ref:    "registry.local:5000/package-v2-containerd:2.1.0",
 								Digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 							},
 							Contents: []deliveryapis.ArtifactContent{
@@ -116,7 +117,7 @@ func TestResourceListFromRegistryRefreshesWhenRequested(t *testing.T) {
 					Arch:    "amd64",
 					Transport: deliveryapis.TransportRef{
 						Type: deliveryapis.TransportOCI,
-						Ref:  "registry.local:5000/package-containerd:2.1.0",
+						Ref:  "registry.local:5000/package-v2-containerd:2.1.0",
 					},
 				}},
 			},
@@ -159,7 +160,7 @@ func TestResourceInspect(t *testing.T) {
 							Arch:    "amd64",
 							Transport: deliveryapis.TransportRef{
 								Type:   deliveryapis.TransportOCI,
-								Ref:    "registry.local:5000/package-containerd:2.1.0",
+								Ref:    "registry.local:5000/package-v2-containerd:2.1.0",
 								Digest: "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 							},
 							Contents: []deliveryapis.ArtifactContent{
@@ -206,7 +207,7 @@ func TestResourceRefreshFromRegistry(t *testing.T) {
 					Arch:    "amd64",
 					Transport: deliveryapis.TransportRef{
 						Type:   deliveryapis.TransportOCI,
-						Ref:    "registry.local:5000/package-containerd:2.1.0",
+						Ref:    "registry.local:5000/package-v2-containerd:2.1.0",
 						Digest: "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 					},
 					Contents: []deliveryapis.ArtifactContent{
@@ -273,7 +274,7 @@ func TestResourceListUsesRegistryInventory(t *testing.T) {
 							Arch:    "amd64",
 							Transport: deliveryapis.TransportRef{
 								Type:   deliveryapis.TransportOCI,
-								Ref:    "registry.local:5000/package-containerd:2.1.0",
+								Ref:    "registry.local:5000/package-v2-containerd:2.1.0",
 								Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 							},
 							Contents: []deliveryapis.ArtifactContent{
@@ -288,7 +289,7 @@ func TestResourceListUsesRegistryInventory(t *testing.T) {
 							Arch:    "arm64",
 							Transport: deliveryapis.TransportRef{
 								Type:   deliveryapis.TransportOCI,
-								Ref:    "registry.local:5000/package-calico:v3.30.0",
+								Ref:    "registry.local:5000/package-v2-calico:v3.30.0",
 								Digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 							},
 							Contents: []deliveryapis.ArtifactContent{
@@ -330,7 +331,7 @@ func TestResourceListFiltersRegistryResults(t *testing.T) {
 							Arch:    "amd64",
 							Transport: deliveryapis.TransportRef{
 								Type:   deliveryapis.TransportOCI,
-								Ref:    "registry.local:5000/package-containerd:2.1.0",
+								Ref:    "registry.local:5000/package-v2-containerd:2.1.0",
 								Digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
 							},
 							Contents: []deliveryapis.ArtifactContent{
@@ -345,7 +346,7 @@ func TestResourceListFiltersRegistryResults(t *testing.T) {
 							Arch:    "amd64",
 							Transport: deliveryapis.TransportRef{
 								Type:   deliveryapis.TransportOCI,
-								Ref:    "registry.local:5000/package-calico:v3.30.0",
+								Ref:    "registry.local:5000/package-v2-calico:v3.30.0",
 								Digest: "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
 							},
 							Contents: []deliveryapis.ArtifactContent{
@@ -388,7 +389,7 @@ func TestComponentMetasFromInventoryKeepsOCIPackageDespiteDeletedState(t *testin
 			Arch:    "amd64",
 			Transport: deliveryapis.TransportRef{
 				Type:   deliveryapis.TransportOCI,
-				Ref:    "registry.local:5000/package-containerd:2.1.0",
+				Ref:    "registry.local:5000/package-v2-containerd:2.1.0",
 				Digest: "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
 			},
 			Contents: []deliveryapis.ArtifactContent{

@@ -41,6 +41,37 @@ jobs:
       - name: Install packaging dependencies
         run: sudo apt-get update && sudo apt-get install -y python3-yaml skopeo zsh
 
+      - name: Scope the AIO inventory to locally published amd64 packages
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, yaml
+          path = pathlib.Path("pkg/delivery/releasemanifest/embedded/release-manifest.yaml").resolve()
+          inventory = yaml.safe_load(path.read_text())
+          registry = "127.0.0.1:5000"
+          inventory["registries"] = {"package": registry, "image": registry}
+          dependencies = set()
+          if os.environ.get("KC_E2E_DEPENDENCY_URL"):
+              dependencies = {("k8s", "v1.36.4"), ("k8s", "v1.37.0"), ("containerd", "2.2.4"),
+                              ("calico", "v3.31.5"), ("k8s-extension", "v1")}
+          selected = []
+          for artifact in inventory["artifacts"]:
+              c = artifact["component"]
+              if artifact["type"] != "package-image" or (c["kind"] != "bootstrap" and (c["name"], c["version"]) not in dependencies):
+                  continue
+              artifact["platforms"] = ["linux/amd64"]
+              artifact["source"] = registry + "/" + artifact["target"]
+              selected.append(artifact)
+          inventory["artifacts"] = selected
+          # Build the CLI, Server and lock tool with the same test inventory, without
+          # dirtying the checkout used for bootstrap binary provenance checks.
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          fixture = tmp / "aio-manifest.yaml"
+          fixture.write_text(yaml.safe_dump(inventory))
+          overlay = tmp / "aio-overlay.json"
+          overlay.write_text(json.dumps({"Replace": {str(path): str(fixture)}}))
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"GOFLAGS=-overlay={overlay}", file=env)
+          PY
       - name: Build
         run: |
           version="$(python3 -c 'import yaml; print(yaml.safe_load(open("packaging/resources.yaml"))["bootstrap"]["kubeclipperVersion"])')"
@@ -161,6 +192,11 @@ jobs:
           bash test/e2e/oci/registry-contracts.sh ./dist/kcctl 127.0.0.1:5000 v1.36.4 \
             | tee dist/oci-evidence/registry-contracts.log
 
+      - name: Lock local AIO package digests
+        run: |
+          go run ./tools/release-lock --manifest "$RUNNER_TEMP/aio-manifest.yaml" \
+            > "$RUNNER_TEMP/aio-lock.yaml"
+
       - name: Deploy KubeClipper from OCI
         run: |
           set -euo pipefail
@@ -179,6 +215,7 @@ jobs:
           )"
           sudo cp ./dist/kcctl /usr/local/bin/kcctl
           sudo kcctl deploy \
+            --release-lock "$RUNNER_TEMP/aio-lock.yaml" \
             --package-registry 127.0.0.1:5000 \
             --package-registry-scheme http \
             --ip-detect "interface=$interface_pattern" \

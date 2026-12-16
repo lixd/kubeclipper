@@ -49,7 +49,15 @@ func (inventoryPolicyStub) Update(context.Context, func(*deliveryapis.SupportPol
 	panic("unexpected policy update")
 }
 
+func useUnlockedInventory(t *testing.T) {
+	t.Helper()
+	before := embeddedRelease
+	t.Cleanup(func() { embeddedRelease = before })
+	embeddedRelease = func() (*releasemanifest.Manifest, error) { return &releasemanifest.Manifest{}, nil }
+}
+
 func TestPolicyInventoryRefreshBypassesRepositoryCache(t *testing.T) {
+	useUnlockedInventory(t)
 	indexer := &repositoryInventoryProbe{}
 	store := indexedInventoryStore{registry: "registry.local", indexer: indexer, policy: inventoryPolicyStub{}}
 	if _, err := store.Get(context.Background()); err != nil {

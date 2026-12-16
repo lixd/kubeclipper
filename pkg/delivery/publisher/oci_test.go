@@ -22,7 +22,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
@@ -49,7 +48,7 @@ import (
 
 func TestRepositoryRef(t *testing.T) {
 	got := repositoryRef("registry.local:5000/", "cri", "containerd", "2.1.0")
-	want := "registry.local:5000/package-containerd:2.1.0"
+	want := "registry.local:5000/package-v2-containerd:2.1.0"
 	if got != want {
 		t.Fatalf("repositoryRef() = %q, want %q", got, want)
 	}
@@ -71,7 +70,7 @@ func TestIsStableArtifactVersion(t *testing.T) {
 }
 
 func TestWritePackageManifest(t *testing.T) {
-	path, err := writePackageManifest(t.TempDir(), PublishRequest{
+	manifest := packageManifest(PublishRequest{
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -80,17 +79,6 @@ func TestWritePackageManifest(t *testing.T) {
 	}, deliveryapis.ContentProfileRuntime, []payloadFile{
 		{name: deliveryapis.ContentConfigs, file: "configs.tar.gz", digest: "sha256:aaaa"},
 	}, nil)
-	if err != nil {
-		t.Fatalf("writePackageManifest() error: %+v", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read manifest: %+v", err)
-	}
-	var manifest deliveryapis.PackageManifest
-	if err = json.Unmarshal(data, &manifest); err != nil {
-		t.Fatalf("unmarshal manifest: %+v", err)
-	}
 	if manifest.Kind != "cri" || manifest.Name != "containerd" || manifest.Version != "2.1.0" {
 		t.Fatalf("manifest identity = %+v", manifest)
 	}
@@ -194,7 +182,7 @@ func TestPushPackageIndexStableTagIsIdempotentAndRejectsConflict(t *testing.T) {
 	defer server.Close()
 	registry := strings.TrimPrefix(server.URL, "http://")
 	config := &deliveryregistry.Config{Registry: registry, Scheme: deliveryregistry.SchemeHTTP}
-	target := registry + "/package-containerd:2.2.4"
+	target := registry + "/package-v2-containerd:2.2.4"
 	firstImage := testPackageImage(t, "first")
 	firstDigest, err := firstImage.Digest()
 	if err != nil {
@@ -243,7 +231,7 @@ func TestPushPackageIndexConcurrentArchitectures(t *testing.T) {
 	defer server.Close()
 	registry := strings.TrimPrefix(server.URL, "http://")
 	config := &deliveryregistry.Config{Registry: registry, Scheme: deliveryregistry.SchemeHTTP}
-	target := registry + "/package-k8s:v1.36.1"
+	target := registry + "/package-v2-k8s:v1.36.1"
 	images := map[string]v1.Image{
 		"amd64": testPackageImage(t, "amd64"),
 		"arm64": testPackageImage(t, "arm64"),
@@ -307,7 +295,7 @@ func TestPushPackageIndexAuthenticatedTLSMergesArchitectures(t *testing.T) {
 		Password: "token",
 		CA:       testServerCertificatePEM(t, server),
 	}
-	target := registry + "/package-containerd:2.2.4"
+	target := registry + "/package-v2-containerd:2.2.4"
 	for _, arch := range []string{"amd64", "arm64"} {
 		if err := pushPackageIndex(t.Context(), target, empty.Image, arch, config); err != nil {
 			t.Fatalf("pushPackageIndex(%s) error = %v", arch, err)
@@ -359,7 +347,7 @@ func TestInspectPackageContentsRejectsEmbeddedRuntimeImages(t *testing.T) {
 }
 
 func TestWritePackageManifestExternalHelmChart(t *testing.T) {
-	path, err := writePackageManifest(t.TempDir(), PublishRequest{
+	manifest := packageManifest(PublishRequest{
 		Kind:    "cni",
 		Name:    "calico",
 		Version: "v3.31.5",
@@ -374,17 +362,6 @@ func TestWritePackageManifestExternalHelmChart(t *testing.T) {
 			Digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		},
 	}})
-	if err != nil {
-		t.Fatalf("writePackageManifest() error: %+v", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read manifest: %+v", err)
-	}
-	var manifest deliveryapis.PackageManifest
-	if err = json.Unmarshal(data, &manifest); err != nil {
-		t.Fatalf("unmarshal manifest: %+v", err)
-	}
 	if len(manifest.Contents) != 1 || manifest.Contents[0].Transport.Type != deliveryapis.TransportHelmOCI {
 		t.Fatalf("manifest contents = %+v", manifest.Contents)
 	}
@@ -392,15 +369,11 @@ func TestWritePackageManifestExternalHelmChart(t *testing.T) {
 
 func TestBuildArtifactImageUsesStandardRootFSLayer(t *testing.T) {
 	dir := t.TempDir()
-	manifestPath := filepath.Join(dir, packageManifestFile)
-	if err := os.WriteFile(manifestPath, []byte(`{"schemaVersion":1}`), 0644); err != nil {
-		t.Fatalf("write manifest: %+v", err)
-	}
 	payloadPath := filepath.Join(dir, "configs.tar.gz")
 	if err := writePayloadArchive(payloadPath, "configs"); err != nil {
 		t.Fatalf("write payload: %+v", err)
 	}
-	img, err := buildArtifactImage(manifestPath, []payloadFile{{
+	img, err := buildArtifactImage(dir, []payloadFile{{
 		name: deliveryapis.ContentConfigs,
 		path: payloadPath,
 		file: "configs.tar.gz",
@@ -415,7 +388,7 @@ func TestBuildArtifactImageUsesStandardRootFSLayer(t *testing.T) {
 	if string(manifest.MediaType) != string(types.OCIManifestSchema1) {
 		t.Fatalf("manifest mediaType = %q", manifest.MediaType)
 	}
-	if len(manifest.Layers) != 1 || manifest.Layers[0].MediaType != types.OCILayer {
+	if len(manifest.Layers) != 1 || manifest.Layers[0].MediaType != types.OCILayerZStd {
 		t.Fatalf("layers = %+v", manifest.Layers)
 	}
 	config, err := img.ConfigFile()
@@ -449,7 +422,7 @@ func TestBuildArtifactImageUsesStandardRootFSLayer(t *testing.T) {
 		}
 		files[header.Name] = true
 	}
-	if !files["opt/kubeclipper/resource/kc-package-manifest.json"] || !files["opt/kubeclipper/resource/configs.tar.gz"] {
+	if len(files) != 1 || !files["opt/kubeclipper/resource/configs.tar.gz"] {
 		t.Fatalf("rootfs files = %+v", files)
 	}
 }
@@ -457,11 +430,7 @@ func TestBuildArtifactImageUsesStandardRootFSLayer(t *testing.T) {
 func TestBuildArtifactImageUsesActualSourceRepository(t *testing.T) {
 	for _, source := range []string{"https://github.com/lixd/kubeclipper", ""} {
 		t.Run(source, func(t *testing.T) {
-			manifestPath := filepath.Join(t.TempDir(), packageManifestFile)
-			if err := os.WriteFile(manifestPath, []byte(`{"schemaVersion":1}`), 0644); err != nil {
-				t.Fatal(err)
-			}
-			img, err := buildArtifactImage(manifestPath, nil, PublishRequest{SourceURL: source})
+			img, err := buildArtifactImage(t.TempDir(), nil, PublishRequest{SourceURL: source})
 			if err != nil {
 				t.Fatal(err)
 			}

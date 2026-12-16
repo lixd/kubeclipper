@@ -24,19 +24,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/compression"
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1"
@@ -48,6 +47,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 )
 
@@ -73,8 +73,6 @@ type PublishResult struct {
 type OCIArtifactPublisher struct{}
 
 const (
-	packageRootDir       = "opt/kubeclipper/resource"
-	packageManifestFile  = "kc-package-manifest.json"
 	packageWriteAttempts = 3
 
 	// kindBootstrap packages carry the platform's own binaries; without a
@@ -134,12 +132,12 @@ func (p *OCIArtifactPublisher) Publish(req PublishRequest) (*PublishResult, erro
 		return nil, err
 	}
 
-	manifestPath, err := writePackageManifest(workdir, req, profile, payloads, req.ExternalContents)
+	req.ContentProfile = profile
+	img, err := buildArtifactImage(workdir, payloads, req)
 	if err != nil {
 		return nil, err
 	}
-	img, err := buildArtifactImage(manifestPath, payloads, req)
-	if err != nil {
+	if _, err = packageimage.Read(img); err != nil {
 		return nil, err
 	}
 	target := repositoryRef(req.Registry, req.Kind, req.Name, req.Version)
@@ -213,9 +211,9 @@ func validatePublishContents(profile string, contents []deliveryapis.ArtifactCon
 	return inventory.Validate()
 }
 
-func writePackageManifest(workdir string, req PublishRequest, profile string, payloads []payloadFile, externalContents []deliveryapis.ArtifactContent) (string, error) {
+func packageManifest(req PublishRequest, profile string, payloads []payloadFile, externalContents []deliveryapis.ArtifactContent) deliveryapis.PackageManifest {
 	manifest := deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  deliveryapis.PackageSchemaVersion,
 		Kind:           req.Kind,
 		Name:           req.Name,
 		Version:        req.Version,
@@ -230,7 +228,7 @@ func writePackageManifest(workdir string, req PublishRequest, profile string, pa
 	for _, payload := range payloads {
 		mediaType := payload.mediaType
 		if mediaType == "" {
-			mediaType = deliveryapis.MediaTypeForContent(payload.name)
+			mediaType = mediaTypeForPayloadContent(payload.name, profile)
 		}
 		manifest.Contents = append(manifest.Contents, deliveryapis.PackageManifestFile{
 			Name:      payload.name,
@@ -252,87 +250,48 @@ func writePackageManifest(workdir string, req PublishRequest, profile string, pa
 			Transport: content.Transport,
 		})
 	}
-	data, err := json.Marshal(manifest)
-	if err != nil {
-		return "", err
-	}
-	path := filepath.Join(workdir, packageManifestFile)
-	return path, os.WriteFile(path, data, 0644)
+	return manifest
 }
 
-func buildArtifactImage(manifestPath string, payloads []payloadFile, req PublishRequest) (v1.Image, error) {
-	rootfsPath := filepath.Join(filepath.Dir(manifestPath), "kc-package-rootfs.tar")
-	if err := writePackageRootFS(rootfsPath, manifestPath, payloads); err != nil {
-		return nil, err
+func buildArtifactImage(workdir string, payloads []payloadFile, req PublishRequest) (v1.Image, error) {
+	pkg := packageManifest(req, req.ContentProfile, payloads, req.ExternalContents)
+	layers := make([]v1.Layer, 0, len(payloads))
+	for i, payload := range payloads {
+		if !isBinaryPayloadContent(payload.name) {
+			sum, err := fileDigest(payload.path)
+			if err != nil {
+				return nil, err
+			}
+			pkg.Contents[i].FileDigest = sum
+		}
+		target := filepath.Join(workdir, fmt.Sprintf("layer-%d.tar", i))
+		if err := writePackageLayer(target, payload); err != nil {
+			return nil, err
+		}
+		layer, err := tarball.LayerFromFile(target, tarball.WithMediaType(types.OCILayerZStd), tarball.WithCompression(compression.ZStd))
+		if err != nil {
+			return nil, err
+		}
+		layers = append(layers, layer)
 	}
-	layer, err := tarball.LayerFromFile(rootfsPath, tarball.WithMediaType(types.OCILayer))
-	if err != nil {
-		return nil, err
-	}
-	img := mutate.MediaType(empty.Image, types.OCIManifestSchema1)
-	img = mutate.ConfigMediaType(img, types.OCIConfigJSON)
-	img, err = mutate.Append(img, mutate.Addendum{
-		Layer:     layer,
-		MediaType: types.OCILayer,
-	})
-	if err != nil {
-		return nil, err
-	}
-	config, err := img.ConfigFile()
-	if err != nil {
-		return nil, err
-	}
-	config.Config.Labels = map[string]string{
-		"org.opencontainers.image.title":   req.Kind + "/" + req.Name,
-		"org.opencontainers.image.version": req.Version,
-	}
-	if req.SourceURL != "" {
-		config.Config.Labels["org.opencontainers.image.source"] = req.SourceURL
-	}
-	if req.SourceRevision != "" {
-		config.Config.Labels["org.opencontainers.image.revision"] = req.SourceRevision
-	}
-	img, err = mutate.ConfigFile(img, config)
-	if err != nil {
-		return nil, err
-	}
-	return img, nil
+	return packageimage.Build(pkg, layers, req.SourceURL)
 }
 
-func writePackageRootFS(target, manifestPath string, payloads []payloadFile) error {
-	file, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+func writePackageLayer(target string, payload payloadFile) error {
+	if err := deliveryapis.ValidateContentFileName(payload.file); err != nil {
+		return err
+	}
+	file, err := os.Create(target)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
 	tw := tar.NewWriter(file)
-	defer tw.Close()
-	if err = tw.WriteHeader(&tar.Header{
-		Name:     packageRootDir + "/",
-		Typeflag: tar.TypeDir,
-		Mode:     0755,
-	}); err != nil {
-		return err
+	mode := int64(0644)
+	if isBinaryPayloadContent(payload.name) {
+		mode = 0755
 	}
-	if err = addFileToRootFSTar(tw, manifestPath, path.Join(packageRootDir, packageManifestFile), 0644); err != nil {
-		return err
-	}
-	for _, payload := range payloads {
-		if payload.file == "" {
-			return fmt.Errorf("payload %q file is required", payload.name)
-		}
-		if strings.Contains(payload.file, "/") || strings.Contains(payload.file, "\\") || payload.file == "." || payload.file == ".." {
-			return fmt.Errorf("payload %q file %q must be a base name", payload.name, payload.file)
-		}
-		mode := int64(0644)
-		if isBinaryPayloadContent(payload.name) {
-			mode = 0755
-		}
-		if err = addFileToRootFSTar(tw, payload.path, path.Join(packageRootDir, payload.file), mode); err != nil {
-			return err
-		}
-	}
-	return nil
+	err = addFileToRootFSTar(tw, payload.path, packageimage.Root+payload.file, mode)
+	return errors.Join(err, tw.Close(), file.Close())
 }
 
 func addFileToRootFSTar(tw *tar.Writer, src, name string, mode int64) error {
@@ -473,7 +432,7 @@ func existingPackageIndex(ref name.Reference, options ...remote.Option) (v1.Imag
 		if err != nil {
 			return nil, fmt.Errorf("decode existing package image: %w", err)
 		}
-		manifest, err := deliveryManifestFromImage(image)
+		manifest, err := packageimage.Read(image)
 		if err != nil {
 			return nil, fmt.Errorf("read existing package manifest: %w", err)
 		}
@@ -576,50 +535,6 @@ func waitPackageWriteRetry(ctx context.Context, attempt int) error {
 		return ctx.Err()
 	case <-timer.C:
 		return nil
-	}
-}
-
-func deliveryManifestFromImage(img v1.Image) (deliveryapis.PackageManifest, error) {
-	layers, err := img.Layers()
-	if err != nil {
-		return deliveryapis.PackageManifest{}, err
-	}
-	for _, layer := range layers {
-		reader, err := layer.Uncompressed()
-		if err != nil {
-			return deliveryapis.PackageManifest{}, err
-		}
-		manifest, err := readPackageManifestFromRootFS(reader)
-		reader.Close()
-		if err == nil {
-			return manifest, nil
-		}
-		if !os.IsNotExist(err) {
-			return deliveryapis.PackageManifest{}, err
-		}
-	}
-	return deliveryapis.PackageManifest{}, fmt.Errorf("%s not found in package image", path.Join(packageRootDir, packageManifestFile))
-}
-
-func readPackageManifestFromRootFS(reader io.Reader) (deliveryapis.PackageManifest, error) {
-	tr := tar.NewReader(reader)
-	manifestPath := path.Join(packageRootDir, packageManifestFile)
-	for {
-		header, err := tr.Next()
-		if err == io.EOF {
-			return deliveryapis.PackageManifest{}, os.ErrNotExist
-		}
-		if err != nil {
-			return deliveryapis.PackageManifest{}, err
-		}
-		if header.Typeflag != tar.TypeReg || path.Clean(header.Name) != manifestPath {
-			continue
-		}
-		var manifest deliveryapis.PackageManifest
-		if err = json.NewDecoder(tr).Decode(&manifest); err != nil {
-			return deliveryapis.PackageManifest{}, err
-		}
-		return manifest, nil
 	}
 }
 

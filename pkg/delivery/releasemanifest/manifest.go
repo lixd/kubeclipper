@@ -28,6 +28,8 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 )
 
 const (
@@ -256,6 +258,9 @@ func (a *Artifact) validate(index int, packageRegistry, imageRegistry string) er
 		return fmt.Errorf("artifact[%d] runtime-image must declare exactly one platform", index)
 	}
 	if a.Type == ArtifactTypePackage {
+		if apis.IsLegacyPackageReference(a.Source) || apis.IsLegacyPackageReference(a.Target) {
+			return fmt.Errorf("artifact[%d] legacy package repository: regenerate the release with v2 packages", index)
+		}
 		if len(a.Platforms) == 0 {
 			return fmt.Errorf("artifact[%d] package-image platforms are required", index)
 		}

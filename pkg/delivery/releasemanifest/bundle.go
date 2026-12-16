@@ -32,6 +32,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"sigs.k8s.io/yaml"
+
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 )
 
 const (
@@ -253,10 +255,22 @@ type Bundle struct {
 }
 
 func OpenBundle(ctx context.Context, archive string) (*Bundle, error) {
-	return OpenBundleWithLock(ctx, archive, "")
+	return openBundle(ctx, archive, "")
 }
 
-func OpenBundleWithLock(ctx context.Context, archive, lockPath string) (_ *Bundle, err error) {
+func OpenBundleWithLock(ctx context.Context, archive, lockPath string) (*Bundle, error) {
+	b, err := openBundle(ctx, archive, lockPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(b.lockData) != 0 && lockPath == "" {
+		_ = b.Close()
+		return nil, fmt.Errorf("locked offline bundle requires an independent --release-lock")
+	}
+	return b, nil
+}
+
+func openBundle(ctx context.Context, archive, lockPath string) (_ *Bundle, err error) {
 	dir, err := os.MkdirTemp("", "kc-bundle-")
 	if err != nil {
 		return nil, err
@@ -297,10 +311,11 @@ func OpenBundleWithLock(ctx context.Context, archive, lockPath string) (_ *Bundl
 		if bundle.Manifest == nil {
 			return nil, fmt.Errorf("locked bundle missing release manifest")
 		}
-		if readErr == nil {
-			if err = bundle.Manifest.BindLock(lock); err != nil {
-				return nil, err
-			}
+		if readErr != nil {
+			return nil, fmt.Errorf("locked bundle missing %s", LockFile)
+		}
+		if err = bundle.Manifest.BindLock(lock); err != nil {
+			return nil, err
 		}
 		if err = bundle.Manifest.LoadLock(ctx, lockPath, Downloader{}, false); err != nil {
 			return nil, err
@@ -314,7 +329,7 @@ func OpenBundleWithLock(ctx context.Context, archive, lockPath string) (_ *Bundl
 		if indexErr != nil {
 			return nil, indexErr
 		}
-		small := len(roots.Manifests) == 1 && strings.HasPrefix(roots.Manifests[0].Annotations[bundleRefName], "package-bootstrap-registry:")
+		small := len(roots.Manifests) == 1 && isRegistryTarget(roots.Manifests[0].Annotations[bundleRefName])
 		if !small && len(roots.Manifests) != len(bundle.Manifest.lock.Artifacts) {
 			return nil, fmt.Errorf("release lock and bundle target count differ")
 		}
@@ -395,6 +410,11 @@ func (b *Bundle) source(ref string) (*artifactSource, error) {
 	return nil, fmt.Errorf("bundle is missing %s", ref)
 }
 
+func isRegistryTarget(target string) bool {
+	repository, tag, ok := strings.Cut(target, ":")
+	return ok && tag != "" && repository == apis.PackageRepository(bootstrapKind, "registry")
+}
+
 func (b *Bundle) RegistryImage(arch string) (v1.Image, error) {
 	index, err := b.path.ImageIndex()
 	if err != nil {
@@ -407,7 +427,7 @@ func (b *Bundle) RegistryImage(arch string) (v1.Image, error) {
 	ref := ""
 	for i := range roots.Manifests {
 		root := &roots.Manifests[i]
-		if strings.HasPrefix(root.Annotations[bundleRefName], "package-bootstrap-registry:") {
+		if isRegistryTarget(root.Annotations[bundleRefName]) {
 			if ref != "" {
 				return nil, fmt.Errorf("registry bundle contains multiple Registry packages")
 			}
@@ -415,7 +435,7 @@ func (b *Bundle) RegistryImage(arch string) (v1.Image, error) {
 		}
 	}
 	if ref == "" {
-		return nil, fmt.Errorf("bundle is missing package-bootstrap-registry")
+		return nil, fmt.Errorf("bundle is missing bootstrap/registry package")
 	}
 	source, err := b.source(ref)
 	if err != nil {

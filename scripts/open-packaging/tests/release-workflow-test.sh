@@ -88,7 +88,7 @@ build = next(step["run"] for step in steps if step.get("name") == "Build kcctl")
 assert "source.GlobalPackageRegistry=$REGISTRY_PREFIX" in build
 assert "cp " not in build
 assert any(step.get("name") == "Verify embedded export inventory" for step in steps)
-for name in ("Import release from ghcr into local registry", "Verify idempotent re-import"):
+for name in ("Sync release from ghcr into local registry", "Verify idempotent re-sync"):
     command = next(step["run"] for step in steps if step.get("name") == name)
     assert "--arch all" in command
 
@@ -305,6 +305,57 @@ cn_registry = workflow["env"]["CN_PACKAGE_REGISTRY"]
 assert f'CNPackageRegistry = "{cn_registry}"' in (root / "pkg/delivery/source/source.go").read_text()
 cn_import = next(step["run"] for step in cn["steps"] if step.get("name") == "Import and verify domestic registry")
 # Recording clients exercise workflow wiring and failure propagation without a registry.
+probe = next(step["run"] for step in cn["steps"] if step.get("name", "").startswith("Probe ACR"))
+commands = [step.get("run") for step in cn["steps"]]
+assert commands.index(probe) < commands.index(cn_import)
+with tempfile.TemporaryDirectory() as tmp:
+    dest = Path(tmp)
+    (dest / "cn-manifest").mkdir()
+    digest = "sha256:" + "a" * 64
+    entry = dict(target="package-v2-bootstrap-kubeclipper:v9.8.7", type="package-image", rootDigest=digest,
+                 platforms=[{"platform": "linux/" + a} for a in ("amd64", "arm64")])
+    (dest / "cn-manifest/release-lock.yaml").write_text(yaml.safe_dump({"artifacts": [entry]}))
+    for name in ("crane", "docker"):
+        tool = dest / name
+        tool.write_text('''#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+cmd, *args = sys.argv[1:]
+config = pathlib.Path(os.environ["DOCKER_CONFIG"])
+if cmd in ("auth", "copy"):
+    assert config.name == "writer"
+else:
+    assert config.name != "writer"
+if cmd == "auth":
+    assert sys.stdin.read()
+elif cmd == "copy":
+    assert args == ["--no-clobber", "ghcr.io/fixture/kubeclipper/qualification-rev/package-v2-bootstrap-kubeclipper@" + os.environ["ROOT_DIGEST"], os.environ["PROBE_REF"]]
+elif cmd == "digest":
+    assert args == [os.environ["PROBE_REF"]]
+    print(os.environ["ACTUAL_ROOT"])
+elif cmd in ("pull", "create"):
+    assert args[2] == os.environ["PROBE_REF"]
+    print(args[1].split("/")[1])
+elif cmd == "cp":
+    arch = args[0].split(":")[0]
+    pathlib.Path(args[1]).write_text("wrong" if arch == os.environ["BAD_AGENT"] else arch)
+elif cmd == "config":
+    assert args[2] == os.environ["PROBE_REF"].rsplit(":", 1)[0] + "@" + os.environ["ROOT_DIGEST"]
+    content = {"name": "kubeclipper-agent", "digest": "sha256:" + hashlib.sha256(args[1].split("/")[1].encode()).hexdigest()}
+    print(json.dumps({"config": {"Labels": {"io.kubeclipper.package.manifest": json.dumps({"contents": [content]})}}}))
+else:
+    assert cmd == "rm"
+''')
+        tool.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", RUNNER_TEMP=tmp,
+               GITHUB_ACTOR="fixture", GITHUB_TOKEN="fixture", GITHUB_SHA="rev", GITHUB_REF_NAME="v9.8.7",
+               GITHUB_REPOSITORY="fixture/kubeclipper", GITHUB_RUN_ID="11", GITHUB_RUN_ATTEMPT="2",
+               ACR_USERNAME="fixture", ACR_PASSWORD="fixture", CN_PACKAGE_REGISTRY=cn_registry,
+               ROOT_DIGEST=digest, PROBE_REF=cn_registry + "/qualification-kubeclipper:11-2")
+    for actual, bad_agent in ((digest, ""), ("wrong", ""), (digest, "amd64"), (digest, "arm64")):
+        result = subprocess.run(["bash", "-eu", "-c", probe], cwd=tmp, capture_output=True,
+                                env=dict(env, ACTUAL_ROOT=actual, BAD_AGENT=bad_agent))
+        assert (result.returncode == 0) == (actual == digest and not bad_agent), result.stderr
+
 with tempfile.TemporaryDirectory() as tmp:
     dest = Path(tmp)
     (dest / "cn-cli").mkdir()
@@ -314,7 +365,7 @@ with tempfile.TemporaryDirectory() as tmp:
     client.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, stat, sys
 args = sys.argv[1:]
-assert args[:2] == ["registry", "import"]
+assert args[:2] == ["registry", "sync"]
 assert args[args.index("--arch") + 1] == "all"
 assert os.environ["KCZONE"] == "global"
 password = pathlib.Path(args[args.index("--target-password-file") + 1])
@@ -464,7 +515,7 @@ set -eu
 printf '%s\\n' "$*" >> "$CLI_LOG"
 case "$*" in
   'version -o json') printf 'kcctl version:\\n{"gitVersion":"%s"}\\n' "${REPORTED_VERSION:-v9.8.7}" ;;
-  'registry import --target verification.invalid/kubeclipper --dry-run') ;;
+  'registry sync --target verification.invalid/kubeclipper --release-lock release-lock-v9.8.7.yaml --dry-run') ;;
   *) exit 1 ;;
 esac
 '''
@@ -519,7 +570,7 @@ esac
             assert (root_upload in (dest / "uploads").read_text().splitlines()) == (not failure)
             if not failure:
                 assert (dest / "cli-log").read_text().splitlines() == [
-                    "version -o json", "registry import --target verification.invalid/kubeclipper --dry-run"] * 2
+                    "version -o json", "registry sync --target verification.invalid/kubeclipper --release-lock release-lock-v9.8.7.yaml --dry-run"] * 2
             assert not list(dest.glob("oss-check.*")), "download workspace must be cleaned on success and failure"
     finally:
         server.shutdown()
