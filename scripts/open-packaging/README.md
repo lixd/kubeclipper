@@ -303,7 +303,8 @@ index and provenance. Each shared package contains Linux amd64 and arm64.
 New packages are published exclusively to the requested target prefix,
 including the isolated prefix used for qualification.
 Resource builders continue preparing runtime image lists when a package is
-reused. Package content updates require a new component package version.
+reused. Component copies update stale destination tags and verify the digest.
+Use a new version when earlier releases still depend on the old content.
 
 Build and publish the four standard OCI package images independently. Each
 script prepares its own inputs from source or public release assets, then pushes
@@ -496,7 +497,8 @@ kcctl registry sync \
 
 The command reads the selected release manifest and verifies source digests
 and package `sourceRevision`. Matching tags are skipped after checking the
-referenced content exists. Conflicting tags are not overwritten.
+referenced content exists. Changed destination tags are updated and their
+digests are checked after copying. Earlier locks may no longer match those tags.
 
 ## Offline release export and import
 
@@ -588,8 +590,8 @@ package using `--package-registry` (the official Registry by default).
 Local archives must contain all referenced blobs. Missing or corrupt content
 fails without falling back to any online source. Offline import shares online
 sync's target authentication, digest verification, identical-content skip and
-conflicting-tag rejection. Use `--arch all` (the default) to preserve complete
-multi-platform indexes. The Registry-only archive is not an import source.
+tag replacement behavior. A single-platform update can replace an existing
+index with a single image. Use `--arch all` (the default) for complete indexes. The Registry-only archive is not an import source.
 The obsolete `registry push` command and loose-binary/Docker-archive bootstrap
 source flags have been removed.
 
@@ -655,8 +657,8 @@ kcctl deploy \
 ```
 
 For `kcctl registry sync` and `import`, grant a project-scoped writer robot only repository
-Pull and Push. Pull is needed for the pre-copy digest/conflict check; Push is
-needed to upload missing manifests and blobs. Use a different project-scoped
+Pull and Push. Pull is needed to check the digest before and after each copy.
+Push is needed to update tags and upload missing manifests and blobs. Use a different project-scoped
 runtime robot with repository Pull only for `kcctl deploy`, `kcctl join`,
 inventory refresh, and server/agent artifact fetches. Neither robot needs
 Delete, project administration, scanner, replication, or system administration

@@ -145,7 +145,7 @@ func TestEtcdReleaseReusesOriginalMultiArchPackage(t *testing.T) { //nolint:gocy
 		}
 	}
 
-	// A conflicting target remains untouched.
+	// A stale candidate tag is updated to the verified canonical index.
 	conflict := host + "/conflict/package-v2-bootstrap-etcd:3.5.21"
 	if copyErr := crane.Copy(canonical, conflict); copyErr != nil {
 		t.Fatal(copyErr)
@@ -159,13 +159,12 @@ func TestEtcdReleaseReusesOriginalMultiArchPackage(t *testing.T) { //nolint:gocy
 		t.Fatal(writeErr)
 	}
 	output, conflictErr := run(canonicalPrefix, host+"/conflict", strings.Repeat("b", 40))
-	if conflictErr == nil || !strings.Contains(string(output), "versioned package tag conflict") {
-		t.Fatalf("conflicting target error = %v\n%s", conflictErr, output)
+	if conflictErr != nil {
+		t.Fatalf("updating stale target: %v\n%s", conflictErr, output)
 	}
 	got, readErr := crane.Digest(conflict)
-	otherDigest, otherDigestErr := other.Digest()
-	if readErr != nil || otherDigestErr != nil || got != otherDigest.String() {
-		t.Fatalf("conflicting target was modified: %s, %v, %v", got, readErr, otherDigestErr)
+	if readErr != nil || got != want.String() {
+		t.Fatalf("updated target digest = %s, want %s, err=%v", got, want, readErr)
 	}
 
 	// Authorization errors must never trigger rebuilding or publication.
@@ -468,4 +467,20 @@ crane publish-fixture "$KC_RELEASE_FIXTURE_SOURCE:$arch" "$registry/package-v2-$
 	require.NoError(t, metadataErr)
 	require.Contains(t, string(metadata), "\tamd64\t")
 	require.Contains(t, string(metadata), "\tarm64\t")
+
+	// A new revision may publish to the same test prefix without reusing stale platforms.
+	next := strings.Repeat("c", 40)
+	expected = empty.Index
+	for _, arch := range []string{"amd64", "arm64"} {
+		image := testVersionedReleaseImage(t, "k8s", "k8s", "v1.37.0", arch, next)
+		require.NoError(t, crane.Push(image, source+":"+arch))
+		expected = buildPackageIndex(expected, image, arch)
+	}
+	output, err := run(canonical, target, next)
+	require.NoError(t, err, "%s", output)
+	want, err = expected.Digest()
+	require.NoError(t, err)
+	actual, err = crane.Digest(target + "/package-v2-k8s:v1.37.0")
+	require.NoError(t, err)
+	require.Equal(t, want.String(), actual)
 }

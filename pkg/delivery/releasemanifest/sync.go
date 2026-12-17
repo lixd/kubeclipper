@@ -249,12 +249,14 @@ func (t *syncTarget) run(ctx context.Context, m *Manifest, options *SyncOptions,
 	if err != nil {
 		return fmt.Errorf("inspect target %s: %w", t.destination, err)
 	}
-	if exists {
-		if actual != t.expected {
-			if err := t.checkPlatform(m, options.Arch, actual); err != nil {
-				return err
-			}
+	matches := exists && actual == t.expected
+	if exists && !matches && options.Arch != ArchAll && len(t.group.Artifacts[0].Platforms) != 0 {
+		matches, err = t.matchesPlatform(m, options.Arch, actual)
+		if err != nil {
+			return err
 		}
+	}
+	if matches {
 		if err := t.checkExisting(ctx, actual, options.Arch); err != nil {
 			return fmt.Errorf("incomplete target %s: %w", t.destination, err)
 		}
@@ -309,33 +311,24 @@ func (t *syncTarget) checkExisting(ctx context.Context, actual, arch string) err
 	return nil
 }
 
-func (t *syncTarget) checkPlatform(m *Manifest, arch, actual string) error {
-	if arch == ArchAll || len(t.group.Artifacts[0].Platforms) == 0 {
-		return tagConflict(t.destination, arch, t.expected, actual)
+// Preserve a complete index when it already satisfies a single-platform request.
+// A locked mirror must match either the approved root or the selected image.
+func (t *syncTarget) matchesPlatform(m *Manifest, arch, actual string) (bool, error) {
+	if entry := m.locked(t.group.Target); entry != nil {
+		return actual == entry.RootDigest, nil
 	}
 	root, err := byDigest(t.destination, actual, t.opts)
 	if err != nil {
-		return fmt.Errorf("inspect target %s@%s: %w", t.destination, actual, err)
+		return false, fmt.Errorf("inspect target %s@%s: %w", t.destination, actual, err)
 	}
-	if err = m.locked(t.group.Target).verify(root, arch); err != nil {
-		return fmt.Errorf("target tag conflict: %w", err)
-	}
-	platform := "linux/" + arch
 	if root.index == nil {
-		return tagConflict(t.destination, platform, t.expected, actual)
+		return false, nil
 	}
-	child, err := platformDescriptor(root.index, platform)
-	if err != nil {
-		return fmt.Errorf("%w: %w", tagConflict(t.destination, platform, t.expected, actual), err)
+	child, err := platformDescriptor(root.index, "linux/"+arch)
+	if errors.Is(err, errMissingPlatform) || errors.Is(err, errDuplicatePlatform) {
+		return false, nil
 	}
-	if child.Digest.String() != t.expected {
-		return tagConflict(t.destination, platform, t.expected, child.Digest.String())
-	}
-	return nil
-}
-
-func tagConflict(ref, platform, expected, actual string) error {
-	return fmt.Errorf("target tag conflict: %s platform=%s expected=%s actual=%s; use a new registry prefix or import all into an empty target", ref, platform, expected, actual)
+	return child.Digest.String() == t.expected, err
 }
 
 func byDigest(ref, digest string, opts []crane.Option) (*artifactSource, error) {

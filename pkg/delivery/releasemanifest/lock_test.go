@@ -94,7 +94,7 @@ func TestLockedRelease(t *testing.T) {
 	}
 }
 
-func publishCompressionFixture(t *testing.T, cfg *registry.Config) *Manifest {
+func publishCompressionFixture(t *testing.T, cfg *registry.Config, revision string) *Manifest {
 	t.Helper()
 	const version = "v2.0.13"
 	m := &Manifest{APIVersion: APIVersion, Kind: Kind, Metadata: Metadata{Name: "test", Version: version, LockRequired: true},
@@ -110,18 +110,55 @@ func publishCompressionFixture(t *testing.T, cfg *registry.Config) *Manifest {
 			require.NoError(t, os.MkdirAll(path, 0700))
 			require.NoError(t, os.WriteFile(filepath.Join(path, name), []byte(name+"-"+arch), 0600))
 			req := publisher.PublishRequest{PackagePath: damagedBundleArchive(t, dir), Kind: "bootstrap", Name: name,
-				Version: version, Arch: arch, Registry: cfg.Registry, RegistryConfig: cfg, SourceRevision: "fixture"}
+				Version: version, Arch: arch, Registry: cfg.Registry, RegistryConfig: cfg, SourceRevision: revision}
 			_, err := pub.Publish(req)
 			require.NoError(t, err)
-			if name == "kubeclipper" {
-				req.SourceRevision = "different"
-				_, err = pub.Publish(req)
-				require.Error(t, err)
-				require.Contains(t, err.Error(), "package tag conflict")
-			}
+
 		}
 	}
 	return m
+}
+
+func TestLockedSyncReplacesSameVersion(t *testing.T) {
+	server := httptest.NewServer(quietRegistry())
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	src := &registry.Config{Registry: host + "/source", Scheme: "http"}
+	dst := &registry.Config{Registry: host + "/mirror", Scheme: "http"}
+	opts, err := src.CraneOptions(t.Context())
+	require.NoError(t, err)
+	syncOpts := &SyncOptions{Registry: dst.Registry, Config: dst, Arch: ArchAll, SourceOptions: opts}
+	verifyOpts := VerifyOptions{Config: dst, Arch: ArchAll, Deep: true}
+	var previous *Manifest
+	for _, revision := range []string{"first", "second"} {
+		m := publishCompressionFixture(t, src, revision)
+		if previous != nil {
+			// A moved source tag must still fail validation against the old lock.
+			result, err := Sync(t.Context(), previous, syncOpts)
+			require.Error(t, err)
+			require.Zero(t, result.Copied)
+		}
+		lock, err := m.Qualify(opts)
+		require.NoError(t, err)
+		data, err := yaml.Marshal(lock)
+		require.NoError(t, err)
+		require.NoError(t, m.BindLock(data))
+		result, err := Sync(t.Context(), m, syncOpts)
+		require.NoError(t, err)
+		require.Equal(t, SyncResult{Copied: 2}, result)
+		report, err := Verify(t.Context(), m, verifyOpts)
+		require.NoError(t, err)
+		require.True(t, report.OK(), "%+v", report.Items)
+		result, err = Sync(t.Context(), m, syncOpts)
+		require.NoError(t, err)
+		require.Equal(t, SyncResult{Skipped: 2}, result)
+		if previous != nil {
+			report, err = Verify(t.Context(), previous, verifyOpts)
+			require.NoError(t, err)
+			require.False(t, report.OK())
+		}
+		previous = m
+	}
 }
 
 func TestLockedPackageCompression(t *testing.T) {
@@ -132,7 +169,7 @@ func TestLockedPackageCompression(t *testing.T) {
 	defer src.Close()
 	host := strings.TrimPrefix(src.URL, "http://")
 	cfg := &registry.Config{Registry: host, Scheme: "http"}
-	m := publishCompressionFixture(t, cfg)
+	m := publishCompressionFixture(t, cfg, "fixture")
 	opts, err := cfg.CraneOptions(t.Context())
 	require.NoError(t, err)
 	lock, err := m.Qualify(opts)

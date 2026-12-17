@@ -30,7 +30,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -79,13 +78,6 @@ const (
 	// source revision nothing can prove which commit the binaries were built
 	// from, so publishing one without it fails closed.
 	kindBootstrap = "bootstrap"
-)
-
-var (
-	stableArtifactVersionPattern = regexp.MustCompile(
-		`^v?[0-9]+(?:\.[0-9]+){0,2}` +
-			`(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?$`,
-	)
 )
 
 func NewOCIArtifactPublisher() *OCIArtifactPublisher {
@@ -344,7 +336,6 @@ func pushPackageIndex(ctx context.Context, target string, img v1.Image, arch str
 	defer unlock()
 
 	platform := v1.Platform{OS: "linux", Architecture: arch}
-	immutable := isStableArtifactVersion(ref.Identifier())
 	var verificationErr error
 	for attempt := range packageWriteAttempts {
 		index, readErr := existingPackageIndex(ref, opts.Remote...)
@@ -358,10 +349,6 @@ func pushPackageIndex(ctx context.Context, target string, img v1.Image, arch str
 		if found && existingDigest == digest {
 			return nil
 		}
-		if found && immutable {
-			return fmt.Errorf("package tag conflict: %s platform %s already points to %s, refusing %s", ref.Name(), platform, existingDigest, digest)
-		}
-
 		next := buildPackageIndex(index, img, arch)
 		if writeErr := remote.WriteIndex(ref, next, opts.Remote...); writeErr != nil {
 			return fmt.Errorf("write package index %s: %w", ref.Name(), writeErr)
@@ -521,10 +508,6 @@ func packageDescriptorKey(descriptor *v1.Descriptor) string {
 		}, "/")
 	}
 	return fmt.Sprintf("%s|%s|%s", platform, descriptor.MediaType, descriptor.Digest)
-}
-
-func isStableArtifactVersion(version string) bool {
-	return stableArtifactVersionPattern.MatchString(strings.TrimSpace(version))
 }
 
 func waitPackageWriteRetry(ctx context.Context, attempt int) error {

@@ -149,7 +149,7 @@ jobs:
             trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
             printf '%s' "$GITHUB_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
             printf '%s' "$ACR_PASSWORD" | crane auth login "$ACR_REGISTRY" -u "$ACR_USERNAME" --password-stdin
-            crane copy --no-clobber "$source@$root" "$ref"
+            crane copy "$source@$root" "$ref"
           )
           [[ "$(crane digest "$ref")" == "$root" ]]
           for arch in amd64 arm64; do

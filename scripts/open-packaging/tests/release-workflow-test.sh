@@ -37,7 +37,7 @@ assert all("always()" not in str(job.get("if", "")) for job in jobs.values())
 assert workflow["concurrency"] == {"group": "stable-release", "cancel-in-progress": False}
 assert workflow["permissions"]["packages"] == "read"
 assert all(job.get("permissions", {}).get("packages") != "write" for job in jobs.values())
-assert "publish" not in jobs, "stable release must not republish immutable package tags"
+assert "publish" not in jobs, "stable release must reuse the verified candidate"
 
 gate = jobs["release-gate"]
 assert gate["outputs"]["qualification_run_id"] == "${{ steps.qualification.outputs.run_id }}"
@@ -393,7 +393,7 @@ else:
 if cmd == "auth":
     assert sys.stdin.read()
 elif cmd == "copy":
-    assert args == ["--no-clobber", "ghcr.io/fixture/kubeclipper/qualification-rev/package-v2-bootstrap-kubeclipper@" + os.environ["ROOT_DIGEST"], os.environ["PROBE_REF"]]
+    assert args == ["ghcr.io/fixture/kubeclipper/qualification-rev/package-v2-bootstrap-kubeclipper@" + os.environ["ROOT_DIGEST"], os.environ["PROBE_REF"]]
 elif cmd == "digest":
     assert args == [os.environ["PROBE_REF"]]
     print(os.environ["ACTUAL_ROOT"])

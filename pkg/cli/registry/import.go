@@ -37,10 +37,10 @@ import (
 )
 
 const syncLongDescription = `
- Copy release artifacts between registries, verifying digests and rejecting
- observed tag conflicts. Use immutable tags or a single writer per destination
- to prevent concurrent overwrites. The default source is the embedded
- release inventory. Use --manifest to select another online release.
+ Copy release artifacts between registries. Skip matching tags and update
+ changed tags, verifying each write. Use one writer per destination.
+ The default source is the embedded release inventory. Use --manifest to
+ select another online release.
 
  This is the supported way to mirror official KubeClipper releases into an
  internal registry for use with 'kcctl deploy --package-registry'.`
@@ -80,7 +80,7 @@ type ImportOptions struct {
 func NewCmdRegistryImport(o *RegistryOptions) *cobra.Command {
 	cmd, opts := newTransferCommand(o, "import")
 	cmd.Use = "import --bundle <release.tar.gz> --target <registry> [flags]"
-	cmd.Short = "import an offline release bundle into a registry; use registry sync for online sources"
+	cmd.Short = "import an offline release bundle into a registry, updating changed tags; use registry sync for online sources"
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
 		return fmt.Errorf("%w; use kcctl registry sync for online sources", err)
 	})
@@ -121,6 +121,7 @@ func newTransferCommand(o *RegistryOptions, operation string) (*cobra.Command, *
 	}
 
 	opts.addMirrorFlags(cmd)
+	cmd.Flags().Lookup("arch").Usage += ". A single-architecture update replaces a nonmatching tag with one image"
 	cmd.Flags().IntVar(&opts.Jobs, "jobs", 1, "maximum concurrent copy targets (not HTTP requests)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "print the copy plan without contacting registries")
 	return cmd, opts

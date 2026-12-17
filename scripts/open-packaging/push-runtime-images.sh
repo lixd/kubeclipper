@@ -165,9 +165,6 @@ trap 'rm -f "$seen_targets" "$digest_error"' EXIT
         published=$((published + 1))
         continue
       fi
-      if [[ -n "$target_digest" ]]; then
-        die "runtime image tag conflict: $target already points to $target_digest, refusing $source_digest"
-      fi
       echo "==> ${cmd[*]}"
       ok=false
       for ((attempt = 1; attempt <= copy_retries; attempt++)); do
@@ -181,6 +178,8 @@ trap 'rm -f "$seen_targets" "$digest_error"' EXIT
         fi
       done
       [[ "$ok" == true ]] || die "copy image failed after $copy_retries attempts: $source"
+      actual="$(image_digest "$target")" || die "cannot verify target image: $target"
+      [[ "$actual" == "$source_digest" ]] || die "target digest mismatch after copy: $target expected=$source_digest actual=$actual"
     fi
     published=$((published + 1))
   done

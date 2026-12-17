@@ -54,21 +54,6 @@ func TestRepositoryRef(t *testing.T) {
 	}
 }
 
-func TestIsStableArtifactVersion(t *testing.T) {
-	tests := map[string]bool{
-		"v2.0.0":      true,
-		"2.2.4":       true,
-		"v1":          true,
-		"latest":      false,
-		"release-2.0": false,
-	}
-	for version, want := range tests {
-		if got := isStableArtifactVersion(version); got != want {
-			t.Errorf("isStableArtifactVersion(%q) = %t, want %t", version, got, want)
-		}
-	}
-}
-
 func TestWritePackageManifest(t *testing.T) {
 	manifest := packageManifest(PublishRequest{
 		Kind:           "cri",
@@ -170,7 +155,7 @@ func TestExistingPackageIndexTreatsOnlyNotFoundAsEmpty(t *testing.T) {
 	})
 }
 
-func TestPushPackageIndexStableTagIsIdempotentAndRejectsConflict(t *testing.T) {
+func TestPushPackageIndexSkipsIdenticalAndUpdatesChangedPlatform(t *testing.T) {
 	var manifestWrites atomic.Int64
 	registryHandler := containerregistry.New()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,32 +169,26 @@ func TestPushPackageIndexStableTagIsIdempotentAndRejectsConflict(t *testing.T) {
 	config := &deliveryregistry.Config{Registry: registry, Scheme: deliveryregistry.SchemeHTTP}
 	target := registry + "/package-v2-containerd:2.2.4"
 	firstImage := testPackageImage(t, "first")
-	firstDigest, err := firstImage.Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err = pushPackageIndex(t.Context(), target, firstImage, "amd64", config); err != nil {
+	if err := pushPackageIndex(t.Context(), target, firstImage, "amd64", config); err != nil {
 		t.Fatalf("first pushPackageIndex() error = %v", err)
 	}
 	writesAfterFirstPush := manifestWrites.Load()
 	if writesAfterFirstPush == 0 {
 		t.Fatal("first package push did not write a manifest")
 	}
-	if err = pushPackageIndex(t.Context(), target, firstImage, "amd64", config); err != nil {
+	if err := pushPackageIndex(t.Context(), target, firstImage, "amd64", config); err != nil {
 		t.Fatalf("idempotent pushPackageIndex() error = %v", err)
 	}
 	if got := manifestWrites.Load(); got != writesAfterFirstPush {
 		t.Fatalf("idempotent push wrote manifests: got %d writes, want %d", got, writesAfterFirstPush)
 	}
 
-	conflictingImage := testPackageImage(t, "conflict")
-	err = pushPackageIndex(t.Context(), target, conflictingImage, "amd64", config)
-	if err == nil || !strings.Contains(err.Error(), "package tag conflict") {
-		t.Fatalf("conflicting pushPackageIndex() error = %v", err)
+	if err := pushPackageIndex(t.Context(), target, firstImage, "arm64", config); err != nil {
+		t.Fatal(err)
 	}
-	if got := manifestWrites.Load(); got != writesAfterFirstPush {
-		t.Fatalf("conflicting push wrote manifests: got %d writes, want %d", got, writesAfterFirstPush)
+	updated := testPackageImage(t, "updated")
+	if err := pushPackageIndex(t.Context(), target, updated, "amd64", config); err != nil {
+		t.Fatal(err)
 	}
 
 	ref, options := testRemoteReference(t, target, config)
@@ -217,12 +196,15 @@ func TestPushPackageIndexStableTagIsIdempotentAndRejectsConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("existingPackageIndex() error = %v", err)
 	}
-	actualDigest, found, err := packagePlatformDigest(index, "linux", "amd64")
-	if err != nil {
-		t.Fatalf("packagePlatformDigest() error = %v", err)
-	}
-	if !found || actualDigest != firstDigest {
-		t.Fatalf("published amd64 digest = %s, found=%t, want %s", actualDigest, found, firstDigest)
+	for arch, image := range map[string]v1.Image{"amd64": updated, "arm64": firstImage} {
+		want, err := image.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, found, err := packagePlatformDigest(index, "linux", arch)
+		if err != nil || !found || got != want {
+			t.Fatalf("published %s digest = %s, want %s, err=%v", arch, got, want, err)
+		}
 	}
 }
 
@@ -481,7 +463,7 @@ func TestHelmChartImageUsesHelmOCIMediaTypes(t *testing.T) {
 	}
 }
 
-func TestPublishHelmChartStableTagIsIdempotentAndRejectsConflict(t *testing.T) {
+func TestPublishHelmChartSkipsIdenticalAndUpdatesChangedTag(t *testing.T) {
 	var manifestWrites atomic.Int64
 	registryHandler := containerregistry.New()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -532,11 +514,12 @@ func TestPublishHelmChartStableTagIsIdempotentAndRejectsConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	request.ChartPath = conflictingChart
-	if _, err = PublishHelmChart(request); err == nil || !strings.Contains(err.Error(), "helm chart tag conflict") {
-		t.Fatalf("conflicting PublishHelmChart() error = %v", err)
+	updated, err := PublishHelmChart(request)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := manifestWrites.Load(); got != writesAfterFirstPush {
-		t.Fatalf("conflicting chart push wrote manifests: got %d writes, want %d", got, writesAfterFirstPush)
+	if updated.Digest == first.Digest {
+		t.Fatal("changed chart retained the original digest")
 	}
 
 	craneOptions, err := config.CraneOptions(t.Context())
@@ -547,8 +530,8 @@ func TestPublishHelmChartStableTagIsIdempotentAndRejectsConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read published chart digest: %v", err)
 	}
-	if actual != first.Digest {
-		t.Fatalf("published chart digest = %s, want %s", actual, first.Digest)
+	if actual != updated.Digest {
+		t.Fatalf("published chart digest = %s, want %s", actual, updated.Digest)
 	}
 }
 

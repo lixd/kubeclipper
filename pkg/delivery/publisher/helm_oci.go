@@ -109,7 +109,7 @@ func PublishHelmChart(req HelmChartPublishRequest) (*HelmChartPublishResult, err
 		return nil, err
 	}
 	if pushErr := publishHelmChartImage(
-		context.Background(), ref, img, digest, isStableArtifactVersion(metadata.Version), craneOpts...,
+		context.Background(), ref, img, digest, craneOpts...,
 	); pushErr != nil {
 		return nil, pushErr
 	}
@@ -131,7 +131,6 @@ func publishHelmChartImage(
 	reference string,
 	img v1.Image,
 	digest v1.Hash,
-	immutable bool,
 	options ...crane.Option,
 ) error {
 	parsedOptions := crane.GetOptions(append(options, crane.WithContext(ctx))...)
@@ -151,9 +150,6 @@ func publishHelmChartImage(
 	}
 	if exists && existing.Digest == digest {
 		return nil
-	}
-	if exists && immutable {
-		return fmt.Errorf("helm chart tag conflict: %s already points to %s, refusing %s", ref.Name(), existing.Digest, digest)
 	}
 	if err = remote.Write(ref, img, parsedOptions.Remote...); err != nil {
 		return fmt.Errorf("write Helm chart %s: %w", ref.Name(), err)

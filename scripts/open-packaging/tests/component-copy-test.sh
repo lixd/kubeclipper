@@ -79,7 +79,7 @@ for mode in transient permanent zstd conflict; do
   status=0
   bash "$ROOT/scripts/open-packaging/publish-component-release.sh" \
     bootstrap-registry canonical target 3.1.1 > "$workdir/$mode.log" 2>&1 || status=$?
-  if [[ "$mode" == transient ]]; then
+  if [[ "$mode" == transient || "$mode" == conflict ]]; then
     [[ "$status" == 0 && -f "$workdir/copied" && "$(cat "$workdir/count")" == 3 ]]
   elif [[ "$mode" == permanent ]]; then
     [[ "$status" != 0 && ! -f "$workdir/copied" && "$(cat "$workdir/count")" == 3 ]]
@@ -91,7 +91,7 @@ for mode in transient permanent zstd conflict; do
   fi
 done
 
-echo "component copy retry, failure and tag conflict checks passed"
+echo "component copy retry, failure and tag replacement checks passed"
 
 # Run the top-level publisher with registry and bootstrap-builder stubs. These
 # contract checks verify write destinations and promotion ordering.

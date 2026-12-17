@@ -197,10 +197,15 @@ func TestSyncMultiArchAuthenticatedTarget(t *testing.T) { //nolint:gocyclo,funle
 	if err = crane.Push(empty.Image, targetRegistry+"/"+conflictArtifact.Target, destinationOptions...); err != nil {
 		t.Fatalf("push conflict image: %v", err)
 	}
-	if _, err = Sync(t.Context(), &conflictManifest, &SyncOptions{
+	result, err := Sync(t.Context(), &conflictManifest, &SyncOptions{
 		Registry: targetRegistry, Arch: "all", Config: config, SourceOptions: sourceOptions,
-	}); err == nil || !strings.Contains(err.Error(), "target tag conflict") {
-		t.Fatalf("Sync() conflict error = %v", err)
+	})
+	if err != nil || result.Copied != 1 {
+		t.Fatalf("Sync() replace result=%+v err=%v", result, err)
+	}
+	got, err := crane.Digest(targetRegistry+"/"+conflictArtifact.Target, destinationOptions...)
+	if err != nil || got != indexDigest.String() {
+		t.Fatalf("updated digest=%s want=%s err=%v", got, indexDigest, err)
 	}
 
 	badConfig := &registryconfig.Config{Registry: targetRegistry, Scheme: registryconfig.SchemeHTTPS, Username: "robot", Password: "wrong", CA: string(ca)}

@@ -373,9 +373,12 @@ func TestBundleMultiArchRoundTrip(t *testing.T) {
 		if err = crane.Push(empty.Image, prefix+"/"+manifest.Artifacts[0].Target, crane.Insecure); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = Sync(t.Context(), bundle.Manifest, opts); err == nil || !strings.Contains(err.Error(), "conflict") {
-			t.Fatalf("tag conflict was not rejected: %v", err)
-		}
+		updated, err := Sync(t.Context(), bundle.Manifest, opts)
+		require.NoError(t, err)
+		require.Equal(t, SyncResult{Copied: 1, Skipped: 2}, updated)
+		again, err := Sync(t.Context(), bundle.Manifest, opts)
+		require.NoError(t, err)
+		require.Equal(t, SyncResult{Skipped: 3}, again)
 	}
 }
 
@@ -543,12 +546,17 @@ func TestSameTagPlatformSync(t *testing.T) {
 		reverse.Arch = ArchAMD64
 		_, err = Sync(t.Context(), m, &reverse)
 		require.NoError(t, err)
-		before = writes.Load()
 		reverse.Arch = ArchAll
-		_, err = Sync(t.Context(), m, &reverse)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "target tag conflict")
-		require.Equal(t, before, writes.Load())
+		full, err := Sync(t.Context(), m, &reverse)
+		require.NoError(t, err)
+		require.Equal(t, SyncResult{Copied: 3}, full)
+		for _, g := range groupArtifacts(m.Artifacts) {
+			root, err := b.source(g.Target)
+			require.NoError(t, err)
+			got, err := crane.Head(single+"/"+g.Target, crane.Insecure)
+			require.NoError(t, err)
+			require.Equal(t, root.Digest, got.Digest)
+		}
 		ref := prefix + "/" + m.Artifacts[0].Target
 		amd := mutate.IndexAddendum{Add: bundleTestImage(t, ArchAMD64), Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: ArchAMD64}}}
 		arm := amd
@@ -556,11 +564,16 @@ func TestSameTagPlatformSync(t *testing.T) {
 		opts.Arch = ArchAMD64
 		for _, bad := range []any{mutate.AppendManifests(empty.Index, amd), mutate.AppendManifests(empty.Index, arm), mutate.AppendManifests(empty.Index, amd, amd)} {
 			require.NoError(t, writeContent(ref, bad, []crane.Option{crane.Insecure}))
-			before = writes.Load()
-			_, err = Sync(t.Context(), m, opts)
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "target tag conflict")
-			require.Equal(t, before, writes.Load())
+			updated, err := Sync(t.Context(), m, opts)
+			require.NoError(t, err)
+			require.Equal(t, SyncResult{Copied: 1, Skipped: 2}, updated)
+			got, err := crane.Head(ref, crane.Insecure)
+			require.NoError(t, err)
+			root, err := b.source(m.Artifacts[0].Target)
+			require.NoError(t, err)
+			child, err := platformDescriptor(root.index, PlatformAMD64)
+			require.NoError(t, err)
+			require.Equal(t, child.Digest, got.Digest)
 		}
 	}
 }

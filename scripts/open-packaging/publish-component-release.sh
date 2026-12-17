@@ -98,6 +98,9 @@ for arch in architectures.split():
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or package.get("sourceRevision") != revision:
         raise SystemExit(f"versioned package {arch} has no full source revision")
     if expected_revision and revision != expected_revision:
+        # Treat an older staged platform like a missing one and rebuild it.
+        if len(architectures.split()) == 1:
+            raise SystemExit(3)
         raise SystemExit(f"candidate package {arch} source revision mismatch")
     revisions.add(revision)
 if len(revisions) != 1:
@@ -108,8 +111,7 @@ PY
 copy_package() {
   local source=$1 destination=$2 expected=$3 existing attempt
   existing="$(digest_if_present "$destination")"
-  if [[ -n "$existing" ]]; then
-    [[ "$existing" == "$expected" ]] || die "versioned package tag conflict: $destination already points to $existing, refusing $expected"
+  if [[ "$existing" == "$expected" ]]; then
     echo "versioned package already matches, skip: $destination"
     return
   fi
@@ -137,7 +139,7 @@ if [[ -n "$digest" ]]; then
   export KC_PUBLISHED_PACKAGE_DIGEST="$digest"
 else
   # Build both architectures under a candidate reference first. Only a verified
-  # complete index is promoted to the requested immutable version tag.
+  # complete index is promoted to the requested version tag.
   if [[ "$build_prefix" == "$canonical_prefix" ]]; then
     build_prefix="$canonical_prefix/qualification-${KC_SOURCE_REVISION:?KC_SOURCE_REVISION is required}"
   fi
@@ -177,7 +179,7 @@ done
 if [[ -z "$digest" ]]; then
   digest="$(crane digest "$build_ref")"
   pinned="${build_ref%:*}@$digest"
-  verify_package "$pinned"
+  verify_package "$pinned" "" "${KC_SOURCE_REVISION:?KC_SOURCE_REVISION is required}"
   copy_package "$pinned" "$target" "$digest"
 else
   copy_package "${canonical%:*}@$digest" "$target" "$digest"

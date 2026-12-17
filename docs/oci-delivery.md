@@ -52,15 +52,16 @@ Conventions that the tooling enforces:
   records schema version 2, identity, platform, file digests and layer mappings.
   External references have no layer. Standard OCI labels carry version,
   source and revision. No custom `artifactType` or ORAS client is required.
-- Publishing is **immutable**: a repository/tag that already exists is never
-  silently overwritten; the publish tool refuses and demands a version bump.
+- Publishers skip identical content and update changed tags, including version
+  tags. Publishing one package platform retains the other platform in the index.
+  A registry that enforces immutable tags can still reject the update.
 - Fixed-version bootstrap dependencies and resource packages are published with
   both Linux architectures under `ghcr.io/<owner>/kubeclipper`. Subsequent KC
   candidates reuse the complete index, including its original digest and
   packaging source revision. Resource builders still prepare runtime image lists
   for release assembly. A first publication verifies both architectures before
-  promoting the shared tag. Package content updates require a new component
-  package version. The KubeClipper bootstrap package follows the KC release.
+  promoting the shared tag. Use a new component version to keep earlier
+  releases reproducible. The KubeClipper bootstrap package follows the KC release.
 - A **release manifest** (`release-manifest.yaml`) lists every artifact by
   `repository:tag` and platform. Every kcctl build embeds the checked-in tag
   inventory. `generate-release-manifest.sh` rebuilds it from resource inputs.
@@ -284,7 +285,7 @@ This probe repository must allow anonymous pulls. The job checks the root digest
 and extracts and verifies the Agent with Docker for both Linux architectures.
 Only then does the workflow use `kcctl registry sync --arch all`
 to copy the approved inventory to `<ACR_REGISTRY>/<ACR_NAMESPACE>`.
-The sync preserves digests and multi-platform indexes and rejects conflicting tags.
+The sync replaces stale tags with the approved multi-platform indexes and verifies their digests.
 The existing manifest verifier then checks the destination references using an empty Docker
 configuration so anonymous reads must succeed. The job exports directly from ACR,
 syncs to an empty local Registry, then tests offline recovery from both the direct
@@ -372,11 +373,16 @@ a tag stay together. Locked sources are checked before the first write.
 This is not an HTTP connection limit: go-containerregistry v0.20.2 can run
 four child or layer jobs per internal group, including nested index writes.
 
-Use **immutable tags** or coordinate all writers to each target from the
-initial lookup through the final digest check. A lookup followed by a PUT
-is not an atomic create, even with `--jobs 1`. An observed conflict stops
-the import; a mutable registry cannot prevent another process from replacing
-a tag between checks.
+Sync and import skip matching tags after checking referenced content. They
+replace a different target digest with the selected source and verify the new
+digest. Use `--arch all` to publish a complete index. With a single architecture,
+a matching full index stays intact. A replacement points the tag at just the
+selected image, so other architectures may no longer be available at that tag.
+
+Use one writer per destination. A lookup followed by a PUT is not atomic,
+even with `--jobs 1`. Replacing a tag can invalidate an older release lock.
+Use separate prefixes if multiple releases need different content at the same
+tag. A registry that disallows tag updates will reject the write.
 
 On failure, import cancels outstanding work and waits for workers to exit.
 Parallel results are printed in plan order. `copy` means the digest was
@@ -449,7 +455,7 @@ When multiple issues affect an item, the first applicable status below wins:
 | Status | Action |
 | --- | --- |
 | `error` | Resolve a read failure or timeout and repeat the check. |
-| `conflict` | Check the version, digest and destination. Do not overwrite a conflicting tag. |
+| `conflict` | Check the lock and destination. Run sync or import to update the tag if the selected release is correct. |
 | `missing` | Copy missing targets. If a matching tag references a missing blob, sync and import fail; repair the registry or use an empty prefix. |
 | `unresolved` | Provide local digest evidence or fix ambiguous platform entries. |
 | `matched` | All selected checks for this item succeeded. |
@@ -462,8 +468,8 @@ When multiple issues affect an item, the first applicable status below wins:
   generation/verification, offline bundle export/import, and self-tests under
   `tests/`.
 - `tools/oci-publish`, `tools/helm-oci-publish`, `tools/oci-verify`,
-  `tools/release-policy-verify` — Go implementations of publish (with
-  immutability guard), chart push, artifact verification and manifest policy
+  `tools/release-policy-verify` — Go implementations of package publishing,
+  chart push, artifact verification and manifest policy
   gates; shared by scripts and CI.
 - GitHub workflows: `_publish-oci-component.yml` (generic pipeline),
   `publish-bootstrap-*.yml`, `publish-resource-*.yml`,
