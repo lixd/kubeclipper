@@ -15,7 +15,7 @@ Usage:
   publish-bootstrap-registry.sh [flags]
 
 Publishes:
-  <registry-prefix>/package-bootstrap-registry:<version>
+  <registry-prefix>/package-v2-bootstrap-registry:<version>
 
 Contents:
   registry

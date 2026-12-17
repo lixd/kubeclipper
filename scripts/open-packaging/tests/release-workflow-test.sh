@@ -37,7 +37,7 @@ assert all("always()" not in str(job.get("if", "")) for job in jobs.values())
 assert workflow["concurrency"] == {"group": "stable-release", "cancel-in-progress": False}
 assert workflow["permissions"]["packages"] == "read"
 assert all(job.get("permissions", {}).get("packages") != "write" for job in jobs.values())
-assert "publish" not in jobs, "stable release must not republish immutable package tags"
+assert "publish" not in jobs, "stable release must reuse the verified candidate"
 
 gate = jobs["release-gate"]
 assert gate["outputs"]["qualification_run_id"] == "${{ steps.qualification.outputs.run_id }}"
@@ -88,7 +88,7 @@ build = next(step["run"] for step in steps if step.get("name") == "Build kcctl")
 assert "source.GlobalPackageRegistry=$REGISTRY_PREFIX" in build
 assert "cp " not in build
 assert any(step.get("name") == "Verify embedded export inventory" for step in steps)
-for name in ("Import release from ghcr into local registry", "Verify idempotent re-import"):
+for name in ("Sync release from ghcr into local registry", "Verify idempotent re-sync"):
     command = next(step["run"] for step in steps if step.get("name") == name)
     assert "--arch all" in command
 
@@ -297,14 +297,131 @@ with tempfile.TemporaryDirectory() as tmp:
     assert platforms == "linux/amd64 linux/arm64"
 
 cn = jobs["cn-registry"]
-assert "--release-lock" in str(cn)
 assert "release-lock.yaml" in str(manifest)
 assert cn["needs"] == ["build-cli", "manifest"]
 assert release["needs"] == ["build-cli", "manifest", "cn-registry"]
-cn_registry = workflow["env"]["CN_PACKAGE_REGISTRY"]
-assert f'CNPackageRegistry = "{cn_registry}"' in (root / "pkg/delivery/source/source.go").read_text()
-cn_import = next(step["run"] for step in cn["steps"] if step.get("name") == "Import and verify domestic registry")
+assert cn["with"]["stable"] is True
+assert "CN_PACKAGE_REGISTRY" not in workflow["env"]
+fork = qualification["jobs"]["sync-acr"]
+assert fork["needs"] == "sync-roundtrip"
+assert "github.repository != 'kubeclipper/kubeclipper'" in fork["if"]
+acr = yaml.safe_load((root / ".github/workflows/sync-acr.yml").read_text())
+triggers = acr[True]  # PyYAML reads the unquoted key 'on' as True.
+assert triggers["workflow_dispatch"]["inputs"]["qualification_run_id"]["required"]
+assert triggers["workflow_call"]["inputs"]["stable"]["default"] is False
+assert "OSS_" not in str(acr)
+sync_job = acr["jobs"]["sync"]
+for caller in (cn, fork):
+    assert caller["uses"] == "./.github/workflows/sync-acr.yml"
+    assert caller["permissions"] == acr["permissions"]
+    assert caller["secrets"] == {key: "${{ secrets." + key + " }}" for key in ("ACR_USERNAME", "ACR_PASSWORD")}
+for name in ("ACR_REGISTRY", "ACR_NAMESPACE"):
+    assert sync_job["env"][name] == "${{ vars." + name + " }}"
+    assert "vars." + name in fork["if"]
+steps = {step["name"]: step["run"] for step in sync_job["steps"] if "run" in step}
+cn_registry = "registry.example.org/fixture-release"
+ghcr = "ghcr.io/fixture/kubeclipper/qualification-rev"
+with tempfile.TemporaryDirectory() as tmp:
+    output = Path(tmp, "env")
+    env = dict(os.environ, GITHUB_ENV=str(output), GITHUB_REPOSITORY="fixture/kubeclipper",
+               GITHUB_EVENT_NAME="workflow_dispatch", STABLE="false", ACR_USERNAME="fixture",
+               ACR_PASSWORD="fixture", ACR_REGISTRY="registry.example.org", ACR_NAMESPACE="fixture-release")
+    for changes, valid in [
+        ({}, True), ({"ACR_USERNAME": ""}, False), ({"ACR_PASSWORD": ""}, False),
+        ({"ACR_REGISTRY": ""}, False), ({"ACR_NAMESPACE": ""}, False),
+        ({"ACR_REGISTRY": "https://registry.example.org"}, False), ({"ACR_NAMESPACE": "a/b"}, False),
+        ({"GITHUB_REPOSITORY": "kubeclipper/kubeclipper"}, False),
+        ({"GITHUB_REPOSITORY": "kubeclipper/kubeclipper", "GITHUB_EVENT_NAME": "push",
+          "STABLE": "true", "GITHUB_REF": "refs/tags/v9.8.7"}, True),
+    ]:
+        output.write_text("")
+        result = subprocess.run(["bash", "-c", steps["Validate ACR destination"]],
+                                env={**env, **changes}, capture_output=True)
+        assert (result.returncode == 0) == valid, (changes.keys(), result.stderr)
+        assert output.read_text() == (f"CN_PACKAGE_REGISTRY={cn_registry}\n" if valid else "")
+
+    gh = Path(tmp, "gh")
+    gh.write_text('''#!/usr/bin/env bash
+set -eu
+if [[ "$1" == api ]]; then
+  [[ "$2" == repos/fixture/kubeclipper/actions/runs/42 && "$3" == --jq ]]
+  jq -r "$4" <<< "$RUN_DATA"
+else
+  [[ "$*" == "run download 42 --repo fixture/kubeclipper --name oci-release-manifest-42 --dir $RUNNER_TEMP/cn-manifest" ]]
+  touch "$RUNNER_TEMP/downloaded"
+fi
+''')
+    gh.chmod(0o755)
+    run = dict(path=".github/workflows/publish-oci-qualification.yml", event="push", conclusion="success",
+               head_branch="oci-qualification-test", head_sha="b" * 40)
+    for changes in ({}, {"conclusion": "failure"}, {"event": "pull_request"}, {"path": "other.yml"},
+                    {"head_branch": "master"}, {"head_sha": "bad"}):
+        output.write_text("")
+        downloaded = Path(tmp, "downloaded")
+        downloaded.unlink(missing_ok=True)
+        result = subprocess.run(["bash", "-c", steps["Download successful qualification inventory"]],
+                                env=dict(env, PATH=f"{tmp}:{os.environ['PATH']}", RUNNER_TEMP=tmp,
+                                         RUN_ID="42", RUN_DATA=json.dumps({**run, **changes})), capture_output=True)
+        assert (result.returncode == 0) == downloaded.exists() == (not changes), result.stderr
+        assert output.read_text() == ("" if changes else "QUALIFICATION_SHA=" + run["head_sha"] + "\n")
+
 # Recording clients exercise workflow wiring and failure propagation without a registry.
+probe = next(cmd for name, cmd in steps.items() if name.startswith("Probe ACR"))
+cn_sync = steps["Sync locked inventory to ACR"]
+cn_verify = steps["Verify anonymous ACR reads"]
+commands = list(steps.values())
+assert commands.index(probe) < commands.index(cn_sync) < commands.index(cn_verify)
+assert all("if" not in step and not step.get("continue-on-error") for step in sync_job["steps"]
+           if step.get("run") in (probe, cn_sync, cn_verify))
+with tempfile.TemporaryDirectory() as tmp:
+    dest = Path(tmp)
+    (dest / "cn-manifest").mkdir()
+    digest = "sha256:" + "a" * 64
+    entry = dict(target="package-v2-bootstrap-kubeclipper:v9.8.7", type="package-image", rootDigest=digest,
+                 platforms=[{"platform": "linux/" + a} for a in ("amd64", "arm64")])
+    (dest / "cn-manifest/release-lock.yaml").write_text(yaml.safe_dump({"release": "v9.8.7", "artifacts": [entry]}))
+    for name in ("crane", "docker"):
+        tool = dest / name
+        tool.write_text('''#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+cmd, *args = sys.argv[1:]
+config = pathlib.Path(os.environ["DOCKER_CONFIG"])
+if cmd in ("auth", "copy"):
+    assert config.name == "writer"
+else:
+    assert config.name != "writer"
+if cmd == "auth":
+    assert sys.stdin.read()
+elif cmd == "copy":
+    assert args == ["ghcr.io/fixture/kubeclipper/qualification-rev/package-v2-bootstrap-kubeclipper@" + os.environ["ROOT_DIGEST"], os.environ["PROBE_REF"]]
+elif cmd == "digest":
+    assert args == [os.environ["PROBE_REF"]]
+    print(os.environ["ACTUAL_ROOT"])
+elif cmd in ("pull", "create"):
+    assert args[2] == os.environ["PROBE_REF"]
+    print(args[1].split("/")[1])
+elif cmd == "cp":
+    arch = args[0].split(":")[0]
+    pathlib.Path(args[1]).write_text("wrong" if arch == os.environ["BAD_AGENT"] else arch)
+elif cmd == "config":
+    assert args[2] == os.environ["PROBE_REF"].rsplit(":", 1)[0] + "@" + os.environ["ROOT_DIGEST"]
+    content = {"name": "kubeclipper-agent", "digest": "sha256:" + hashlib.sha256(args[1].split("/")[1].encode()).hexdigest()}
+    print(json.dumps({"config": {"Labels": {"io.kubeclipper.package.manifest": json.dumps({"contents": [content]})}}}))
+else:
+    assert cmd == "rm"
+''')
+        tool.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", RUNNER_TEMP=tmp,
+               GITHUB_ACTOR="fixture", GITHUB_TOKEN="fixture", GITHUB_SHA="rev", GITHUB_REF_NAME="v9.8.7",
+               GITHUB_REPOSITORY="fixture/kubeclipper", GITHUB_RUN_ID="11", GITHUB_RUN_ATTEMPT="2",
+               ACR_USERNAME="fixture", ACR_PASSWORD="fixture", ACR_REGISTRY="registry.example.org",
+               CN_PACKAGE_REGISTRY=cn_registry, GHCR_PREFIX=ghcr,
+               ROOT_DIGEST=digest, PROBE_REF=cn_registry + "/qualification-kubeclipper:11-2")
+    for actual, bad_agent in ((digest, ""), ("wrong", ""), (digest, "amd64"), (digest, "arm64")):
+        result = subprocess.run(["bash", "-eu", "-c", probe], cwd=tmp, capture_output=True,
+                                env=dict(env, ACTUAL_ROOT=actual, BAD_AGENT=bad_agent))
+        assert (result.returncode == 0) == (actual == digest and not bad_agent), result.stderr
+
 with tempfile.TemporaryDirectory() as tmp:
     dest = Path(tmp)
     (dest / "cn-cli").mkdir()
@@ -314,19 +431,44 @@ with tempfile.TemporaryDirectory() as tmp:
     client.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, stat, sys
 args = sys.argv[1:]
-assert args[:2] == ["registry", "import"]
+assert args[:2] == ["registry", "sync"]
 assert args[args.index("--arch") + 1] == "all"
-assert os.environ["KCZONE"] == "global"
+assert args[args.index("--package-registry") + 1] == os.environ["GHCR_PREFIX"]
+assert args[args.index("--release-lock") + 1] == os.environ["RUNNER_TEMP"] + "/cn-manifest/release-lock.yaml"
 password = pathlib.Path(args[args.index("--target-password-file") + 1])
 assert password.read_text() == "fixture-acr-password"
 assert stat.S_IMODE(password.stat().st_mode) == 0o600
 pathlib.Path(os.environ["CLI_LOG"]).write_text(json.dumps(args))
-sys.exit(int(os.environ["FAIL_IMPORT"]))
+sys.exit(int(os.environ["FAIL_SYNC"]))
 ''')
     (dest / "cn-cli/kcctl-linux-arm64").write_bytes(b"arm64 fixture")
     (dest / "cn-cli/kcctl-checksums.txt").write_text(''.join(
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
         for path in (client, dest / "cn-cli/kcctl-linux-arm64")))
+    go = dest / "go"
+    go.write_text('''#!/usr/bin/env bash
+set -eu
+if [[ "$1" == build ]]; then
+  [[ "$*" == "build -o $RUNNER_TEMP/cn-cli/kcctl-linux-amd64 ./cmd/kcctl" ]]
+  exit
+fi
+[[ "$*" == "run ./tools/release-lock --manifest $RUNNER_TEMP/cn-manifest/release-manifest.yaml --verify-lock $RUNNER_TEMP/cn-manifest/release-lock.yaml" ]]
+''')
+    go.chmod(0o755)
+    env_file = dest / "env"
+    env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_ACTOR="fixture-actor", GITHUB_TOKEN="fixture-token",
+               PATH=f"{tmp}:{os.environ['PATH']}", GITHUB_REPOSITORY_OWNER="Fixture", GITHUB_SHA="rev",
+               STABLE="true", GITHUB_ENV=str(env_file), CN_PACKAGE_REGISTRY=cn_registry,
+               CLI_LOG=str(dest / "cli-log"), VERIFY_LOG=str(dest / "verify-log"))
+    subprocess.run(["bash", "-c", steps["Prepare locked sync"]], cwd=tmp, env=env, check=True, capture_output=True)
+    assert env_file.read_text() == f"GHCR_PREFIX={ghcr}\n"
+    env_file.write_text("")
+    (dest / "cn-manifest/qualification-lock.yaml").write_text("original lock")
+    subprocess.run(["bash", "-c", steps["Prepare locked sync"]], cwd=tmp, check=True,
+                   env=dict(env, STABLE="false", GITHUB_SHA="dispatch", QUALIFICATION_SHA="rev"))
+    assert env_file.read_text() == f"GHCR_PREFIX={ghcr}\n"
+    assert (dest / "cn-manifest/release-lock.yaml").read_text() == "original lock"
+    env["GHCR_PREFIX"] = ghcr
     validator = dest / "scripts/open-packaging/verify-release-manifest.sh"
     validator.parent.mkdir(parents=True)
     validator.write_text('''#!/usr/bin/env bash
@@ -336,19 +478,23 @@ printf '%s\\n' "$@" > "$VERIFY_LOG"
 [[ "$FAIL_VERIFY" == 0 ]]
 ''')
     validator.chmod(0o755)
-    env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_ACTOR="fixture-actor", GITHUB_TOKEN="fixture-token",
-               ACR_USERNAME="fixture-user", ACR_PASSWORD="fixture-acr-password", CN_PACKAGE_REGISTRY=cn_registry,
-               CLI_LOG=str(dest / "cli-log"), VERIFY_LOG=str(dest / "verify-log"))
-    for fail_import, fail_verify in ((0, 0), (1, 0), (0, 1)):
+    for fail_sync, fail_verify in ((0, 0), (1, 0), (0, 1)):
         (dest / "verify-log").unlink(missing_ok=True)
-        result = subprocess.run(["bash", "-eu", "-c", cn_import], cwd=tmp,
-                                env=dict(env, FAIL_IMPORT=str(fail_import), FAIL_VERIFY=str(fail_verify)), capture_output=True)
-        assert (result.returncode == 0) == (fail_import == fail_verify == 0), result.stderr
+        result = subprocess.run(["bash", "-eu", "-c", cn_sync], cwd=tmp,
+                                env=dict(env, ACR_USERNAME="fixture-user", ACR_PASSWORD="fixture-acr-password",
+                                         FAIL_SYNC=str(fail_sync)), capture_output=True)
+        assert (result.returncode == 0) == (fail_sync == 0), result.stderr
+        if not result.returncode:
+            result = subprocess.run(["bash", "-eu", "-c", cn_verify], cwd=tmp,
+                                    env=dict(env, FAIL_VERIFY=str(fail_verify)), capture_output=True)
+            assert (result.returncode == 0) == (fail_verify == 0), result.stderr
+            verify_args = (dest / "verify-log").read_text().splitlines()
+            assert verify_args[verify_args.index("--registry") + 1] == cn_registry
+            assert verify_args[verify_args.index("--release-lock") + 1] == f"{tmp}/cn-manifest/release-lock.yaml"
         args = json.loads((dest / "cli-log").read_text())
         assert args[args.index("--target") + 1] == cn_registry
         assert args[args.index("--source-username") + 1] == "fixture-actor"
         assert args[args.index("--target-username") + 1] == "fixture-user"
-        assert (dest / "verify-log").exists() == (fail_import == 0)
         assert not list(dest.glob("acr-credentials.*")), "credentials must be removed after success or failure"
 
 build_workflow = yaml.safe_load((root / ".github/workflows/build-kc.yml").read_text())
@@ -377,17 +523,19 @@ oss = jobs["oss-release"]
 assert oss["needs"] == "github-release"
 assert "if" not in oss, "the shared installer entry requires OSS publishing"
 preflight = next(step for step in jobs["prepare"]["steps"]
-                 if step.get("name") == "Validate OSS release configuration")
+                 if step.get("name") == "Validate OSS and ACR release configuration")
 assert "if" not in preflight
 required = ("OSS_ENDPOINT", "OSS_BUCKET", "OSS_ACCESS_KEY", "OSS_ACCESS_SECRET", "ACR_USERNAME", "ACR_PASSWORD")
 assert all("secrets." + name in preflight["env"][name] for name in required)
+assert all(preflight["env"][name] == sync_job["env"][name] for name in ("ACR_REGISTRY", "ACR_NAMESPACE"))
 env = dict(os.environ, GITHUB_REPOSITORY="fixture/repo",
            OSS_ENDPOINT="fixture-endpoint", OSS_BUCKET="fixture-bucket",
            OSS_ACCESS_KEY="fixture-key", OSS_ACCESS_SECRET="fixture-secret",
            ACR_USERNAME="fixture-user", ACR_PASSWORD="fixture-password",
+           ACR_REGISTRY="registry.example.org", ACR_NAMESPACE="fixture-release",
            OSS_DOWNLOAD_URL="https://downloads.example.com/kc")
 subprocess.run(["bash", "-eu", "-c", preflight["run"]], env=env, check=True)
-for missing in (*required, "OSS_DOWNLOAD_URL"):
+for missing in (*required, "OSS_DOWNLOAD_URL", "ACR_REGISTRY", "ACR_NAMESPACE"):
     result = subprocess.run(["bash", "-eu", "-c", preflight["run"]],
                             env=dict(env, **{missing: ""}), capture_output=True)
     assert result.returncode != 0, f"missing {missing} must fail before publishing"
@@ -464,7 +612,7 @@ set -eu
 printf '%s\\n' "$*" >> "$CLI_LOG"
 case "$*" in
   'version -o json') printf 'kcctl version:\\n{"gitVersion":"%s"}\\n' "${REPORTED_VERSION:-v9.8.7}" ;;
-  'registry import --target verification.invalid/kubeclipper --dry-run') ;;
+  'registry sync --target verification.invalid/kubeclipper --release-lock release-lock-v9.8.7.yaml --dry-run') ;;
   *) exit 1 ;;
 esac
 '''
@@ -519,7 +667,7 @@ esac
             assert (root_upload in (dest / "uploads").read_text().splitlines()) == (not failure)
             if not failure:
                 assert (dest / "cli-log").read_text().splitlines() == [
-                    "version -o json", "registry import --target verification.invalid/kubeclipper --dry-run"] * 2
+                    "version -o json", "registry sync --target verification.invalid/kubeclipper --release-lock release-lock-v9.8.7.yaml --dry-run"] * 2
             assert not list(dest.glob("oss-check.*")), "download workspace must be cleaned on success and failure"
     finally:
         server.shutdown()
@@ -550,5 +698,5 @@ with tempfile.TemporaryDirectory() as tmp:
     result = subprocess.run(["bash", "-eu", "-c", verify], env=env, capture_output=True)
     assert result.returncode != 0, "missing manifest checksum must fail before OSS upload"
 assert not (root / ".github/workflows/sync-script.yml").exists()
-print("release workflow provenance, installer stamping and OSS upload checks passed")
+print("release workflow provenance, ACR sync, installer stamping and OSS upload checks passed")
 PY

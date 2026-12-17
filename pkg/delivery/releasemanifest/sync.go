@@ -27,15 +27,18 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	"golang.org/x/sync/errgroup"
 
 	deliveryindexer "github.com/kubeclipper/kubeclipper/pkg/delivery/indexer"
 	registryconfig "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 )
 
 type SyncOptions struct {
+	Jobs          int // Zero retains serial execution for existing callers.
 	Registry      string
 	Arch          string
 	Config        *registryconfig.Config
+	ImageConfig   *registryconfig.Config
 	Out           io.Writer
 	SourceOptions []crane.Option
 	Bundle        *Bundle
@@ -52,14 +55,96 @@ type artifactGroup struct {
 	Artifacts []Artifact
 }
 
-//nolint:gocyclo // Sync is the transaction boundary for source and target validation.
-func Sync(ctx context.Context, manifest *Manifest, options *SyncOptions) (SyncResult, error) {
+// Destination preserves the inventory path when runtime images use a separate mirror.
+func (a Artifact) Destination(packages, images string) string {
+	if a.Type == ArtifactTypeRuntime && images != "" {
+		packages = images
+	}
+	return strings.TrimRight(strings.TrimSpace(packages), "/") + "/" + a.Target
+}
+
+// ValidateDestinations rejects collisions introduced by overlapping mirror prefixes.
+func (m *Manifest) ValidateDestinations(packages, images string) error {
+	seen := make(map[string]string)
+	for _, a := range m.Artifacts {
+		target := a.Destination(packages, images)
+		ref, err := name.ParseReference(target)
+		if err != nil {
+			return fmt.Errorf("invalid mirror target %q: %w", target, err)
+		}
+		if previous, ok := seen[ref.Name()]; ok && previous != a.Target {
+			return fmt.Errorf("%s and %s map to the same destination %s", previous, a.Target, target)
+		}
+		seen[ref.Name()] = a.Target
+	}
+	return nil
+}
+
+type mirrorTargets struct {
+	packages, images       string
+	packageOpts, imageOpts []crane.Option
+}
+
+func (m *Manifest) mirrorTargets(ctx context.Context, packages, images *registryconfig.Config) (mirrorTargets, error) {
+	var targets mirrorTargets
+	if packages == nil {
+		return targets, fmt.Errorf("target Registry config is required")
+	}
+	opts, err := packages.CraneOptions(ctx)
+	if err != nil {
+		return targets, err
+	}
+	targets.packageOpts = opts
+	targets.packages = packages.Registry
+	if images != nil {
+		targets.imageOpts, err = images.CraneOptions(ctx)
+		if err != nil {
+			return targets, err
+		}
+		targets.images = images.Registry
+	}
+	return targets, m.ValidateDestinations(targets.packages, targets.images)
+}
+
+func (t mirrorTargets) destination(a Artifact) (string, []crane.Option) {
+	opts := t.packageOpts
+	if a.Type == ArtifactTypeRuntime && t.images != "" {
+		opts = t.imageOpts
+	}
+	return a.Destination(t.packages, t.images), opts
+}
+
+type syncTarget struct {
+	group       artifactGroup
+	destination string
+	opts        []crane.Option
+	expected    string
+	content     any
+	status      string
+}
+
+func (t *syncTarget) resolve(m *Manifest, options *SyncOptions, sourceOpts []crane.Option) error {
+	source, err := m.readSource(t.group, options.Arch, sourceOpts, options.Bundle)
+	if err == nil {
+		t.expected, t.content, err = validateSource(source, t.group.Artifacts, options.Arch)
+	}
+	if err != nil {
+		return fmt.Errorf("validate source %s: %w", t.group.Source, err)
+	}
+	return nil
+}
+
+func Sync(ctx context.Context, manifest *Manifest, opts *SyncOptions) (SyncResult, error) {
 	var result SyncResult
 	if manifest == nil {
 		return result, fmt.Errorf("release manifest is required")
 	}
-	if options == nil {
+	if opts == nil {
 		return result, fmt.Errorf("sync options are required")
+	}
+	options := *opts
+	if options.Jobs < 0 {
+		return result, fmt.Errorf("jobs cannot be negative")
 	}
 	if err := manifest.Validate(); err != nil {
 		return result, err
@@ -83,100 +168,167 @@ func Sync(ctx context.Context, manifest *Manifest, options *SyncOptions) (SyncRe
 	if err := options.Config.ValidateRegistry(options.Registry); err != nil {
 		return result, err
 	}
-	destinationOptions, err := options.Config.CraneOptions(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers, workCtx := errgroup.WithContext(ctx)
+	targets, err := manifest.mirrorTargets(workCtx, options.Config, options.ImageConfig)
 	if err != nil {
 		return result, err
 	}
 	sourceOptions := options.SourceOptions
 	if len(sourceOptions) == 0 {
-		sourceOptions = []crane.Option{crane.WithContext(ctx), crane.WithAuth(authn.Anonymous)}
+		sourceOptions = []crane.Option{crane.WithAuth(authn.Anonymous)}
 	}
+	sourceOptions = append(slices.Clone(sourceOptions), crane.WithContext(workCtx))
 
-	groups := groupArtifacts(manifest.Artifacts)
-	// Resolve the complete locked selection before the first destination write.
-	// Retain the immutable descriptors so validation and copying share one read.
-	pinned := make(map[string]*artifactSource)
-	if manifest.Locked() {
-		for _, g := range groups {
-			if len(selectedArtifacts(g.Artifacts, options.Arch)) == 0 {
-				return result, fmt.Errorf("%s missing requested platform linux/%s", g.Target, options.Arch)
+	var plan []syncTarget
+	for _, group := range groupArtifacts(manifest.Artifacts) {
+		group.Artifacts = selectedArtifacts(group.Artifacts, options.Arch)
+		if len(group.Artifacts) == 0 {
+			if manifest.Locked() || options.Bundle != nil {
+				return result, fmt.Errorf("%s missing requested platform linux/%s", group.Target, options.Arch)
 			}
-			root, err := manifest.readSource(g, options.Arch, sourceOptions, options.Bundle)
-			if err != nil {
-				return result, fmt.Errorf("validate source %s: %w", g.Source, err)
-			}
-			pinned[g.Target] = root
-		}
-	}
-	for _, group := range groups {
-		selected := selectedArtifacts(group.Artifacts, options.Arch)
-		if len(selected) == 0 {
 			continue
 		}
-		destination := options.Registry + "/" + group.Target
-		var expected string
-		var content any
-		source := pinned[group.Target]
-		if source == nil {
-			source, err = manifest.readSource(group, options.Arch, sourceOptions, options.Bundle)
-		}
-		if err == nil {
-			expected, content, err = validateSource(source, selected, options.Arch)
-		}
-		if err != nil {
-			return result, fmt.Errorf("validate source %s: %w", group.Source, err)
-		}
-		actual, exists, err := destinationDigest(destination, destinationOptions)
-		if err != nil {
-			return result, fmt.Errorf("inspect target %s: %w", destination, err)
-		}
-		if exists {
-			if actual != expected {
-				if options.Arch == ArchAll || len(selected[0].Platforms) == 0 {
-					return result, tagConflict(destination, options.Arch, expected, actual)
-				}
-				root, readErr := byDigest(destination, actual, destinationOptions)
-				if readErr != nil {
-					return result, fmt.Errorf("inspect target %s@%s: %w", destination, actual, readErr)
-				}
-				if err = manifest.locked(group.Target).verify(root, options.Arch); err != nil {
-					return result, fmt.Errorf("target tag conflict: %w", err)
-				}
-				platform := "linux/" + options.Arch
-				if root.index == nil {
-					return result, tagConflict(destination, platform, expected, actual)
-				}
-				child, selectErr := platformDescriptor(root.index, platform)
-				if selectErr != nil {
-					return result, fmt.Errorf("%w: %w", tagConflict(destination, platform, expected, actual), selectErr)
-				}
-				if child.Digest.String() != expected {
-					return result, tagConflict(destination, platform, expected, child.Digest.String())
-				}
+		dest, opts := targets.destination(group.Artifacts[0])
+		item := syncTarget{group: group, destination: dest, opts: opts, status: "not-run"}
+		// Freeze the entire locked selection before any worker can write.
+		if manifest.Locked() {
+			if err := item.resolve(manifest, &options, sourceOptions); err != nil {
+				return result, err
 			}
+		}
+		plan = append(plan, item)
+	}
 
+	workers.SetLimit(min(max(options.Jobs, 1), len(plan)))
+	for i := range plan {
+		if workCtx.Err() != nil {
+			break
+		}
+		item := &plan[i]
+		workers.Go(func() error {
+			// Go may have waited for a slot released by a failing worker.
+			if err := workCtx.Err(); err != nil {
+				return err
+			}
+			err := item.run(workCtx, manifest, &options, sourceOptions)
+			item.content = nil
+			if options.Jobs <= 1 {
+				writeStatus(options.Out, item.status, item.destination, item.expected)
+			}
+			return err
+		})
+	}
+	err = workers.Wait()
+	for _, item := range plan {
+		switch item.status {
+		case "copy":
+			result.Copied++
+		case "skip":
 			result.Skipped++
-			writeStatus(options.Out, "skip", destination, expected)
-			continue
 		}
-		if err = writeContent(destination, content, destinationOptions); err != nil {
-			return result, fmt.Errorf("copy %s to %s: %w", group.Source, destination, err)
+		if options.Jobs > 1 || item.status == "not-run" {
+			writeStatus(options.Out, item.status, item.destination, item.expected)
 		}
-		actual, exists, err = destinationDigest(destination, destinationOptions)
-		if err != nil || !exists {
-			return result, fmt.Errorf("verify target %s after copy: %w", destination, err)
-		}
-		if actual != expected {
-			return result, fmt.Errorf("target digest mismatch after copy: %s expected=%s actual=%s", destination, expected, actual)
-		}
-		result.Copied++
-		writeStatus(options.Out, "copy", destination, expected)
 	}
-	return result, nil
+	if err != nil {
+		return result, err
+	}
+	return result, ctx.Err()
 }
 
-func tagConflict(ref, platform, expected, actual string) error {
-	return fmt.Errorf("target tag conflict: %s platform=%s expected=%s actual=%s; use a new registry prefix or import all into an empty target", ref, platform, expected, actual)
+func (t *syncTarget) run(ctx context.Context, m *Manifest, options *SyncOptions, sourceOpts []crane.Option) error {
+	t.status = "failed"
+	if t.content == nil {
+		if err := t.resolve(m, options, sourceOpts); err != nil {
+			return err
+		}
+	}
+	actual, exists, err := destinationDigest(t.destination, t.opts)
+	if err != nil {
+		return fmt.Errorf("inspect target %s: %w", t.destination, err)
+	}
+	matches := exists && actual == t.expected
+	if exists && !matches && options.Arch != ArchAll && len(t.group.Artifacts[0].Platforms) != 0 {
+		matches, err = t.matchesPlatform(m, options.Arch, actual)
+		if err != nil {
+			return err
+		}
+	}
+	if matches {
+		if err := t.checkExisting(ctx, actual, options.Arch); err != nil {
+			return fmt.Errorf("incomplete target %s: %w", t.destination, err)
+		}
+		t.status = "skip"
+		return nil
+	}
+	// A canceled request can have committed. Reconcile on the next import.
+	t.status = "unknown"
+	if err = writeContent(t.destination, t.content, t.opts); err != nil {
+		return fmt.Errorf("copy %s to %s: %w", t.group.Source, t.destination, err)
+	}
+	actual, exists, err = destinationDigest(t.destination, t.opts)
+	if err != nil {
+		return fmt.Errorf("verify target %s after copy: %w", t.destination, err)
+	}
+	if !exists || actual != t.expected {
+		t.status = "failed"
+		return fmt.Errorf("target digest mismatch after copy: %s expected=%s actual=%s", t.destination, t.expected, actual)
+	}
+	t.status = "copy"
+	return nil
+}
+
+// A matching tag does not imply that its referenced manifests and blobs survived.
+func (t *syncTarget) checkExisting(ctx context.Context, actual, arch string) error {
+	opts := crane.GetOptions(t.opts...)
+	ref, err := name.ParseReference(t.destination, opts.Name...)
+	if err != nil {
+		return err
+	}
+	puller, err := remote.NewPuller(opts.Remote...)
+	if err != nil {
+		return err
+	}
+	target := verifyTarget{ref: ref, target: t.destination, puller: puller, evidence: expectedContent{root: actual}}
+	if arch != ArchAll && len(t.group.Artifacts[0].Platforms) != 0 {
+		target.platforms = []string{"linux/" + arch}
+		target.evidence.children = map[string]string{target.platforms[0]: t.expected}
+	} else {
+		for _, a := range t.group.Artifacts {
+			target.platforms = append(target.platforms, a.Platforms...)
+		}
+		if len(target.platforms) == 0 {
+			target.platforms = []string{""}
+		}
+	}
+	for _, item := range target.check(ctx, VerifyOptions{Arch: arch}, make(map[name.Digest]blobCheck)) {
+		if len(item.Issues) != 0 {
+			return fmt.Errorf("%s %s: %s", item.Platform, item.Issues[0].Digest, item.Issues[0].Detail)
+		}
+	}
+	return nil
+}
+
+// Preserve a complete index when it already satisfies a single-platform request.
+// A locked mirror must match either the approved root or the selected image.
+func (t *syncTarget) matchesPlatform(m *Manifest, arch, actual string) (bool, error) {
+	if entry := m.locked(t.group.Target); entry != nil {
+		return actual == entry.RootDigest, nil
+	}
+	root, err := byDigest(t.destination, actual, t.opts)
+	if err != nil {
+		return false, fmt.Errorf("inspect target %s@%s: %w", t.destination, actual, err)
+	}
+	if root.index == nil {
+		return false, nil
+	}
+	child, err := platformDescriptor(root.index, "linux/"+arch)
+	if errors.Is(err, errMissingPlatform) || errors.Is(err, errDuplicatePlatform) {
+		return false, nil
+	}
+	return child.Digest.String() == t.expected, err
 }
 
 func byDigest(ref, digest string, opts []crane.Option) (*artifactSource, error) {
@@ -363,22 +515,20 @@ func validatePackageProvenance(descriptor *artifactSource, artifact *Artifact) e
 }
 
 func validateImageIdentity(image v1.Image, artifact *Artifact, platform string) error {
-	config, err := image.ConfigFile()
+	pkg, err := deliveryindexer.ReadPackageManifest(image)
 	if err != nil {
 		return fmt.Errorf("read package identity for %s: %w", platform, err)
 	}
-	labels := config.Config.Labels
-	if artifact.SourceRevision != "" && labels["org.opencontainers.image.revision"] != artifact.SourceRevision {
+	if artifact.SourceRevision != "" && pkg.SourceRevision != artifact.SourceRevision {
 		return fmt.Errorf("package sourceRevision mismatch for %s: expected=%s actual=%s",
-			platform, artifact.SourceRevision, labels["org.opencontainers.image.revision"])
+			platform, artifact.SourceRevision, pkg.SourceRevision)
 	}
-	if artifact.Digest == "" {
-		if labels["org.opencontainers.image.version"] != artifact.Component.Version ||
-			labels["org.opencontainers.image.title"] != artifact.Component.Kind+"/"+artifact.Component.Name {
-			return fmt.Errorf("package identity mismatch for %s: expected %s/%s:%s", platform,
-				artifact.Component.Kind, artifact.Component.Name, artifact.Component.Version)
-		}
-		return validateImagePlatform(image, artifact, platform)
+	if pkg.Version != artifact.Component.Version || pkg.Kind != artifact.Component.Kind || pkg.Name != artifact.Component.Name {
+		return fmt.Errorf("package identity mismatch for %s: expected %s/%s:%s", platform,
+			artifact.Component.Kind, artifact.Component.Name, artifact.Component.Version)
+	}
+	if actual := pkg.Platform.OS + "/" + pkg.Platform.Arch; actual != platform {
+		return fmt.Errorf("source platform mismatch: expected=%s actual=%s", platform, actual)
 	}
 	return nil
 }
@@ -389,18 +539,16 @@ func validateImagePlatform(image v1.Image, artifact *Artifact, platform string) 
 		return err
 	}
 	actual := config.OS + "/" + config.Architecture
-	if artifact.Type == ArtifactTypePackage && config.Architecture == "" {
-		manifest, err := deliveryindexer.ReadPackageManifest(image)
-		if err != nil {
-			return err
-		}
-		actual = manifest.Platform.OS + "/" + manifest.Platform.Arch
-	}
 	if actual != platform {
 		return fmt.Errorf("source platform mismatch: expected=%s actual=%s", platform, actual)
 	}
 	return nil
 }
+
+var (
+	errDuplicatePlatform = errors.New("duplicate platform")
+	errMissingPlatform   = errors.New("source index does not contain platform")
+)
 
 func platformDescriptor(index v1.ImageIndex, platform string) (v1.Descriptor, error) {
 	manifest, err := index.IndexManifest()
@@ -420,7 +568,7 @@ func platformDescriptor(index v1.ImageIndex, platform string) (v1.Descriptor, er
 				continue
 			}
 			if match != nil {
-				return v1.Descriptor{}, fmt.Errorf("duplicate platform %s: %s and %s", platform, match.Digest, descriptor.Digest)
+				return v1.Descriptor{}, fmt.Errorf("%w %s: %s and %s", errDuplicatePlatform, platform, match.Digest, descriptor.Digest)
 			}
 			match = descriptor
 		}
@@ -428,7 +576,7 @@ func platformDescriptor(index v1.ImageIndex, platform string) (v1.Descriptor, er
 	if match != nil {
 		return *match, nil
 	}
-	return v1.Descriptor{}, fmt.Errorf("source index does not contain platform %s", platform)
+	return v1.Descriptor{}, fmt.Errorf("%w %s", errMissingPlatform, platform)
 }
 
 func destinationDigest(reference string, options []crane.Option) (digest string, exists bool, err error) {
@@ -467,6 +615,9 @@ func containsString(values []string, value string) bool {
 
 func writeStatus(out io.Writer, status, reference, digest string) {
 	if out != nil {
-		_, _ = fmt.Fprintf(out, "%s: %s@%s\n", status, reference, digest)
+		if digest != "" {
+			reference += "@" + digest
+		}
+		_, _ = fmt.Fprintf(out, "%s: %s\n", status, reference)
 	}
 }

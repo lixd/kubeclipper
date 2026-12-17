@@ -19,18 +19,11 @@
 package indexer
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 	"path"
 	"sort"
 	"strings"
@@ -45,6 +38,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 	"github.com/kubeclipper/kubeclipper/pkg/logger"
 )
@@ -423,50 +417,8 @@ func (i *RegistryPackageInventoryIndexer) storeCache(registry string, inventory 
 }
 
 func ReadPackageManifest(img containerv1.Image) (deliveryapis.PackageManifest, error) {
-	layers, err := img.Layers()
-	if err != nil {
-		return deliveryapis.PackageManifest{}, err
-	}
-	for _, layer := range layers {
-		manifest, err := readPackageManifestLayer(layer)
-		if err == nil {
-			return manifest, nil
-		}
-		if !os.IsNotExist(err) {
-			return deliveryapis.PackageManifest{}, err
-		}
-	}
-	return deliveryapis.PackageManifest{}, fmt.Errorf("%s not found in package image", packageManifestPath())
-}
-
-func readPackageManifestLayer(layer containerv1.Layer) (deliveryapis.PackageManifest, error) {
-	reader, err := layer.Uncompressed()
-	if err != nil {
-		return deliveryapis.PackageManifest{}, err
-	}
-	defer reader.Close()
-	tr := tar.NewReader(reader)
-	for {
-		header, err := tr.Next()
-		if err == io.EOF {
-			return deliveryapis.PackageManifest{}, os.ErrNotExist
-		}
-		if err != nil {
-			return deliveryapis.PackageManifest{}, err
-		}
-		if header.Typeflag != tar.TypeReg || path.Clean(header.Name) != packageManifestPath() {
-			continue
-		}
-		var manifest deliveryapis.PackageManifest
-		if err = json.NewDecoder(tr).Decode(&manifest); err != nil {
-			return deliveryapis.PackageManifest{}, err
-		}
-		return manifest, nil
-	}
-}
-
-func packageManifestPath() string {
-	return path.Join("opt/kubeclipper/resource", "kc-package-manifest.json")
+	pkg, err := packageimage.Read(img)
+	return pkg.PackageManifest, err
 }
 
 func packageRef(registry, repository, tag string) string {
@@ -555,11 +507,20 @@ func (c craneRegistryClient) Resolve(ctx context.Context, ref string) ([]Registr
 			return nil, err
 		}
 		artifacts := make([]RegistryPackageArtifact, 0, len(indexManifest.Manifests))
+		seen := make(map[string]bool)
 		for _, manifest := range indexManifest.Manifests {
 			if err = ctx.Err(); err != nil {
 				return nil, err
 			}
-			image, err := crane.Pull(ref+"@"+manifest.Digest.String(), opts...)
+			if manifest.Platform == nil || manifest.Platform.OS == "" || manifest.Platform.Architecture == "" {
+				return nil, fmt.Errorf("package index has no platform for %s", manifest.Digest)
+			}
+			key := manifest.Platform.OS + "/" + manifest.Platform.Architecture
+			if seen[key] {
+				return nil, fmt.Errorf("duplicate package platform %s", key)
+			}
+			seen[key] = true
+			image, err := index.Image(manifest.Digest)
 			if err != nil {
 				return nil, err
 			}
@@ -593,30 +554,4 @@ func validateArtifactPlatform(platform *containerv1.Platform, manifestPlatform d
 		return fmt.Errorf("oci platform arch %q does not match package manifest arch %q", platform.Architecture, manifestPlatform.Arch)
 	}
 	return nil
-}
-
-func packageFilePayloadDigest(data []byte, contentName string) (string, error) {
-	if isPlainFileContent(contentName) {
-		sum := sha256.Sum256(data)
-		return "sha256:" + hex.EncodeToString(sum[:]), nil
-	}
-	gzr, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return "", err
-	}
-	defer gzr.Close()
-	hash := sha256.New()
-	if _, err = io.Copy(hash, gzr); err != nil {
-		return "", err
-	}
-	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-func isPlainFileContent(contentName string) bool {
-	switch contentName {
-	case deliveryapis.ContentConfigs, deliveryapis.ContentCharts:
-		return false
-	default:
-		return true
-	}
 }

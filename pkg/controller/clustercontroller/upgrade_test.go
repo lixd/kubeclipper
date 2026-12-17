@@ -107,7 +107,6 @@ func TestUpgradePublicationAndProjectionReplay(t *testing.T) {
 		t.Fatal("old failure affected new retry")
 	}
 	s.op.Status.Phase = ops.OperationSucceeded
-	s.op.Status.ObservedRetryGeneration = 1
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch req.URL.Path {
@@ -121,8 +120,36 @@ func TestUpgradePublicationAndProjectionReplay(t *testing.T) {
 	}))
 	defer srv.Close()
 	c.KubeConfig = []byte(fmt.Sprintf(`{"apiVersion":"v1","kind":"Config","current-context":"demo","contexts":[{"name":"demo","context":{"cluster":"demo","user":"test"}}],"clusters":[{"name":"demo","cluster":{"server":%q}}],"users":[{"name":"test","user":{}}]}`, srv.URL))
-	if err = r.advanceUpgrade(ctx, c); err != nil {
-		t.Fatal(err)
+	sourcePlan := string(c.Status.PackagePlan.Raw)
+	if err = r.advanceUpgrade(ctx, c); err != nil || c.Status.Upgrade == nil || c.KubernetesVersion != u.SourceVersion || string(c.Status.PackagePlan.Raw) != sourcePlan {
+		t.Fatalf("late success from generation zero affected retry: %v", err)
+	}
+	s.op.Status.ObservedRetryGeneration = 1
+	c.ResourceVersion = "1"
+	cached := c.DeepCopy()
+	clusters.EXPECT().GetClusterEx(ctx, c.Name, "").DoAndReturn(func(context.Context, string, string) (*v1.Cluster, error) {
+		return c.DeepCopy(), nil
+	}).Times(3)
+	clusters.EXPECT().UpdateCluster(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, next *v1.Cluster) (*v1.Cluster, error) {
+		if next.ResourceVersion != c.ResourceVersion {
+			t.Fatal("projection used stale cluster version")
+		}
+		if c.ResourceVersion == "1" {
+			c.ResourceVersion = "2"
+			return nil, apierrors.NewConflict(v1.Resource("clusters"), c.Name, fmt.Errorf("status refresh"))
+		}
+		c = next.DeepCopy()
+		return nil, context.DeadlineExceeded
+	}).Times(2)
+	if _, err = r.reconcileUpgrade(ctx, cached); !apierrors.IsConflict(err) {
+		t.Fatalf("expected status conflict, got %v", err)
+	}
+	if _, err = r.reconcileUpgrade(ctx, cached); err != context.DeadlineExceeded {
+		t.Fatalf("expected lost commit response, got %v", err)
+	}
+	restarted := ClusterReconciler{ClusterOperator: clusters, OperationStore: s}
+	if _, err = restarted.reconcileUpgrade(ctx, cached); err != nil || s.creates != 1 {
+		t.Fatalf("replay after commit: creates=%d err=%v", s.creates, err)
 	}
 	if c.Status.Upgrade != nil || c.Status.Phase != v1.ClusterRunning || c.KubernetesVersion != u.TargetVersion || !json.Valid(c.Status.PackagePlan.Raw) || string(c.Status.PackagePlan.Raw) != string(u.TargetPlan.Raw) {
 		t.Fatal("missing atomic upgrade projection")

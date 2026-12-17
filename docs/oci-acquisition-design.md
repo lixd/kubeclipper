@@ -4,6 +4,8 @@
 日期：2026-10-30。  
 关联变更：`oci-download-recovery`。本文补充获取与存储的设计依据，不代表旧 Shape 已获批准，也不替代完整目标规格。
 
+本文的整层下载限制针对首期单层包。`package-v2-*` 将独立文件分层，KC 可只下载所需文件对应的层，见[当前交付协议](oci-delivery.md#package-format-migration)。
+
 ## 设计结论
 
 采用“固定内容身份 → 本地原始内容存储 → 按需提取 → 安装消费”的流程。首期复用现有 Registry 配置及 go-containerregistry 元数据能力，以 containerd 独立 content store 作为原始内容存储的首选实现；补齐可取消的跨进程锁、响应体恢复和消费期间保护，不新建通用下载平台。

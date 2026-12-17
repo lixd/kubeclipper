@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 )
 
@@ -57,18 +58,22 @@ func TestEtcdReleaseCraneProcess(t *testing.T) {
 		switch args[0] {
 		case "digest":
 			output, err = crane.Digest(args[1])
-		case "manifest":
-			var data []byte
-			data, err = crane.Manifest(args[1])
-			output = string(data)
-		case "config":
-			var platform *v1.Platform
-			platform, err = v1.ParsePlatform(args[2])
-			if err == nil {
-				var data []byte
-				data, err = crane.Config(args[3], crane.WithPlatform(platform))
-				output = string(data)
+		case "manifest", "config":
+			var opts []crane.Option
+			if len(args) == 4 && args[1] == "--platform" {
+				platform, parseErr := v1.ParsePlatform(args[2])
+				require.NoError(t, parseErr)
+				opts = append(opts, crane.WithPlatform(platform))
+			} else if len(args) != 2 {
+				t.Fatalf("unexpected crane arguments: %v", args)
 			}
+			read := crane.Manifest
+			if args[0] == "config" {
+				read = crane.Config
+			}
+			var data []byte
+			data, err = read(args[len(args)-1], opts...)
+			output = string(data)
 		case "copy":
 			err = crane.Copy(args[1], args[2])
 		case "publish-fixture":
@@ -97,7 +102,7 @@ func TestEtcdReleaseReusesOriginalMultiArchPackage(t *testing.T) { //nolint:gocy
 	defer server.Close()
 	host := strings.TrimPrefix(server.URL, "http://")
 	canonicalPrefix := host + "/canonical"
-	canonical := canonicalPrefix + "/package-bootstrap-etcd:3.5.21"
+	canonical := canonicalPrefix + "/package-v2-bootstrap-etcd:3.5.21"
 	var index v1.ImageIndex = empty.Index
 	for _, arch := range []string{"amd64", "arm64"} {
 		img := testEtcdReleaseImage(t, arch, strings.Repeat("a", 40))
@@ -123,7 +128,7 @@ func TestEtcdReleaseReusesOriginalMultiArchPackage(t *testing.T) { //nolint:gocy
 				t.Fatalf("reuse etcd package: %v\n%s", runErr, output)
 			}
 		}
-		target := targetPrefix + "/package-bootstrap-etcd:3.5.21"
+		target := targetPrefix + "/package-v2-bootstrap-etcd:3.5.21"
 		actual, readErr := crane.Digest(target)
 		if readErr != nil || actual != want.String() {
 			t.Fatalf("candidate package digest = %q, %v; want %s", actual, readErr, want)
@@ -133,15 +138,15 @@ func TestEtcdReleaseReusesOriginalMultiArchPackage(t *testing.T) { //nolint:gocy
 			if pullErr != nil {
 				t.Fatal(pullErr)
 			}
-			manifest, manifestErr := deliveryManifestFromImage(img)
+			manifest, manifestErr := packageimage.Read(img)
 			if manifestErr != nil || manifest.SourceRevision != strings.Repeat("a", 40) {
 				t.Fatalf("reused %s manifest = %+v, %v", arch, manifest, manifestErr)
 			}
 		}
 	}
 
-	// A conflicting target remains untouched.
-	conflict := host + "/conflict/package-bootstrap-etcd:3.5.21"
+	// A stale candidate tag is updated to the verified canonical index.
+	conflict := host + "/conflict/package-v2-bootstrap-etcd:3.5.21"
 	if copyErr := crane.Copy(canonical, conflict); copyErr != nil {
 		t.Fatal(copyErr)
 	}
@@ -154,13 +159,12 @@ func TestEtcdReleaseReusesOriginalMultiArchPackage(t *testing.T) { //nolint:gocy
 		t.Fatal(writeErr)
 	}
 	output, conflictErr := run(canonicalPrefix, host+"/conflict", strings.Repeat("b", 40))
-	if conflictErr == nil || !strings.Contains(string(output), "versioned package tag conflict") {
-		t.Fatalf("conflicting target error = %v\n%s", conflictErr, output)
+	if conflictErr != nil {
+		t.Fatalf("updating stale target: %v\n%s", conflictErr, output)
 	}
 	got, readErr := crane.Digest(conflict)
-	otherDigest, otherDigestErr := other.Digest()
-	if readErr != nil || otherDigestErr != nil || got != otherDigest.String() {
-		t.Fatalf("conflicting target was modified: %s, %v, %v", got, readErr, otherDigestErr)
+	if readErr != nil || got != want.String() {
+		t.Fatalf("updated target digest = %s, want %s, err=%v", got, want, readErr)
 	}
 
 	// Authorization errors must never trigger rebuilding or publication.
@@ -189,7 +193,7 @@ func TestEtcdReleaseReusesOriginalMultiArchPackage(t *testing.T) { //nolint:gocy
 		if invalidErr == nil {
 			t.Fatalf("invalid shared package was accepted\n%s", invalidOutput)
 		}
-		if _, lookupErr := crane.Digest(host + "/invalid/package-bootstrap-etcd:3.5.21"); lookupErr == nil {
+		if _, lookupErr := crane.Digest(host + "/invalid/package-v2-bootstrap-etcd:3.5.21"); lookupErr == nil {
 			t.Fatal("invalid shared package was copied")
 		}
 	}
@@ -212,11 +216,13 @@ func testVersionedReleaseImage(t *testing.T, kind, packageName, version, arch, r
 		SourceURL: "https://github.com/fixture/kubeclipper", SourceRevision: revision,
 	}
 	payloads := []payloadFile{{name: "etcd", file: "etcd", path: payload}}
-	manifest, err := writePackageManifest(dir, req, deliveryapis.ContentProfileBinary, payloads, nil)
+	req.ContentProfile = deliveryapis.ContentProfileBinary
+	var err error
+	payloads[0].digest, err = fileDigest(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	img, err := buildArtifactImage(manifest, payloads, req)
+	img, err := buildArtifactImage(dir, payloads, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,9 +272,9 @@ func TestOtherVersionedPackagesReuseOriginalIndex(t *testing.T) {
 			defer server.Close()
 			host := strings.TrimPrefix(server.URL, "http://")
 			canonical := host + "/canonical"
-			repository := "package-" + tc.name
+			repository := "package-v2-" + tc.name
 			if tc.kind == "bootstrap" {
-				repository = "package-bootstrap-" + tc.name
+				repository = "package-v2-bootstrap-" + tc.name
 			}
 			var index v1.ImageIndex = empty.Index
 			for _, arch := range []string{"amd64", "arm64"} {
@@ -417,7 +423,7 @@ while [[ $# -gt 0 ]]; do
   shift 2
 done
 printf '%s\n' "$arch" >> "$KC_RELEASE_PRODUCER_LOG"
-crane publish-fixture "$KC_RELEASE_FIXTURE_SOURCE:$arch" "$registry/package-$name:$version" "$arch"
+crane publish-fixture "$KC_RELEASE_FIXTURE_SOURCE:$arch" "$registry/package-v2-$name:$version" "$arch"
 `
 	producerPath := filepath.Join(filepath.Dir(script), "..", "publish-oci-package.sh")
 	if writeErr := os.WriteFile(producerPath, []byte(producer), 0755); writeErr != nil { // #nosec G306 -- Executable fixture producer.
@@ -427,10 +433,10 @@ crane publish-fixture "$KC_RELEASE_FIXTURE_SOURCE:$arch" "$registry/package-$nam
 	if firstErr == nil {
 		t.Fatalf("interrupted publication unexpectedly succeeded\n%s", output)
 	}
-	if _, lookupErr := crane.Digest(canonical + "/package-k8s:v1.37.0"); lookupErr == nil {
+	if _, lookupErr := crane.Digest(canonical + "/package-v2-k8s:v1.37.0"); lookupErr == nil {
 		t.Fatal("incomplete candidate was promoted")
 	}
-	partial, partialErr := crane.Get(target + "/package-k8s:v1.37.0")
+	partial, partialErr := crane.Get(target + "/package-v2-k8s:v1.37.0")
 	require.NoError(t, partialErr)
 	partialIndex, indexErr := partial.ImageIndex()
 	require.NoError(t, indexErr)
@@ -445,11 +451,11 @@ crane publish-fixture "$KC_RELEASE_FIXTURE_SOURCE:$arch" "$registry/package-$nam
 	if digestErr != nil {
 		t.Fatal(digestErr)
 	}
-	actual, readErr := crane.Digest(target + "/package-k8s:v1.37.0")
+	actual, readErr := crane.Digest(target + "/package-v2-k8s:v1.37.0")
 	if readErr != nil || actual != want.String() {
 		t.Fatalf("complete candidate package = %s, %v; want %s", actual, readErr, want)
 	}
-	_, canonicalErr := crane.Digest(canonical + "/package-k8s:v1.37.0")
+	_, canonicalErr := crane.Digest(canonical + "/package-v2-k8s:v1.37.0")
 	var registryErr *transport.Error
 	require.ErrorAs(t, canonicalErr, &registryErr)
 	require.Equal(t, http.StatusNotFound, registryErr.StatusCode, "candidate publication wrote to the canonical repository")
@@ -461,4 +467,20 @@ crane publish-fixture "$KC_RELEASE_FIXTURE_SOURCE:$arch" "$registry/package-$nam
 	require.NoError(t, metadataErr)
 	require.Contains(t, string(metadata), "\tamd64\t")
 	require.Contains(t, string(metadata), "\tarm64\t")
+
+	// A new revision may publish to the same test prefix without reusing stale platforms.
+	next := strings.Repeat("c", 40)
+	expected = empty.Index
+	for _, arch := range []string{"amd64", "arm64"} {
+		image := testVersionedReleaseImage(t, "k8s", "k8s", "v1.37.0", arch, next)
+		require.NoError(t, crane.Push(image, source+":"+arch))
+		expected = buildPackageIndex(expected, image, arch)
+	}
+	output, err := run(canonical, target, next)
+	require.NoError(t, err, "%s", output)
+	want, err = expected.Digest()
+	require.NoError(t, err)
+	actual, err = crane.Digest(target + "/package-v2-k8s:v1.37.0")
+	require.NoError(t, err)
+	require.Equal(t, want.String(), actual)
 }

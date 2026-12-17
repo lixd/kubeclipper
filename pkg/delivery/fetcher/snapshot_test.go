@@ -20,7 +20,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,12 +35,11 @@ import (
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	digest "github.com/opencontainers/go-digest"
 
 	apis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/downloader"
 )
@@ -49,45 +48,17 @@ func selectionImage(t *testing.T) (v1.Image, []apis.ArtifactContent) {
 	t.Helper()
 	files := map[string][]byte{"server": []byte("server-bytes"), "agent": []byte("agent-bytes"), "kcctl": []byte("cli-bytes")}
 	var contents []apis.ArtifactContent
-	pkg := apis.PackageManifest{SchemaVersion: 1, Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Platform: apis.PackageManifestPlatform{OS: "linux", Arch: "amd64"}}
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
+	pkg := apis.PackageManifest{SchemaVersion: 2, Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Platform: apis.PackageManifestPlatform{OS: "linux", Arch: "amd64"}}
 	for _, name := range []string{"server", "agent", "kcctl"} {
 		data := files[name]
 		x := apis.ArtifactContent{Name: name, File: name, Digest: digest.FromBytes(data).String()}
 		contents = append(contents, x)
 		pkg.Contents = append(pkg.Contents, apis.PackageManifestFile{Name: name, File: name, Digest: x.Digest})
-		if err := tw.WriteHeader(&tar.Header{Name: "opt/kubeclipper/resource/" + name, Mode: 0644, Size: int64(len(data))}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write(data); err != nil {
-			t.Fatal(err)
-		}
 	}
-	data, err := json.Marshal(pkg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Deliberately put the manifest last: extracted files must not be published early.
-	if err = tw.WriteHeader(&tar.Header{Name: packageManifestPath(), Mode: 0644, Size: int64(len(data))}); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = tw.Write(data)
-	if err = tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	layer, err := tarball.LayerFromReader(bytes.NewReader(buf.Bytes()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	img, err := mutate.AppendLayers(empty.Image, layer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return img, contents
+	return imagetest.Build(t, pkg, files), contents
 }
 
-func TestRegistrySingleLayerSubsetsAndLocalRebuild(t *testing.T) {
+func TestRegistryLayerSubsetsAndLocalRebuild(t *testing.T) {
 	t.Setenv(downloader.CacheDirEnv, t.TempDir())
 	img, contents := selectionImage(t)
 	layers, err := img.Layers()
@@ -153,6 +124,9 @@ func TestRegistrySingleLayerSubsetsAndLocalRebuild(t *testing.T) {
 	if result.Components[0].BaseDir != first {
 		t.Fatal("selection order changed identity")
 	}
+	if gets.Load() != 1 {
+		t.Fatalf("warm selection downloaded the layer again: GETs=%d", gets.Load())
+	}
 	_ = result.Release()
 	// Shut down the Registry; both subset extraction and rebuilding must now be local.
 	server.Close()
@@ -204,14 +178,13 @@ func TestExtractionRejectsInvalidRootFS(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			data := []byte("agent")
 			x := apis.ArtifactContent{Name: "agent", File: "agent", Digest: digest.FromBytes(data).String()}
-			pkg := apis.PackageManifest{SchemaVersion: 1, Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Platform: apis.PackageManifestPlatform{OS: "linux", Arch: "amd64"}, Contents: []apis.PackageManifestFile{{Name: x.Name, File: x.File, Digest: x.Digest}}}
+			pkg := apis.PackageManifest{SchemaVersion: 2, Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Platform: apis.PackageManifestPlatform{OS: "linux", Arch: "amd64"}, Contents: []apis.PackageManifestFile{{Name: x.Name, File: x.File, Digest: x.Digest, MediaType: apis.MediaTypeBinaryLayer}}}
 			if mode == "wrong-digest" {
 				pkg.Contents[0].Digest = "sha256:" + strings.Repeat("a", 64)
 			}
 			if mode == "duplicate-content" {
 				pkg.Contents = append(pkg.Contents, pkg.Contents[0])
 			}
-			metadata, _ := json.Marshal(pkg)
 			var buf bytes.Buffer
 			tw := tar.NewWriter(&buf)
 			write := func(name string, typ byte, payload []byte, size int64) {
@@ -229,9 +202,8 @@ func TestExtractionRejectsInvalidRootFS(t *testing.T) {
 					}
 				}
 			}
-			write(packageManifestPath(), tar.TypeReg, metadata, int64(len(metadata)))
 			if mode == "duplicate-manifest" {
-				write(packageManifestPath(), tar.TypeReg, metadata, int64(len(metadata)))
+				write("kc-package-manifest.json", tar.TypeReg, data, int64(len(data)))
 			}
 			name := "opt/kubeclipper/resource/agent"
 			typ := byte(tar.TypeReg)
@@ -258,19 +230,29 @@ func TestExtractionRejectsInvalidRootFS(t *testing.T) {
 				write(name, typ, data, size)
 			}
 			_ = tw.Close()
-			dir := t.TempDir()
-			blob := filepath.Join(dir, "blob.tar")
-			if err := os.WriteFile(blob, buf.Bytes(), 0600); err != nil {
+			t.Setenv(downloader.CacheDirEnv, t.TempDir())
+			img, err := packageimage.Build(pkg, []v1.Layer{imagetest.Layer(t, buf.Bytes())}, "")
+			if mode == "duplicate-content" {
+				if err == nil {
+					t.Fatal("duplicate mapping accepted")
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
-			tmp := filepath.Join(dir, "tmp")
-			if err := os.MkdirAll(filepath.Join(tmp, "contents"), 0700); err != nil {
+			md, err := img.Digest()
+			if err != nil {
 				t.Fatal(err)
 			}
-			c := apis.ResolvedComponent{Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Contents: []apis.ArtifactContent{x}}
-			if _, err := extractSnapshot(context.Background(), blob, tmp, c, "linux", "amd64", c.Contents); err == nil {
+			c := apis.ResolvedComponent{Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Contents: []apis.ArtifactContent{x}, Transport: apis.TransportRef{Type: apis.TransportOCI, Ref: "example.com/pkg:vtest", Digest: md.String()}}
+			f := NewOCIArtifactFetcher(false)
+			f.PullImage = func(string) (v1.Image, error) { return img, nil }
+			r, err := f.fetchComponent(t.Context(), "linux", "amd64", c)
+			if err == nil {
 				t.Fatal("invalid rootfs accepted")
 			}
+			tmp := r.BaseDir
 			if _, err := os.Stat(filepath.Join(tmp, "receipt.json")); !os.IsNotExist(err) {
 				t.Fatal("invalid extraction marked complete")
 			}
@@ -317,6 +299,63 @@ func TestCleanupWaitsUntilSnapshotConsumerReleases(t *testing.T) {
 	}
 }
 
+func TestSnapshotWaiterCancellationKeepsActiveFetch(t *testing.T) {
+	t.Setenv(downloader.CacheDirEnv, t.TempDir())
+	img, contents := selectionImage(t)
+	md, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := &apis.ResolvedArtifactPlan{OS: "linux", Arch: "amd64", Components: []apis.ResolvedComponent{{
+		Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Contents: contents[:2],
+		Transport: apis.TransportRef{Type: apis.TransportOCI, Ref: "example.com/pkg:vtest", Digest: md.String()},
+	}}}
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	f := NewOCIArtifactFetcher(false)
+	var pulls atomic.Int32
+	f.PullImage = func(string) (v1.Image, error) {
+		if pulls.Add(1) == 1 {
+			close(started)
+			<-resume
+		}
+		return img, nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		result, fetchErr := f.Fetch(t.Context(), plan)
+		if fetchErr == nil {
+			fetchErr = result.Release()
+		}
+		done <- fetchErr
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("fetch ended before pull: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	waiter := NewOCIArtifactFetcher(false)
+	waiter.PullImage = f.PullImage
+	result, waitErr := waiter.Fetch(ctx, plan)
+	close(resume)
+	if result != nil {
+		defer result.Release()
+	}
+	if err = <-done; err != nil || !errors.Is(waitErr, context.DeadlineExceeded) || pulls.Load() != 1 {
+		t.Fatalf("active=%v waiter=%v pulls=%d", err, waitErr, pulls.Load())
+	}
+	warm, err := waiter.Fetch(t.Context(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer warm.Release()
+	if pulls.Load() != 1 {
+		t.Fatal("cancelled waiter invalidated the shared snapshot")
+	}
+}
+
 func TestConcurrentSnapshotFetchSharesLayer(t *testing.T) {
 	t.Setenv(downloader.CacheDirEnv, t.TempDir())
 	img, contents := selectionImage(t)
@@ -350,8 +389,6 @@ func TestConcurrentSnapshotFetchSharesLayer(t *testing.T) {
 func TestSnapshotProcessExitBoundaries(t *testing.T) {
 	img, contents := selectionImage(t)
 	md, _ := img.Digest()
-	layers, _ := img.Layers()
-	ld, _ := layers[0].Digest()
 	c := apis.ResolvedComponent{Kind: "bootstrap", Name: "kubeclipper", Version: "vtest", Transport: apis.TransportRef{Type: apis.TransportOCI, Ref: "example.com/pkg:vtest", Digest: md.String()}, Contents: contents[:2]}
 	plan := &apis.ResolvedArtifactPlan{OS: "linux", Arch: "amd64", Components: []apis.ResolvedComponent{c}}
 	f := NewOCIArtifactFetcher(false)
@@ -378,13 +415,16 @@ func TestSnapshotProcessExitBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pkg, err := extractSnapshot(context.Background(), store.path(digest.Digest(ld.String())), tmp, c, "linux", "amd64", selected)
+		pkg, err := packageimage.Read(img)
+		if err == nil {
+			err = extractSnapshot(context.Background(), store, tmp, pkg, selected)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		staged := r
 		staged.ManifestPath = filepath.Join(tmp, "receipt.json")
-		if err = writeFetchedManifest(staged, selected, pkg, false); err != nil {
+		if err = writeFetchedManifest(staged, selected, pkg.PackageManifest, false); err != nil {
 			t.Fatal(err)
 		}
 		os.Exit(0) // Files complete; no directory publication and no deferred cleanup.

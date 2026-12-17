@@ -19,7 +19,6 @@
 package registry
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -34,7 +33,6 @@ import (
 	"time"
 
 	containerv1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/yaml"
 
@@ -55,7 +53,7 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/cli/logger"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
 	deliverybootstrap "github.com/kubeclipper/kubeclipper/pkg/delivery/bootstrap"
-	deliveryindexer "github.com/kubeclipper/kubeclipper/pkg/delivery/indexer"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/source"
@@ -66,17 +64,18 @@ const (
 	longDescription = `
   Docker registry operation.
 
-  Deploy and manage a Registry. Export releases and import online or offline content.
+  Deploy and manage a Registry. Sync between registries, export releases and import offline bundles.
   Use docker engine API V2, visit the website(https://docs.docker.com/registry/spec/api/) for more information.`
 	registryExample = `
-  kcctl registry deploy --node 10.0.0.10 --pk-file key --package-registry ghcr.io/kubeclipper/kubeclipper
+  KCZONE=global kcctl registry deploy --node 10.0.0.10 --pk-file key
+  kcctl registry sync --release-lock release-lock.yaml --target 10.0.0.10:5000/kubeclipper --target-scheme http
   kcctl registry export
-  kcctl registry deploy --node 10.0.0.10 --pk-file key --bundle ./offline/registry-3.1.1.tar.gz
-  kcctl registry import --bundle ./offline/kubeclipper-offline-v2.0.12.tar.gz --target 10.0.0.10:5000/kubeclipper --target-scheme http`
+  kcctl registry deploy --node 10.0.0.10 --pk-file key --bundle ./offline/registry-3.1.1.tar.gz --release-lock release-lock.yaml
+  kcctl registry import --bundle ./offline/kubeclipper-offline-v2.0.12.tar.gz --release-lock release-lock.yaml --target 10.0.0.10:5000/kubeclipper --target-scheme http`
 	deployLongDescription = `Deploy Registry from the bootstrap/registry package, online or from its offline OCI bundle.`
 	deployExample         = `
-  kcctl registry deploy --node 10.0.0.10 --pk-file key --package-registry registry.cn-hangzhou.aliyuncs.com/kubeclipper-release
-  kcctl registry deploy --node 10.0.0.10 --pk-file key --bundle registry-3.1.1.tar.gz`
+  KCZONE=cn kcctl registry deploy --node 10.0.0.10 --pk-file key
+  kcctl registry deploy --node 10.0.0.10 --pk-file key --bundle registry-3.1.1.tar.gz --release-lock release-lock.yaml`
 	cleanLongDescription = `
   Clean docker registry by flags.`
 	cleanExample = `
@@ -177,6 +176,8 @@ func NewCmdRegistry(streams options.IOStreams) *cobra.Command {
 	cmd.AddCommand(NewCmdRegistryList(o))
 	cmd.AddCommand(NewCmdRegistryDelete(o))
 	cmd.AddCommand(NewCmdRegistryImport(o))
+	cmd.AddCommand(NewCmdRegistrySync(o))
+	cmd.AddCommand(NewCmdRegistryVerify(o))
 
 	return cmd
 }
@@ -738,11 +739,11 @@ func (o *RegistryOptions) obtainRegistryBinary() (string, func(), error) {
 }
 
 func extractRegistryPackageBinary(image containerv1.Image, arch string) (binary string, cleanup func(), err error) {
-	manifest, err := deliveryindexer.ReadPackageManifest(image)
+	manifest, err := packageimage.Read(image)
 	if err != nil {
 		return "", nil, err
 	}
-	if manifest.SchemaVersion != 1 || manifest.Kind != "bootstrap" || manifest.Name != "registry" ||
+	if manifest.Kind != "bootstrap" || manifest.Name != "registry" ||
 		manifest.Platform.OS != "linux" || manifest.Platform.Arch != arch {
 		return "", nil, fmt.Errorf("expected bootstrap/registry package for linux/%s", arch)
 	}
@@ -755,83 +756,45 @@ func extractRegistryPackageBinary(image containerv1.Image, arch string) (binary 
 	if expected == "" {
 		return "", nil, fmt.Errorf("registry package has no registry binary digest")
 	}
-	path, cleanup, err := extractRegistryBinaryToTemp(image)
-	if err != nil {
-		return "", cleanup, err
+	layer, ok := manifest.Layers["registry"]
+	if !ok {
+		return "", nil, fmt.Errorf("registry binary must be a local package layer")
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", cleanup, err
-	}
-	defer file.Close()
-	hash := sha256.New()
-	if _, err = io.Copy(hash, file); err != nil {
-		return "", cleanup, err
-	}
-	if fmt.Sprintf("sha256:%x", hash.Sum(nil)) != expected {
-		return "", cleanup, fmt.Errorf("registry binary digest mismatch")
-	}
-	return path, cleanup, nil
-}
-
-func extractRegistryBinaryToTemp(img containerv1.Image) (string, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "kc-registry-image-")
+	payload, err := image.LayerByDigest(layer.Digest)
 	if err != nil {
 		return "", nil, err
 	}
-	cleanup := func() {
-		_ = os.RemoveAll(tmpDir)
+	body, err := payload.Compressed()
+	if err != nil {
+		return "", nil, err
 	}
-	dst := filepath.Join(tmpDir, "registry")
-	if err = extractRegistryBinary(img, dst); err != nil {
+	defer body.Close()
+	dir, err := os.MkdirTemp("", "kc-registry-*")
+	if err != nil {
+		return "", nil, err
+	}
+	// SendPackage preserves the basename when copying into /usr/local/bin.
+	path := filepath.Join(dir, "registry")
+	cleanup = func() { _ = os.RemoveAll(dir) }
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
 		cleanup()
 		return "", nil, err
 	}
-	return dst, cleanup, nil
-}
-
-func extractRegistryBinary(img containerv1.Image, dst string) error {
-	rc := mutate.Extract(img)
-	defer rc.Close()
-	tr := tar.NewReader(rc)
-	for {
-		header, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("registry binary not found in package image")
-		}
-		if err != nil {
-			return err
-		}
-		if header.Typeflag != tar.TypeReg {
-			continue
-		}
-		if strings.TrimPrefix(filepath.ToSlash(filepath.Clean(header.Name)), "/") != "opt/kubeclipper/resource/registry" {
-			continue
-		}
-		mode := os.FileMode(header.Mode)
-		if mode == 0 {
-			mode = 0755
-		}
-		return writeReaderToFile(tr, dst, mode|0100)
+	hash := sha256.New()
+	err = layer.Extract(body, "registry", io.MultiWriter(file, hash), 512<<20)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
 	}
-}
-
-func writeReaderToFile(src io.Reader, dst string, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
-		return err
+		cleanup()
+		return "", nil, err
 	}
-	if _, err = io.Copy(out, src); err != nil {
-		out.Close()
-		return err
+	if fmt.Sprintf("sha256:%x", hash.Sum(nil)) != expected {
+		cleanup()
+		return "", nil, fmt.Errorf("registry binary digest mismatch")
 	}
-	if err = out.Close(); err != nil {
-		return err
-	}
-	return os.Chmod(dst, mode)
+	return path, cleanup, nil
 }
 
 func (o *RegistryOptions) listTags(toComplete string) []string {

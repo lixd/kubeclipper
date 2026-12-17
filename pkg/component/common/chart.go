@@ -173,9 +173,13 @@ func pullHelmOCIChartArchive(ctx context.Context, ref, version, digest, chartPat
 	if err != nil {
 		return err
 	}
-	pullRef := ref + ":" + version
-	if digest != "" {
-		pullRef = ref + "@" + digest
+	pullRef := ref + "@" + digest
+	if digest == "" {
+		tag, err := deliveryapis.HelmChartTag(version)
+		if err != nil {
+			return err
+		}
+		pullRef = ref + ":" + tag
 	}
 	image, err := crane.Pull(pullRef, opts...)
 	if err != nil {

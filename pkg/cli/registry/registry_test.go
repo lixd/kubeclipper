@@ -19,25 +19,25 @@
 package registry
 
 import (
-	"archive/tar"
-	"bytes"
 	"crypto/sha256"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/crane"
+	registryserver "github.com/google/go-containerregistry/pkg/registry"
 	containerv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/stretchr/testify/require"
 
 	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
+	"github.com/kubeclipper/kubeclipper/pkg/simple/downloader"
 )
 
 func TestRegistryCommandsUseUnifiedDelivery(t *testing.T) {
@@ -62,12 +62,12 @@ func TestRegistryCommandsUseUnifiedDelivery(t *testing.T) {
 			}
 		}
 	}
-	if !commands["export"] || !commands["import"] || commands["sync"] || commands["push"] {
+	if !commands["export"] || !commands["import"] || !commands["sync"] || commands["push"] {
 		t.Fatalf("unexpected registry commands: %v", commands)
 	}
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
-	for _, name := range []string{"sync", "push"} {
+	for _, name := range []string{"push"} {
 		root.SetArgs([]string{name})
 		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "unknown command") {
 			t.Fatalf("removed command %s returned %v", name, err)
@@ -101,69 +101,57 @@ func TestValidateRegistryDeploySources(t *testing.T) {
 	}
 }
 
-func TestExtractRegistryBinaryRejectsUnexpectedPath(t *testing.T) {
-	img := testRegistryImage(t, "/tmp/registry", "registry-binary")
-	dst := filepath.Join(t.TempDir(), "registry")
-
-	err := extractRegistryBinary(img, dst)
-	if err == nil {
-		t.Fatalf("extractRegistryBinary() expected error")
-	}
-	if !errors.Is(err, io.EOF) && !contains(err.Error(), "registry binary not found") {
-		t.Fatalf("extractRegistryBinary() error = %+v", err)
-	}
+func TestRegistryRejectsLegacyImage(t *testing.T) {
+	_, _, err := extractRegistryPackageBinary(empty.Image, "amd64")
+	require.Error(t, err)
 }
 
-func TestExtractRegistryBinaryFromPublishedPackage(t *testing.T) {
-	img := testRegistryImage(t, "/opt/kubeclipper/resource/registry", "registry-binary")
-	dst := filepath.Join(t.TempDir(), "registry")
-	if err := extractRegistryBinary(img, dst); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(dst)
-	if err != nil || string(data) != "registry-binary" {
-		t.Fatalf("extracted binary = %q, error = %v", data, err)
-	}
-}
-
-func testRegistryImage(t *testing.T, binaryPath, content string) containerv1.Image {
+func testRegistryPackage(t *testing.T, arch, digest string) containerv1.Image {
 	t.Helper()
-	layerTar := filepath.Join(t.TempDir(), "layer.tar")
-	file, err := os.Create(layerTar)
-	if err != nil {
-		t.Fatalf("Create() error = %+v", err)
+	manifest := deliveryapis.PackageManifest{SchemaVersion: 2, Kind: "bootstrap", Name: "registry", Version: "3.1.1",
+		Platform: deliveryapis.PackageManifestPlatform{OS: "linux", Arch: arch},
+		Contents: []deliveryapis.PackageManifestFile{{Name: "registry", File: "registry", Digest: digest}},
 	}
-	tw := tar.NewWriter(file)
-	data := []byte(content)
-	if err = tw.WriteHeader(&tar.Header{
-		Name: binaryPath,
-		Mode: 0755,
-		Size: int64(len(data)),
-	}); err != nil {
-		t.Fatalf("WriteHeader() error = %+v", err)
-	}
-	if _, err = io.Copy(tw, bytes.NewReader(data)); err != nil {
-		t.Fatalf("Copy() error = %+v", err)
-	}
-	if err = tw.Close(); err != nil {
-		t.Fatalf("Close tar writer error = %+v", err)
-	}
-	if err = file.Close(); err != nil {
-		t.Fatalf("Close file error = %+v", err)
-	}
-	layer, err := tarball.LayerFromFile(layerTar)
-	if err != nil {
-		t.Fatalf("LayerFromFile() error = %+v", err)
-	}
-	img, err := mutate.AppendLayers(empty.Image, layer)
-	if err != nil {
-		t.Fatalf("AppendLayers() error = %+v", err)
-	}
-	return img
+	return imagetest.Build(t, manifest, map[string][]byte{"registry": []byte("binary")})
 }
 
-func contains(s, substr string) bool {
-	return strings.Contains(s, substr)
+func TestRegistryBinaryColdStartFromBundle(t *testing.T) {
+	source := httptest.NewServer(registryserver.New())
+	t.Cleanup(source.Close)
+	prefix := strings.TrimPrefix(source.URL, "http://") + "/kc"
+	manifest := &releasemanifest.Manifest{
+		APIVersion: releasemanifest.APIVersion, Kind: releasemanifest.Kind,
+		Metadata:   releasemanifest.Metadata{Name: "offline", Version: "v2.0.11"},
+		Registries: releasemanifest.Registries{Package: prefix, Image: prefix},
+	}
+	for _, component := range []releasemanifest.Component{
+		{Kind: "bootstrap", Name: "kubeclipper", Version: manifest.Metadata.Version},
+		{Kind: "bootstrap", Name: "registry", Version: "3.1.1"},
+	} {
+		target := "package-v2-bootstrap-" + component.Name + ":" + component.Version
+		image := imagetest.Bootstrap(t, component.Name, component.Version, "amd64", "", []byte("binary"))
+		require.NoError(t, crane.Push(image, prefix+"/"+target, crane.Insecure))
+		manifest.Artifacts = append(manifest.Artifacts, releasemanifest.Artifact{
+			Type: releasemanifest.ArtifactTypePackage, Component: component, Source: prefix + "/" + target,
+			Target: target, Platforms: []string{releasemanifest.PlatformAMD64},
+		})
+	}
+	files, err := releasemanifest.Export(t.Context(), manifest, releasemanifest.ExportOptions{
+		Output: t.TempDir(), SourceOptions: []crane.Option{crane.Insecure},
+	})
+	require.NoError(t, err)
+	source.Close()
+	require.NoError(t, os.Remove(files.Bundle))
+	t.Setenv(downloader.CacheDirEnv, t.TempDir())
+	opts := RegistryOptions{BundlePath: files.RegistryBundle, Arch: "amd64"}
+	path, cleanup, err := opts.obtainRegistryBinary()
+	if cleanup != nil {
+		defer cleanup()
+	}
+	require.NoError(t, err)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "binary", string(data))
 }
 
 func TestRegistryPackageChecksPlatformAndBinaryDigest(t *testing.T) {
@@ -176,32 +164,7 @@ func TestRegistryPackageChecksPlatformAndBinaryDigest(t *testing.T) {
 		{"wrong payload", "amd64", "sha256:" + strings.Repeat("0", 64), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			image := testRegistryImage(t, "/opt/kubeclipper/resource/registry", "binary")
-			manifest := deliveryapis.PackageManifest{SchemaVersion: 1, Kind: "bootstrap", Name: "registry", Version: "3.1.1",
-				Platform: deliveryapis.PackageManifestPlatform{OS: "linux", Arch: test.arch},
-				Contents: []deliveryapis.PackageManifestFile{{Name: "registry", File: "registry", Digest: test.digest}},
-			}
-			data, err := json.Marshal(manifest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var buf bytes.Buffer
-			tw := tar.NewWriter(&buf)
-			if headerErr := tw.WriteHeader(&tar.Header{Name: "opt/kubeclipper/resource/kc-package-manifest.json", Mode: 0600, Size: int64(len(data))}); headerErr != nil {
-				t.Fatal(headerErr)
-			}
-			if _, err = tw.Write(data); err != nil {
-				t.Fatal(err)
-			}
-			_ = tw.Close()
-			layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(buf.Bytes())), nil })
-			if err != nil {
-				t.Fatal(err)
-			}
-			image, err = mutate.AppendLayers(image, layer)
-			if err != nil {
-				t.Fatal(err)
-			}
+			image := testRegistryPackage(t, test.arch, test.digest)
 			_, cleanup, err := extractRegistryPackageBinary(image, "amd64")
 			if cleanup != nil {
 				defer cleanup()

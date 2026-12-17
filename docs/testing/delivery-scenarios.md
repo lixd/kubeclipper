@@ -19,13 +19,13 @@
    大归档导出、全文件校验与集群健康验收顺序执行，记录主机磁盘 I/O 压力。
 4. 两台主机均准备 SSH、可用的时间同步和支持的 Linux 系统。记录 CPU 架构。
    多网卡环境确认节点之间可达的接口。示例使用 Ubuntu 24.04、amd64 和 `ens3`。
-   现场验收使用 Python 3 标准库，将本目录 `scripts/verify-offline-import.py` 和
+   现场验收脚本使用 Python 3，将本目录 `scripts/verify-offline-import.py` 和
    `scripts/verify-registry-architectures.py` 一并复制到测试主机的本轮 `scripts` 目录。
 5. 准备以下变量，按现场地址填写。管理员测试口令使用 8–16 位，包含大小写字母和数字。
 
 ```bash
 set -euo pipefail
-export KC_VERSION=v2.0.11
+export KC_VERSION=v2.0.12
 export KC_TEST_SERVER=172.16.131.146
 export KC_TEST_WORKER=172.16.131.230
 export KC_TEST_SSH_KEY=/root/test-private/id_ed25519
@@ -46,12 +46,15 @@ chmod 0700 "$KC_TEST_DIR"
 
 ```bash
 kcctl version
+kcctl registry sync --help
 kcctl registry export --help
 kcctl registry import --help
 ```
 
 `registry export` 的默认目录为当前工作目录下的 `offline`，生成完整发行归档和独立
 Registry 小包。默认读取 kcctl 内置清单。`--manifest` 用于显式覆盖清单。
+从可信渠道独立获取并校验同版 `release-lock-<version>.yaml`，在各测试机保存为
+`$KC_TEST_DIR/release-lock.yaml`，不得用归档内的副本代替。
 
 ## 共同的部署配置
 
@@ -119,7 +122,7 @@ kcctl registry deploy \
 curl -fsS "http://$KC_TEST_SERVER:$KC_TEST_REGISTRY_PORT/v2/"
 ```
 
-预期通过 GHCR 中的 `package-bootstrap-registry` 获取目标架构的 Registry 二进制，
+预期通过 GHCR 中的 `package-v2-bootstrap-registry` 获取目标架构的 Registry 二进制，
 服务 active，`/v2/` 返回 200。保存取包地址、实际二进制版本及服务配置。
 
 2. 从空缓存部署平台，保存完整退出码和日志。
@@ -198,7 +201,7 @@ Release 一致。新版本尚未上传 OSS 时，记录下载子步骤的实际�
 ```bash
 mkdir -p "$KC_TEST_DIR/export"
 cd "$KC_TEST_DIR/export"
-kcctl registry export
+kcctl registry export --release-lock "$KC_TEST_DIR/release-lock.yaml"
 ls -lh offline
 ```
 
@@ -207,13 +210,13 @@ ls -lh offline
 ```text
 offline/
   registry-3.1.1.tar.gz
-  kubeclipper-offline-v2.0.11.tar.gz
+  kubeclipper-offline-v2.0.12.tar.gz
 ```
 
 2. 核对导出日志覆盖所有发行清单中的仓库/tag，并保留源索引的所有架构。
    使用 `KCZONE=cn` 验证从阿里云导出，使用 `--package-registry` 验证自定义源覆盖。
    外部清单覆盖作为独立子步骤执行并单独记录。
-3. 将同版本 kcctl、两个归档和本轮文件校验记录传输到离线部署机器。逐文件核对
+3. 将同版本 kcctl、可信发行锁、两个归档和本轮文件校验记录传输到离线部署机器。逐文件核对
    传输前后 SHA256，保存源、目标机器及传输退出码。
 
 ### 隔离公网与 Registry 自举
@@ -266,6 +269,7 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy KCZONE
 kcctl registry deploy \
   --node "$KC_TEST_SERVER" --pk-file "$KC_TEST_SSH_KEY" \
   --bundle "$KC_TEST_DIR/materials/registry-3.1.1.tar.gz" \
+  --release-lock "$KC_TEST_DIR/release-lock.yaml" \
   --registry-port "$KC_TEST_REGISTRY_PORT" \
   --data-root "$KC_TEST_DIR/registry-offline"
 curl -fsS "http://$KC_TEST_SERVER:$KC_TEST_REGISTRY_PORT/v2/"
@@ -290,6 +294,7 @@ package manifest 中的二进制摘要与归档内容一致。
 ```bash
 kcctl registry import \
   --bundle "$KC_TEST_DIR/materials/kubeclipper-offline-$KC_VERSION.tar.gz" \
+  --release-lock "$KC_TEST_DIR/release-lock.yaml" \
   --target "$KC_TEST_LOCAL_REGISTRY" --target-scheme http --arch all
 ```
 
@@ -309,7 +314,7 @@ python3 "$KC_TEST_DIR/scripts/verify-offline-import.py" \
 SHA256，断言每个 tag 包含 linux/amd64 与 linux/arm64。全量读取期间保持公网隔离。
 
 2. 原样重复上述导入命令，覆盖 `1.1-07` 离线归档变体的幂等检查。预期 copied 为 0，全部 tag 跳过，
-   所有内容一致。在线 `registry import` 的同源重复导入对应 `1.1-07`。
+   所有内容一致。在线 `registry sync` 的同源重复同步对应 `1.1-07`。
    随后在独立测试命名空间执行下表负例。每项同时核对非零退出码与错误关键字，
    再检查正式测试仓库的内容摘要。
 
@@ -334,10 +339,12 @@ SHA256，断言每个 tag 包含 linux/amd64 与 linux/arm64。全量读取期�
 
 ```bash
 KCZONE=cn kcctl deploy --deploy-config "$KC_TEST_DIR/deploy.yaml" --assumeyes \
+  --release-lock "$KC_TEST_DIR/release-lock.yaml" \
   --package-registry "$KC_TEST_LOCAL_REGISTRY" --package-registry-scheme http
 kcctl login --host "https://$KC_TEST_SERVER:8080" --username admin \
   --password "$KC_TEST_ADMIN_PASSWORD"
 kcctl join --agent "$KC_TEST_WORKER" --pk-file "$KC_TEST_SSH_KEY" \
+  --release-lock "$KC_TEST_DIR/release-lock.yaml" \
   --ip-detect "interface=$KC_TEST_IFACE" --node-ip-detect "interface=$KC_TEST_IFACE"
 kcctl get node -o json
 kcctl get registry -o json

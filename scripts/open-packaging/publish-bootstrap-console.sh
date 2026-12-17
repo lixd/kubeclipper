@@ -15,7 +15,7 @@ Usage:
   publish-bootstrap-console.sh --version <version> [flags]
 
 Publishes:
-  <registry-prefix>/package-bootstrap-console:<version>
+  <registry-prefix>/package-v2-bootstrap-console:<version>
 
 Contents:
   caddy

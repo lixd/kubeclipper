@@ -22,10 +22,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	utilversion "k8s.io/apimachinery/pkg/util/version"
 )
 
 const (
-	PackageRepositoryPrefix = "package-"
+	PackageRepositoryPrefix = "package-v2-"
+	PackageSchemaVersion    = 2
 	ChartRepositoryPrefix   = "kubeclipper/charts"
 )
 
@@ -46,11 +49,14 @@ var helmChartComponents = []HelmChartComponent{
 }
 
 type PackageManifestFile struct {
-	Name      string       `json:"name"`
-	File      string       `json:"file"`
-	MediaType string       `json:"mediaType,omitempty"`
-	Digest    string       `json:"digest,omitempty"`
-	Transport TransportRef `json:"transport,omitempty"`
+	LayerDigest string `json:"layerDigest,omitempty"`
+	// FileDigest pins the original archive bytes; Digest pins the unpacked payload.
+	FileDigest string       `json:"fileDigest,omitempty"`
+	Name       string       `json:"name"`
+	File       string       `json:"file"`
+	MediaType  string       `json:"mediaType,omitempty"`
+	Digest     string       `json:"digest,omitempty"`
+	Transport  TransportRef `json:"transport,omitempty"`
 }
 
 type PackageManifestPlatform struct {
@@ -140,6 +146,28 @@ func sortedRepositoryKeys(repositories map[string]struct{}) []string {
 	return result
 }
 
+// HelmChartTag encodes SemVer build metadata because OCI tags cannot contain '+'.
+func HelmChartTag(version string) (string, error) {
+	if !strings.Contains(version, "+") {
+		return version, nil
+	}
+	if _, err := utilversion.ParseSemantic(version); err != nil {
+		return "", fmt.Errorf("invalid Helm chart version %q: %w", version, err)
+	}
+	return strings.Replace(version, "+", "_", 1), nil
+}
+
+func helmChartVersion(tag string) string {
+	if !strings.Contains(tag, "_") {
+		return tag
+	}
+	version := strings.Replace(tag, "_", "+", 1)
+	if _, err := utilversion.ParseSemantic(version); err != nil {
+		return tag
+	}
+	return version
+}
+
 func DerivePackageEntriesFromHelmChart(ref PackageRef, component HelmChartComponent, archs []string) ([]PackageEntry, error) {
 	if ref.Registry == "" {
 		return nil, fmt.Errorf("registry is required")
@@ -160,12 +188,13 @@ func DerivePackageEntriesFromHelmChart(ref PackageRef, component HelmChartCompon
 		return nil, fmt.Errorf("archs are required")
 	}
 	refString := packageRef(ref.Registry, ref.Repository, ref.Tag)
+	version := helmChartVersion(ref.Tag)
 	entries := make([]PackageEntry, 0, len(archs))
 	for _, arch := range archs {
 		entry := PackageEntry{
 			Kind:           component.Kind,
 			Name:           component.Name,
-			Version:        ref.Tag,
+			Version:        version,
 			OS:             DefaultPackageOS,
 			Arch:           arch,
 			ContentProfile: component.Profile,
@@ -212,7 +241,7 @@ func DerivePackageEntryFromManifest(ref PackageRef, manifest PackageManifest) (P
 	if !IsPackageRepository(ref.Repository) || ref.Repository != PackageRepository(kind, name) {
 		return PackageEntry{}, fmt.Errorf("manifest identity %s/%s does not match package repository %q", kind, name, ref.Repository)
 	}
-	if manifest.SchemaVersion != 1 {
+	if manifest.SchemaVersion != PackageSchemaVersion {
 		return PackageEntry{}, fmt.Errorf("unsupported package manifest schemaVersion %d", manifest.SchemaVersion)
 	}
 	if manifest.Version != ref.Tag {

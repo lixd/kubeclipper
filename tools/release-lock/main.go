@@ -7,7 +7,7 @@
  */
 
 // Command release-lock captures qualification evidence once. Release jobs
-// promote the resulting bytes and must never run this command again.
+// must only verify the approved bytes, never regenerate them.
 package main
 
 import (
@@ -24,6 +24,7 @@ import (
 
 func main() {
 	input := flag.String("manifest", "", "assembled release manifest")
+	verify := flag.String("verify-lock", "", "validate an existing release lock without accessing a registry")
 	flag.Parse()
 	if *input == "" {
 		log.Fatal("--manifest is required")
@@ -31,6 +32,16 @@ func main() {
 	m, err := releasemanifest.Load(*input)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *verify != "" {
+		data, err := os.ReadFile(*verify)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = m.BindLock(data); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	lock, err := m.Qualify([]crane.Option{crane.WithAuthFromKeychain(authn.DefaultKeychain)})
 	if err != nil {

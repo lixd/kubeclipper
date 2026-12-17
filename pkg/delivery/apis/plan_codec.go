@@ -19,6 +19,8 @@ package apis
 import (
 	"encoding/json"
 	"fmt"
+	"path"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -47,5 +49,16 @@ func DecodeResolvedArtifactPlan(raw *runtime.RawExtension) (*ResolvedArtifactPla
 	if err := json.Unmarshal(raw.Raw, plan); err != nil {
 		return nil, fmt.Errorf("decode resolved package plan: %w", err)
 	}
+	for _, c := range plan.Components {
+		if c.Transport.Type == TransportOCI && IsLegacyPackageReference(c.Transport.Ref) {
+			return nil, fmt.Errorf("legacy package plan for %s: resolve a new plan from the v2 inventory", c.Name)
+		}
+	}
 	return plan, nil
+}
+
+func IsLegacyPackageReference(ref string) bool {
+	repo, _, _ := strings.Cut(path.Base(ref), "@")
+	repo, _, _ = strings.Cut(repo, ":")
+	return strings.HasPrefix(repo, "package-") && !IsPackageRepository(repo)
 }

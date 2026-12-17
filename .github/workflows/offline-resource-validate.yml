@@ -13,7 +13,7 @@ on:
       - "scripts/open-packaging/**"
       - "scripts/get-kubeclipper.sh"
       - ".github/workflows/release.yml"
-      - ".github/workflows/sync-script.yml"
+      - ".github/workflows/sync-acr.yml"
       - ".github/workflows/offline-resource-validate.yml"
       - ".github/workflows/*publish-*.yml"
       - "docs/superpowers/specs/*offline-package*"
@@ -145,8 +145,8 @@ jobs:
       - name: Complete release assembly test
         run: scripts/open-packaging/tests/release-assembly-test.sh
 
-      - name: Runtime image tag immutability test
-        run: scripts/open-packaging/tests/push-runtime-images-immutability-test.sh
+      - name: Runtime image tag update test
+        run: scripts/open-packaging/tests/push-runtime-images-test.sh
 
       - name: Skopeo release manifest verification test
         run: scripts/open-packaging/tests/verify-release-manifest-skopeo-test.sh

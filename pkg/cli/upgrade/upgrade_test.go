@@ -19,12 +19,8 @@
 package upgrade
 
 import (
-	"archive/tar"
-	"bytes"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,13 +30,11 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/crane"
 	registryserver "github.com/google/go-containerregistry/pkg/registry"
-	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/stretchr/testify/require"
 
 	cmdoptions "github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 )
@@ -61,8 +55,8 @@ artifacts:
       kind: bootstrap
       name: kubeclipper
       version: v2.0.3-rc.4
-    source: registry.internal:5000/package-bootstrap-kubeclipper:v2.0.3-rc.4
-    target: package-bootstrap-kubeclipper:v2.0.3-rc.4
+    source: registry.internal:5000/package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
+    target: package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
     platforms:
       - linux/amd64
       - linux/arm64
@@ -73,8 +67,8 @@ artifacts:
       kind: bootstrap
       name: console
       version: v2.0.3-rc.4
-    source: registry.internal:5000/package-bootstrap-console:v2.0.3-rc.4
-    target: package-bootstrap-console:v2.0.3-rc.4
+    source: registry.internal:5000/package-v2-bootstrap-console:v2.0.3-rc.4
+    target: package-v2-bootstrap-console:v2.0.3-rc.4
     platforms:
       - linux/amd64
       - linux/arm64
@@ -107,8 +101,8 @@ artifacts:
       kind: bootstrap
       name: kubeclipper
       version: v2.0.3-rc.4
-    source: registry.internal:5000/package-bootstrap-kubeclipper:v2.0.3-rc.4
-    target: package-bootstrap-kubeclipper:v2.0.3-rc.4
+    source: registry.internal:5000/package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
+    target: package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
     platforms:
       - linux/amd64
       - linux/arm64
@@ -184,7 +178,7 @@ func TestBootstrapConsoleArtifact(t *testing.T) {
 	if artifact.Component.Name != "console" || artifact.Component.Version != "v2.0.3-rc.4" {
 		t.Fatalf("unexpected console artifact component %+v", artifact.Component)
 	}
-	if artifact.Target != "package-bootstrap-console:v2.0.3-rc.4" {
+	if artifact.Target != "package-v2-bootstrap-console:v2.0.3-rc.4" {
 		t.Fatalf("unexpected artifact target %q", artifact.Target)
 	}
 }
@@ -268,7 +262,7 @@ func TestBootstrapKubeClipperArtifact(t *testing.T) {
 	if artifact.Component.Version != "v2.0.3-rc.4" {
 		t.Fatalf("unexpected component version %q", artifact.Component.Version)
 	}
-	if artifact.Target != "package-bootstrap-kubeclipper:v2.0.3-rc.4" {
+	if artifact.Target != "package-v2-bootstrap-kubeclipper:v2.0.3-rc.4" {
 		t.Fatalf("unexpected artifact target %q", artifact.Target)
 	}
 }
@@ -280,7 +274,7 @@ func TestManifestArtifactKeepsTargetPathAndTag(t *testing.T) {
 	manifest := parseTestManifest(t)
 	artifact := manifest.BootstrapKubeClipperArtifact()
 	wantRef := manifest.Registries.Package + "/" + artifact.Target
-	if wantRef != "registry.internal:5000/package-bootstrap-kubeclipper:v2.0.3-rc.4" {
+	if wantRef != "registry.internal:5000/package-v2-bootstrap-kubeclipper:v2.0.3-rc.4" {
 		t.Fatalf("target reference %q does not keep the manifest repository path and tag", wantRef)
 	}
 	if !strings.Contains(artifact.Target, ":") {
@@ -416,42 +410,14 @@ func TestFetchConsoleFromSingleArchitectureMirrorUsesTag(t *testing.T) {
 	version := "v1.6.1"
 	payload := []byte("console binary fixture")
 	manifest := deliveryapis.PackageManifest{
-		SchemaVersion: 1, Kind: "bootstrap", Name: "console", Version: version,
+		SchemaVersion: 2, Kind: "bootstrap", Name: "console", Version: version,
 		SourceRevision: strings.Repeat("a", 40), ContentProfile: "binary",
 		Platform: deliveryapis.PackageManifestPlatform{OS: "linux", Arch: "amd64"},
 		Contents: []deliveryapis.PackageManifestFile{{Name: "caddy", File: "caddy",
 			Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(payload))}},
 	}
-	data, err := json.Marshal(manifest)
-	require.NoError(t, err)
-	var archive bytes.Buffer
-	tw := tar.NewWriter(&archive)
-	for _, file := range []struct {
-		name string
-		data []byte
-	}{{"opt/kubeclipper/resource/kc-package-manifest.json", data}, {"opt/kubeclipper/resource/caddy", payload}} {
-		require.NoError(t, tw.WriteHeader(&tar.Header{Name: file.name, Mode: 0755, Size: int64(len(file.data))}))
-		_, err = tw.Write(file.data)
-		require.NoError(t, err)
-	}
-	require.NoError(t, tw.Close())
-	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(archive.Bytes())), nil
-	})
-	require.NoError(t, err)
-	image, err := mutate.AppendLayers(empty.Image, layer)
-	require.NoError(t, err)
-	config, err := image.ConfigFile()
-	require.NoError(t, err)
-	config.OS, config.Architecture = "linux", "amd64"
-	config.Config.Labels = map[string]string{
-		"org.opencontainers.image.title":    "bootstrap/console",
-		"org.opencontainers.image.version":  version,
-		"org.opencontainers.image.revision": strings.Repeat("a", 40),
-	}
-	image, err = mutate.ConfigFile(image, config)
-	require.NoError(t, err)
-	target := "package-bootstrap-console:" + version
+	image := imagetest.Build(t, manifest, map[string][]byte{"caddy": payload})
+	target := "package-v2-bootstrap-console:" + version
 	require.NoError(t, crane.Push(image, registry+"/"+target, crane.Insecure))
 	o := &UpgradeOptions{registry: registry, targetVersion: "v2.0.11",
 		registryConfig: &deliveryregistry.Config{Registry: registry, Scheme: deliveryregistry.SchemeHTTP}}

@@ -25,18 +25,41 @@ import (
 
 const testDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
+func TestHelmChartVersionMapping(t *testing.T) {
+	for tag, version := range map[string]string{
+		"3.31.5":           "3.31.5",
+		"3.31.5_build.7":   "3.31.5+build.7",
+		"3.31.5_build.8":   "3.31.5+build.8",
+		"v1.0.0-rc.1_ci-2": "v1.0.0-rc.1+ci-2",
+		"custom_tag":       "custom_tag",
+		"1.2.3_a_b":        "1.2.3_a_b",
+		"1.2.3_":           "1.2.3_",
+		"1.2.3_a..b":       "1.2.3_a..b",
+	} {
+		if got := helmChartVersion(tag); got != version {
+			t.Errorf("decoded %q as %q, want %q", tag, got, version)
+		}
+		if got, err := HelmChartTag(version); err != nil || got != tag {
+			t.Errorf("encoded %q as %q, %v; want %q", version, got, err, tag)
+		}
+	}
+	if _, err := HelmChartTag("1.2.3+bad_tag"); err == nil {
+		t.Fatal("accepted invalid build metadata")
+	}
+}
+
 func TestPackageRepository(t *testing.T) {
 	for _, tc := range []struct{ kind, name, want string }{
-		{"bootstrap", "kubeclipper", "package-bootstrap-kubeclipper"},
-		{"cri", "containerd", "package-containerd"},
-		{"cni", "calico", "package-calico"},
-		{"k8s", "k8s", "package-k8s"},
+		{"bootstrap", "kubeclipper", "package-v2-bootstrap-kubeclipper"},
+		{"cri", "containerd", "package-v2-containerd"},
+		{"cni", "calico", "package-v2-calico"},
+		{"k8s", "k8s", "package-v2-k8s"},
 	} {
 		if got := PackageRepository(tc.kind, tc.name); got != tc.want || !IsPackageRepository(got) {
 			t.Fatalf("PackageRepository(%q, %q) = %q, want %q", tc.kind, tc.name, got, tc.want)
 		}
 	}
-	for _, repository := range []string{"library/nginx", "package-", "package-bootstrap-", "package-cri/containerd", "kubeclipper/packages/cri/containerd"} {
+	for _, repository := range []string{"library/nginx", "package-", "package-v2-bootstrap-", "package-cri/containerd", "kubeclipper/packages/cri/containerd"} {
 		if IsPackageRepository(repository) {
 			t.Fatalf("accepted invalid package repository %q", repository)
 		}
@@ -52,10 +75,10 @@ func TestSupportPolicyRepositories(t *testing.T) {
 		},
 	}}
 	want := []string{
-		"package-calico",
-		"package-containerd",
-		"package-k8s",
-		"package-kubectl-terminal",
+		"package-v2-calico",
+		"package-v2-containerd",
+		"package-v2-k8s",
+		"package-v2-kubectl-terminal",
 	}
 	if got := SupportPolicyRepositories(policy); !reflect.DeepEqual(got, want) {
 		t.Fatalf("SupportPolicyRepositories() = %v, want %v", got, want)
@@ -65,11 +88,11 @@ func TestSupportPolicyRepositories(t *testing.T) {
 func TestDerivePackageEntryFromManifest(t *testing.T) {
 	entry, err := DerivePackageEntryFromManifest(PackageRef{
 		Registry:   "registry.local:5000",
-		Repository: "package-containerd",
+		Repository: "package-v2-containerd",
 		Tag:        "2.1.0",
 		Digest:     testDigest,
 	}, PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cri",
 		Name:           "containerd",
 		Version:        "2.1.0",
@@ -95,7 +118,7 @@ func TestDerivePackageEntryFromManifest(t *testing.T) {
 	if entry.OS != "linux" || entry.Arch != "amd64" {
 		t.Fatalf("entry platform = %s/%s", entry.OS, entry.Arch)
 	}
-	if entry.Transport.Ref != "registry.local:5000/package-containerd:2.1.0" {
+	if entry.Transport.Ref != "registry.local:5000/package-v2-containerd:2.1.0" {
 		t.Fatalf("transport ref = %q", entry.Transport.Ref)
 	}
 	if entry.Transport.Digest != testDigest {
@@ -115,11 +138,11 @@ func TestDerivePackageEntryFromManifest(t *testing.T) {
 func TestDerivePackageEntryFromManifestRejectsIdentityMismatch(t *testing.T) {
 	_, err := DerivePackageEntryFromManifest(PackageRef{
 		Registry:   "registry.local",
-		Repository: "package-containerd",
+		Repository: "package-v2-containerd",
 		Tag:        "2.1.0",
 		Digest:     testDigest,
 	}, PackageManifest{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		Kind:          "cri",
 		Name:          "docker",
 		Version:       "2.1.0",
@@ -137,11 +160,11 @@ func TestDerivePackageEntryFromManifestRejectsIdentityMismatch(t *testing.T) {
 func TestDerivePackageEntryFromManifestRejectsMissingArch(t *testing.T) {
 	_, err := DerivePackageEntryFromManifest(PackageRef{
 		Registry:   "registry.local",
-		Repository: "package-containerd",
+		Repository: "package-v2-containerd",
 		Tag:        "2.1.0",
 		Digest:     testDigest,
 	}, PackageManifest{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		Kind:          "cri",
 		Name:          "containerd",
 		Version:       "2.1.0",

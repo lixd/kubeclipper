@@ -36,30 +36,26 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 )
 
-const importLongDescription = `
- Import release artifacts into a target registry, verifying digests and refusing
- to overwrite a tag with different content. The default source is the embedded
- release inventory. Use --manifest to select another online release or --bundle
- to import an offline archive created by 'kcctl registry export'.
+const syncLongDescription = `
+ Copy release artifacts between registries. Skip matching tags and update
+ changed tags, verifying each write. Use one writer per destination.
+ The default source is the embedded release inventory. Use --manifest to
+ select another online release.
 
  This is the supported way to mirror official KubeClipper releases into an
- internal or air-gapped registry for use with 'kcctl deploy --package-registry'.`
+ internal registry for use with 'kcctl deploy --package-registry'.`
 
-const importExample = `
+const syncExample = `
   # Mirror a release into a private registry
-  kcctl registry import --manifest release-manifest.yaml --target harbor.internal/kubeclipper
+  kcctl registry sync --manifest release-manifest.yaml --release-lock release-lock.yaml --target harbor.internal/kubeclipper
 
   # Mirror with credentials on both sides and a single architecture
-  kcctl registry import --manifest release-manifest.yaml --target harbor.internal/kubeclipper \
+  kcctl registry sync --target harbor.internal/kubeclipper \
     --target-username robot --target-password-file /tmp/harbor.pw \
     --source-username user --source-password token --arch amd64
 
-  # Export a release, then import its offline archive
-  kcctl registry export --output ./offline && \
-    kcctl registry import --bundle ./offline/kubeclipper-offline-vX.Y.Z.tar.gz --target registry.internal/kubeclipper
-
   # Show what would be copied without touching any registry
-  kcctl registry import --manifest release-manifest.yaml --target harbor.internal/kubeclipper --dry-run`
+  kcctl registry sync --release-lock release-lock.yaml --target harbor.internal/kubeclipper --dry-run`
 
 type ImportOptions struct {
 	lockPath string
@@ -68,56 +64,109 @@ type ImportOptions struct {
 	BundlePath      string
 	ManifestPath    string
 	PackageRegistry string
+	ImageRegistry   string
 	Target          string
+	ImageTarget     string
+	ImageFiles      deliveryregistry.FileOptions
 	Arch            string
+	Jobs            int
 	DryRun          bool
 	TargetFiles     deliveryregistry.FileOptions
 	SourceUser      string
 	SourcePassword  string
+	SourceFiles     deliveryregistry.FileOptions
 }
 
 func NewCmdRegistryImport(o *RegistryOptions) *cobra.Command {
+	cmd, opts := newTransferCommand(o, "import")
+	cmd.Use = "import --bundle <release.tar.gz> --target <registry> [flags]"
+	cmd.Short = "import an offline release bundle into a registry, updating changed tags; use registry sync for online sources"
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return fmt.Errorf("%w; use kcctl registry sync for online sources", err)
+	})
+	cmd.Example = "  kcctl registry import --bundle ./offline/kubeclipper-offline-vX.Y.Z.tar.gz --release-lock release-lock.yaml --target registry.internal/kubeclipper"
+	cmd.Flags().StringVar(&opts.BundlePath, "bundle", "", "offline release bundle created by kcctl registry export")
+	return cmd
+}
+
+func NewCmdRegistrySync(o *RegistryOptions) *cobra.Command {
+	cmd, opts := newTransferCommand(o, "sync")
+	cmd.Use = "sync [--manifest <release-manifest.yaml>] --target <registry> [flags]"
+	cmd.Short = "synchronize a release between registries"
+	cmd.Long, cmd.Example = syncLongDescription, syncExample
+	opts.addSourceFlags(cmd)
+	return cmd
+}
+
+func newTransferCommand(o *RegistryOptions, operation string) (*cobra.Command, *ImportOptions) {
 	opts := &ImportOptions{IOStreams: o.IOStreams}
 	cmd := &cobra.Command{
-		Use:     "import [--manifest <release-manifest.yaml> | --bundle <release.tar.gz>] --target <registry> [flags]",
-		Short:   "import release artifacts from online registries or an offline bundle",
-		Long:    importLongDescription,
-		Example: importExample,
-		Args:    cobra.NoArgs,
-		Run: func(cmd *cobra.Command, args []string) {
-			utils.CheckErr(opts.ValidateArgs())
-			utils.CheckErr(opts.Run(cmd))
+		Use:  operation,
+		Args: cobra.NoArgs,
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Jobs < 1 {
+				return fmt.Errorf("--jobs must be positive")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if operation == "import" && opts.BundlePath == "" {
+				return fmt.Errorf("import requires --bundle; use kcctl registry sync for online sources")
+			}
+			if err := opts.ValidateArgs(); err != nil {
+				return err
+			}
+			return opts.Run(cmd)
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
-	cmd.Flags().StringVar(&opts.ManifestPath, "manifest", "", "release manifest file overriding the embedded release inventory")
-	cmd.Flags().StringVar(&opts.PackageRegistry, "package-registry", "", "source registry prefix overriding KCZONE and manifest locations")
-	cmd.Flags().StringVar(&opts.BundlePath, "bundle", "", "offline OCI release bundle exported by kcctl registry export.")
-	cmd.Flags().StringVar(&opts.Target, "target", "", "target registry prefix, e.g. harbor.internal/kubeclipper. Required.")
-	cmd.Flags().StringVar(&opts.Arch, "arch", "all", "architecture to import: amd64, arm64 or all")
+	opts.addMirrorFlags(cmd)
+	cmd.Flags().Lookup("arch").Usage += ". A single-architecture update replaces a nonmatching tag with one image"
+	cmd.Flags().IntVar(&opts.Jobs, "jobs", 1, "maximum concurrent copy targets (not HTTP requests)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "print the copy plan without contacting registries")
-	cmd.Flags().StringVar(&opts.TargetFiles.Scheme, "target-scheme", "https", "target registry transport scheme: https or http")
-	cmd.Flags().StringVar(&opts.TargetFiles.Username, "target-username", "", "target registry username or robot account")
-	cmd.Flags().StringVar(&opts.TargetFiles.PasswordFile, "target-password-file", "", "file containing the target registry password or token")
-	cmd.Flags().StringVar(&opts.TargetFiles.CAFile, "target-ca-file", "", "PEM CA file used to verify the target registry")
-	cmd.Flags().BoolVar(&opts.TargetFiles.SkipTLSVerify, "target-skip-tls-verify", false, "skip target TLS verification (not recommended)")
+	return cmd, opts
+}
+
+func (opts *ImportOptions) addSourceFlags(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&opts.ManifestPath, "manifest", "", "local release manifest file")
+	cmd.Flags().StringVar(&opts.PackageRegistry, "package-registry", "", "source registry prefix overriding KCZONE and manifest locations")
+	cmd.Flags().StringVar(&opts.ImageRegistry, "image-registry", "", "separate source prefix for runtime images")
 	cmd.Flags().StringVar(&opts.SourceUser, "source-username", "", "source registry username (default: anonymous)")
 	cmd.Flags().StringVar(&opts.SourcePassword, "source-password", "", "source registry password or token")
+	cmd.Flags().StringVar(&opts.SourceFiles.Scheme, "source-scheme", "", "source registry scheme: https or http")
+	cmd.Flags().StringVar(&opts.SourceFiles.CAFile, "source-ca-file", "", "PEM CA file for the source registry")
+}
 
+func (opts *ImportOptions) addMirrorFlags(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&opts.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
+	cmd.Flags().StringVar(&opts.Target, "target", "", "target registry prefix, e.g. harbor.internal/kubeclipper. Required.")
+	cmd.Flags().StringVar(&opts.ImageTarget, "image-target", "", "separate registry prefix for runtime images only")
+	cmd.Flags().StringVar(&opts.Arch, "arch", "all", "architecture: amd64, arm64 or all")
+	addTargetFlags(cmd, "target", "https", &opts.TargetFiles)
+	addTargetFlags(cmd, "image-target", "", &opts.ImageFiles)
 	utils.CheckErr(cmd.MarkFlagRequired("target"))
-	return cmd
+}
+
+func addTargetFlags(cmd *cobra.Command, prefix, scheme string, files *deliveryregistry.FileOptions) {
+	cmd.Flags().StringVar(&files.Scheme, prefix+"-scheme", scheme, "registry transport scheme: https or http")
+	cmd.Flags().StringVar(&files.Username, prefix+"-username", "", "registry username or robot account")
+	cmd.Flags().StringVar(&files.PasswordFile, prefix+"-password-file", "", "file containing the registry password or token")
+	cmd.Flags().StringVar(&files.CAFile, prefix+"-ca-file", "", "PEM CA file used to verify the registry")
+	cmd.Flags().BoolVar(&files.SkipTLSVerify, prefix+"-skip-tls-verify", false, "skip TLS verification (not recommended)")
 }
 
 func (o *ImportOptions) ValidateArgs() error {
 	if o.ManifestPath != "" && o.BundlePath != "" {
 		return fmt.Errorf("--manifest and --bundle are mutually exclusive")
 	}
-	if o.BundlePath != "" && (o.SourceUser != "" || o.SourcePassword != "" || o.PackageRegistry != "") {
+	if o.BundlePath != "" && (o.SourceUser != "" || o.SourcePassword != "" || o.PackageRegistry != "" || o.ImageRegistry != "" || o.SourceFiles.Specified()) {
 		return fmt.Errorf("source registry options cannot be used with --bundle")
 	}
 	if o.Target == "" {
 		return fmt.Errorf("--target is required")
+	}
+	if o.ImageTarget == "" && o.ImageFiles.Specified() {
+		return fmt.Errorf("--image-target is required with image target options")
 	}
 	switch o.Arch {
 	case "amd64", "arm64", "all":
@@ -154,36 +203,34 @@ func (o *ImportOptions) Run(_ *cobra.Command) error {
 			return fmt.Errorf("a release bundle is required for import; the Registry bootstrap bundle is only for registry deploy")
 		}
 	} else {
-		manifest, err = releasemanifest.Load(o.ManifestPath)
+		manifest, err = o.loadSource(ctx)
 		if err != nil {
-			return err
-		}
-		manifest, err = manifest.WithRegistry(o.PackageRegistry)
-		if err != nil {
-			return err
-		}
-		if err = manifest.LoadLock(ctx, o.lockPath, releasemanifest.Downloader{}, o.PackageRegistry == "" && o.ManifestPath == ""); err != nil {
 			return err
 		}
 	}
 	if o.DryRun {
-		printImportPlan(o.Out, manifest, o.Target, o.Arch)
+		if err = manifest.ValidateDestinations(o.Target, o.ImageTarget); err != nil {
+			return err
+		}
+		printImportPlan(o.Out, manifest, o.Target, o.ImageTarget, o.Arch)
 		return nil
 	}
 
-	targetConfig, err := o.resolveTargetConfig()
+	targetConfig, imageConfig, err := o.resolveTargets()
 	if err != nil {
 		return err
 	}
-	sourceOptions, err := o.sourceCraneOptions(ctx)
+	sourceOptions, err := o.sourceCraneOptions(ctx, manifest)
 	if err != nil {
 		return err
 	}
 
 	result, err := releasemanifest.Sync(ctx, manifest, &releasemanifest.SyncOptions{
 		Registry:      o.Target,
+		Jobs:          o.Jobs,
 		Arch:          o.Arch,
 		Config:        targetConfig,
+		ImageConfig:   imageConfig,
 		Out:           o.Out,
 		SourceOptions: sourceOptions,
 		Bundle:        bundle,
@@ -191,9 +238,23 @@ func (o *ImportOptions) Run(_ *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(o.Out, "import complete: %d copied, %d skipped (already present with matching digest)\n",
+
+	operation := "sync"
+	if bundle != nil {
+		operation = "import"
+	}
+	fmt.Fprintf(o.Out, "%s complete: %d copied, %d skipped (already present with matching digest)\n", operation,
 		result.Copied, result.Skipped)
 	return nil
+}
+
+func (o *ImportOptions) resolveTargets() (*deliveryregistry.Config, *deliveryregistry.Config, error) {
+	config, err := o.resolveTargetConfig()
+	if err != nil || o.ImageTarget == "" {
+		return config, nil, err
+	}
+	images, err := o.ImageFiles.Resolve(o.ImageTarget)
+	return config, images, err
 }
 
 func (o *ImportOptions) resolveTargetConfig() (*deliveryregistry.Config, error) {
@@ -203,8 +264,38 @@ func (o *ImportOptions) resolveTargetConfig() (*deliveryregistry.Config, error) 
 	return deliveryregistry.Resolve(o.Target)
 }
 
-func (o *ImportOptions) sourceCraneOptions(ctx context.Context) ([]crane.Option, error) {
-	return sourceRegistryOptions(ctx, o.SourceUser, o.SourcePassword)
+func (o *ImportOptions) loadSource(ctx context.Context) (*releasemanifest.Manifest, error) {
+	manifest, err := releasemanifest.Load(o.ManifestPath)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err = manifest.WithRegistries(o.PackageRegistry, o.ImageRegistry)
+	if err != nil {
+		return nil, err
+	}
+	if err = manifest.LoadLock(ctx, o.lockPath, releasemanifest.Downloader{}, !o.DryRun && o.PackageRegistry == "" && o.ImageRegistry == "" && o.ManifestPath == ""); err != nil {
+		return nil, err
+	}
+	return manifest, nil
+}
+
+func (o *ImportOptions) sourceCraneOptions(ctx context.Context, m *releasemanifest.Manifest) ([]crane.Option, error) {
+	if o.SourceUser != "" || o.SourcePassword != "" {
+		packageHost, _ := deliveryregistry.SplitPrefix(m.Registries.Package)
+		imageHost, _ := deliveryregistry.SplitPrefix(m.Registries.Image)
+		if packageHost != imageHost {
+			return nil, fmt.Errorf("source credentials require a shared package and runtime registry host")
+		}
+	}
+	if !o.SourceFiles.Specified() {
+		return sourceRegistryOptions(ctx, o.SourceUser, o.SourcePassword)
+	}
+	cfg, err := o.SourceFiles.Resolve(m.Registries.Package)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Username, cfg.Password = o.SourceUser, o.SourcePassword
+	return cfg.CraneOptions(ctx)
 }
 
 func sourceRegistryOptions(ctx context.Context, username, password string) ([]crane.Option, error) {
@@ -219,12 +310,12 @@ func sourceRegistryOptions(ctx context.Context, username, password string) ([]cr
 	return opts, nil
 }
 
-func printImportPlan(out io.Writer, manifest *releasemanifest.Manifest, target, arch string) {
+func printImportPlan(out io.Writer, manifest *releasemanifest.Manifest, target, images, arch string) {
 	for _, artifact := range manifest.Artifacts {
 		if arch != "all" && !artifactSupportsArch(artifact, arch) {
 			continue
 		}
-		fmt.Fprintf(out, "would copy %s -> %s/%s\n", artifact.Source, target, artifact.Target)
+		fmt.Fprintf(out, "would copy %s -> %s\n", artifact.Source, artifact.Destination(target, images))
 	}
 }
 

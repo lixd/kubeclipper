@@ -25,7 +25,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -33,11 +32,9 @@ import (
 	"testing"
 
 	containerv1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/types"
 
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/downloader"
 )
 
@@ -102,7 +99,7 @@ func TestOCIArtifactFetcherRejectsTagOnlyReference(t *testing.T) {
 			Version: "v3.31.5",
 			Transport: deliveryapis.TransportRef{
 				Type: deliveryapis.TransportOCI,
-				Ref:  "registry.local:5000/package-calico:v3.31.5",
+				Ref:  "registry.local:5000/package-v2-calico:v3.31.5",
 			},
 			Contents: []deliveryapis.ArtifactContent{{Name: deliveryapis.ContentCharts}},
 		}},
@@ -129,7 +126,7 @@ func TestOCIArtifactFetcherRejectsMismatchedPinnedReference(t *testing.T) {
 			Version: "v3.31.5",
 			Transport: deliveryapis.TransportRef{
 				Type:   deliveryapis.TransportOCI,
-				Ref:    "registry.local:5000/package-calico:v3.31.5@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				Ref:    "registry.local:5000/package-v2-calico:v3.31.5@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				Digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 			},
 			Contents: []deliveryapis.ArtifactContent{{Name: deliveryapis.ContentCharts}},
@@ -171,7 +168,7 @@ func TestOCIArtifactFetcherDryRun(t *testing.T) {
 				Version: "v3.31.5",
 				Transport: deliveryapis.TransportRef{
 					Type:   deliveryapis.TransportOCI,
-					Ref:    "registry.local:5000/package-calico:v3.31.5",
+					Ref:    "registry.local:5000/package-v2-calico:v3.31.5",
 					Digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444",
 				},
 				Contents: []deliveryapis.ArtifactContent{
@@ -203,11 +200,11 @@ func TestOCIArtifactFetcherValidatesPackageManifest(t *testing.T) {
 	payload := testGzipPayload(t, "chart payload")
 	payloadDigest := mustPackageDigest(t, payload, deliveryapis.ContentCharts)
 	manifest := fetcherPackageManifest("calico", "v3.31.5", payloadDigest)
-	image := fetcherPackageImage(t, manifest, newStubLayer(payload, deliveryapis.MediaTypeChartsLayer))
+	image := fetcherPackageImage(t, manifest, payload)
 	manifestDigest := imageDigestString(t, image)
 	fetcher := NewOCIArtifactFetcher(false)
 	fetcher.PullImage = func(ref string) (containerv1.Image, error) {
-		if ref != "registry.local:5000/package-calico:v3.31.5@"+manifestDigest {
+		if ref != "registry.local:5000/package-v2-calico:v3.31.5@"+manifestDigest {
 			t.Fatalf("pull ref = %q", ref)
 		}
 		return image, nil
@@ -237,7 +234,7 @@ func TestOCIArtifactFetcherReusesDigestValidatedCache(t *testing.T) {
 	payload := testGzipPayload(t, "cached chart payload")
 	payloadDigest := mustPackageDigest(t, payload, deliveryapis.ContentCharts)
 	manifest := fetcherPackageManifest("calico", "v3.31.5", payloadDigest)
-	image := fetcherPackageImage(t, manifest, newStubLayer(payload, deliveryapis.MediaTypeChartsLayer))
+	image := fetcherPackageImage(t, manifest, payload)
 	manifestDigest := imageDigestString(t, image)
 	plan := fetcherPlanWithTransportDigest("calico", "v3.31.5", payloadDigest, manifestDigest)
 	defer os.RemoveAll(downloader.PackageDir("cni", "calico", "v3.31.5", "linux-amd64"))
@@ -268,7 +265,7 @@ func TestOCIArtifactFetcherReusesCacheWithoutResolverSlot(t *testing.T) {
 	payload := testGzipPayload(t, "cached extension payload")
 	payloadDigest := mustPackageDigest(t, payload, deliveryapis.ContentCharts)
 	manifest := fetcherPackageManifest("calico", "v3.31.5", payloadDigest)
-	image := fetcherPackageImage(t, manifest, newStubLayer(payload, deliveryapis.MediaTypeChartsLayer))
+	image := fetcherPackageImage(t, manifest, payload)
 	manifestDigest := imageDigestString(t, image)
 	plan := fetcherPlanWithTransportDigest("calico", "v3.31.5", payloadDigest, manifestDigest)
 	defer os.RemoveAll(downloader.PackageDir("cni", "calico", "v3.31.5", "linux-amd64"))
@@ -300,7 +297,7 @@ func TestOCIArtifactFetcherRejectsTamperedCache(t *testing.T) {
 	payload := testGzipPayload(t, "cached chart payload")
 	payloadDigest := mustPackageDigest(t, payload, deliveryapis.ContentCharts)
 	manifest := fetcherPackageManifest("calico", "v3.31.5", payloadDigest)
-	image := fetcherPackageImage(t, manifest, newStubLayer(payload, deliveryapis.MediaTypeChartsLayer))
+	image := fetcherPackageImage(t, manifest, payload)
 	manifestDigest := imageDigestString(t, image)
 	plan := fetcherPlanWithTransportDigest("calico", "v3.31.5", payloadDigest, manifestDigest)
 	packageDir := downloader.PackageDir("cni", "calico", "v3.31.5", "linux-amd64")
@@ -336,7 +333,7 @@ func TestOCIArtifactFetcherReusesVerifiedDigestAcrossReferences(t *testing.T) {
 	payload := testGzipPayload(t, "cached chart payload")
 	payloadDigest := mustPackageDigest(t, payload, deliveryapis.ContentCharts)
 	manifest := fetcherPackageManifest("calico", "v3.31.5", payloadDigest)
-	image := fetcherPackageImage(t, manifest, newStubLayer(payload, deliveryapis.MediaTypeChartsLayer))
+	image := fetcherPackageImage(t, manifest, payload)
 	manifestDigest := imageDigestString(t, image)
 	plan := fetcherPlanWithTransportDigest("calico", "v3.31.5", payloadDigest, manifestDigest)
 	defer os.RemoveAll(downloader.PackageDir("cni", "calico", "v3.31.5", "linux-amd64"))
@@ -352,7 +349,7 @@ func TestOCIArtifactFetcherReusesVerifiedDigestAcrossReferences(t *testing.T) {
 	} else {
 		_ = result.Release()
 	}
-	plan.Components[0].Transport.Ref = "mirror.local:5000/package-calico:v3.31.5"
+	plan.Components[0].Transport.Ref = "mirror.local:5000/package-v2-calico:v3.31.5"
 	if result, err := fetcher.Fetch(context.Background(), plan); err != nil {
 		t.Fatalf("Fetch() with changed reference error: %+v", err)
 	} else {
@@ -368,7 +365,7 @@ func TestOCIArtifactFetcherRejectsPulledDigestMismatch(t *testing.T) {
 	payload := testGzipPayload(t, "chart payload")
 	payloadDigest := mustPackageDigest(t, payload, deliveryapis.ContentCharts)
 	manifest := fetcherPackageManifest("calico", "v3.31.5", payloadDigest)
-	image := fetcherPackageImage(t, manifest, newStubLayer(payload, deliveryapis.MediaTypeChartsLayer))
+	image := fetcherPackageImage(t, manifest, payload)
 	fetcher := NewOCIArtifactFetcher(false)
 	fetcher.PullImage = func(ref string) (containerv1.Image, error) {
 		return image, nil
@@ -385,7 +382,7 @@ func TestOCIArtifactFetcherRejectsMismatchedPackageManifest(t *testing.T) {
 	payload := testGzipPayload(t, "chart payload")
 	payloadDigest := mustPackageDigest(t, payload, deliveryapis.ContentCharts)
 	manifest := fetcherPackageManifest("flannel", "v3.31.5", payloadDigest)
-	image := fetcherPackageImage(t, manifest, newStubLayer(payload, deliveryapis.MediaTypeChartsLayer))
+	image := fetcherPackageImage(t, manifest, payload)
 	manifestDigest := imageDigestString(t, image)
 	fetcher := NewOCIArtifactFetcher(false)
 	fetcher.PullImage = func(ref string) (containerv1.Image, error) {
@@ -409,61 +406,29 @@ func TestPayloadVerificationPreservesDigestSemantics(t *testing.T) {
 			if err := os.WriteFile(p, payload, 0600); err != nil {
 				t.Fatal(err)
 			}
-			expected := mustPackageDigest(t, payload, name)
-			if err := verifyPayload(context.Background(), p, name, expected); err != nil {
+			file := deliveryapis.PackageManifestFile{Name: name, Digest: mustPackageDigest(t, payload, name)}
+			if name != deliveryapis.ContentBinary {
+				sum := sha256.Sum256(payload)
+				file.FileDigest = "sha256:" + hex.EncodeToString(sum[:])
+			}
+			if err := verifyPayload(t.Context(), p, file); err != nil {
 				t.Fatal(err)
 			}
-			if err := verifyPayload(context.Background(), p, name, "sha256:"+strings.Repeat("a", 64)); err == nil {
+			if name != deliveryapis.ContentBinary {
+				payload[4] ^= 1 // gzip mtime changes without changing the decompressed payload.
+				if err := os.WriteFile(p, payload, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := verifyPayload(t.Context(), p, file); err == nil || !strings.Contains(err.Error(), "archive digest mismatch") {
+					t.Fatalf("expected archive digest mismatch, got %v", err)
+				}
+			}
+			file.Digest = "sha256:" + strings.Repeat("a", 64)
+			if err := verifyPayload(t.Context(), p, file); err == nil {
 				t.Fatal("bad digest accepted")
 			}
 		})
 	}
-}
-
-type stubLayer struct {
-	data           []byte
-	compressedData []byte
-	mediaType      types.MediaType
-	digest         containerv1.Hash
-}
-
-func newStubLayer(data []byte, mediaType string) stubLayer {
-	sum := sha256.Sum256(data)
-	return stubLayer{
-		data:      append([]byte(nil), data...),
-		mediaType: types.MediaType(mediaType),
-		digest: containerv1.Hash{
-			Algorithm: "sha256",
-			Hex:       hex.EncodeToString(sum[:]),
-		},
-	}
-}
-
-func (l stubLayer) Digest() (containerv1.Hash, error) {
-	return l.digest, nil
-}
-
-func (l stubLayer) DiffID() (containerv1.Hash, error) {
-	return l.digest, nil
-}
-
-func (l stubLayer) Compressed() (io.ReadCloser, error) {
-	if l.compressedData != nil {
-		return io.NopCloser(bytes.NewReader(l.compressedData)), nil
-	}
-	return io.NopCloser(bytes.NewReader(l.data)), nil
-}
-
-func (l stubLayer) Uncompressed() (io.ReadCloser, error) {
-	return io.NopCloser(bytes.NewReader(l.data)), nil
-}
-
-func (l stubLayer) Size() (int64, error) {
-	return int64(len(l.data)), nil
-}
-
-func (l stubLayer) MediaType() (types.MediaType, error) {
-	return l.mediaType, nil
 }
 
 func mustPackageDigest(t *testing.T, data []byte, contentName string) string {
@@ -517,7 +482,7 @@ func fetcherPlanWithTransportDigest(name, version, digest, transportDigest strin
 				OS:      deliveryapis.DefaultPackageOS,
 				Transport: deliveryapis.TransportRef{
 					Type:   deliveryapis.TransportOCI,
-					Ref:    "registry.local:5000/package-" + name + ":" + version,
+					Ref:    "registry.local:5000/package-v2-" + name + ":" + version,
 					Digest: transportDigest,
 				},
 				Contents: []deliveryapis.ArtifactContent{
@@ -544,7 +509,7 @@ func imageDigestString(t *testing.T, image containerv1.Image) string {
 
 func fetcherPackageManifest(name, version, digest string) deliveryapis.PackageManifest {
 	return deliveryapis.PackageManifest{
-		SchemaVersion:  1,
+		SchemaVersion:  2,
 		Kind:           "cni",
 		Name:           name,
 		Version:        version,
@@ -564,60 +529,9 @@ func fetcherPackageManifest(name, version, digest string) deliveryapis.PackageMa
 	}
 }
 
-func fetcherPackageImage(t *testing.T, manifest deliveryapis.PackageManifest, payload stubLayer) containerv1.Image {
+func fetcherPackageImage(t *testing.T, manifest deliveryapis.PackageManifest, payload []byte) containerv1.Image {
 	t.Helper()
-	layer := packageRootFSLayer(t, manifest, payload.data)
-	img, err := mutate.Append(empty.Image, mutate.Addendum{
-		Layer:     layer,
-		MediaType: types.OCILayer,
-	})
-	if err != nil {
-		t.Fatalf("append package rootfs layer: %+v", err)
-	}
-	return img
-}
-
-func packageRootFSLayer(t *testing.T, manifest deliveryapis.PackageManifest, payload []byte) stubLayer {
-	t.Helper()
-	manifestData, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatalf("marshal manifest: %+v", err)
-	}
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	for _, dir := range []string{"opt/", "opt/kubeclipper/", "opt/kubeclipper/resource/"} {
-		if err = tw.WriteHeader(&tar.Header{Name: dir, Typeflag: tar.TypeDir, Mode: 0755}); err != nil {
-			t.Fatalf("write dir: %+v", err)
-		}
-	}
-	if err = tw.WriteHeader(&tar.Header{
-		Name: "opt/kubeclipper/resource/kc-package-manifest.json",
-		Mode: 0644,
-		Size: int64(len(manifestData)),
-	}); err != nil {
-		t.Fatalf("write manifest header: %+v", err)
-	}
-	if _, err = tw.Write(manifestData); err != nil {
-		t.Fatalf("write manifest: %+v", err)
-	}
-	file := downloader.ChartFilename
-	if len(manifest.Contents) > 0 && manifest.Contents[0].File != "" {
-		file = manifest.Contents[0].File
-	}
-	if err = tw.WriteHeader(&tar.Header{
-		Name: "opt/kubeclipper/resource/" + file,
-		Mode: 0644,
-		Size: int64(len(payload)),
-	}); err != nil {
-		t.Fatalf("write payload header: %+v", err)
-	}
-	if _, err = tw.Write(payload); err != nil {
-		t.Fatalf("write payload: %+v", err)
-	}
-	if err = tw.Close(); err != nil {
-		t.Fatalf("close rootfs tar: %+v", err)
-	}
-	return newStubLayer(buf.Bytes(), string(types.OCILayer))
+	return imagetest.Build(t, manifest, map[string][]byte{manifest.Contents[0].File: payload})
 }
 
 func packageFilePayloadDigest(data []byte, contentName string) (string, error) {

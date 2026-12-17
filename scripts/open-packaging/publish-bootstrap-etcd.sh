@@ -15,7 +15,7 @@ Usage:
   publish-bootstrap-etcd.sh [flags]
 
 Publishes:
-  <registry-prefix>/package-bootstrap-etcd:<version>
+  <registry-prefix>/package-v2-bootstrap-etcd:<version>
 
 Contents:
   etcd

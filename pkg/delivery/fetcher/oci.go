@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -191,7 +190,7 @@ func planCachePaths(plan *deliveryapis.ResolvedArtifactPlan) []string {
 		}
 		var m containerv1.Manifest
 		if json.Unmarshal(data, &m) == nil {
-			for _, l := range m.Layers {
+			for _, l := range append(m.Layers, m.Config) {
 				paths = append(paths, filepath.Join(downloader.CacheDir(), "content", "blobs", l.Digest.Algorithm, l.Digest.Hex))
 			}
 		}
@@ -263,12 +262,8 @@ func platformDir(osName, arch string) string {
 	return osName + "-" + arch
 }
 
-func packageManifestPath() string {
-	return path.Join("opt/kubeclipper/resource", "kc-package-manifest.json")
-}
-
 func validateFetchedManifest(manifest deliveryapis.PackageManifest, component deliveryapis.ResolvedComponent, osName, arch string) error {
-	if manifest.SchemaVersion != 1 {
+	if manifest.SchemaVersion != deliveryapis.PackageSchemaVersion {
 		return fmt.Errorf("unsupported package manifest schemaVersion %d", manifest.SchemaVersion)
 	}
 	if manifest.Kind != component.Kind || manifest.Name != component.Name || manifest.Version != component.Version {

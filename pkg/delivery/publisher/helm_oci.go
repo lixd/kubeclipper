@@ -81,7 +81,12 @@ func PublishHelmChart(req HelmChartPublishRequest) (*HelmChartPublishResult, err
 	if prefix == "" {
 		return nil, fmt.Errorf("repository prefix is required")
 	}
-	ref := fmt.Sprintf("%s/%s/%s:%s", strings.TrimRight(req.Registry, "/"), prefix, metadata.Name, metadata.Version)
+	tag, err := deliveryapis.HelmChartTag(metadata.Version)
+	if err != nil {
+		return nil, err
+	}
+	repository := fmt.Sprintf("%s/%s/%s", strings.TrimRight(req.Registry, "/"), prefix, metadata.Name)
+	ref := repository + ":" + tag
 	img := newHelmChartImage(configData, chartData)
 	digest, err := img.Digest()
 	if err != nil {
@@ -104,7 +109,7 @@ func PublishHelmChart(req HelmChartPublishRequest) (*HelmChartPublishResult, err
 		return nil, err
 	}
 	if pushErr := publishHelmChartImage(
-		context.Background(), ref, img, digest, isStableArtifactVersion(metadata.Version), craneOpts...,
+		context.Background(), ref, img, digest, craneOpts...,
 	); pushErr != nil {
 		return nil, pushErr
 	}
@@ -115,7 +120,7 @@ func PublishHelmChart(req HelmChartPublishRequest) (*HelmChartPublishResult, err
 	return &HelmChartPublishResult{
 		Name:      metadata.Name,
 		Version:   metadata.Version,
-		Ref:       strings.TrimSuffix(ref, ":"+metadata.Version),
+		Ref:       repository,
 		Digest:    digest.String(),
 		ChartHash: chartHash.String(),
 	}, nil
@@ -126,7 +131,6 @@ func publishHelmChartImage(
 	reference string,
 	img v1.Image,
 	digest v1.Hash,
-	immutable bool,
 	options ...crane.Option,
 ) error {
 	parsedOptions := crane.GetOptions(append(options, crane.WithContext(ctx))...)
@@ -146,9 +150,6 @@ func publishHelmChartImage(
 	}
 	if exists && existing.Digest == digest {
 		return nil
-	}
-	if exists && immutable {
-		return fmt.Errorf("helm chart tag conflict: %s already points to %s, refusing %s", ref.Name(), existing.Digest, digest)
 	}
 	if err = remote.Write(ref, img, parsedOptions.Remote...); err != nil {
 		return fmt.Errorf("write Helm chart %s: %w", ref.Name(), err)

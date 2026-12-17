@@ -732,6 +732,10 @@ func (d *DeployOptions) RunDeploy() error {
 	if err != nil {
 		return err
 	}
+	return d.deployRelease(release)
+}
+
+func (d *DeployOptions) deployRelease(release *releasemanifest.Manifest) error {
 	d.release = release
 	if err := writeLocalDeployConfig(d.deployConfig); err != nil {
 		return fmt.Errorf("save deployment recovery config: %w", err)
@@ -1972,7 +1976,7 @@ func (d *DeployOptions) precheckPackageRegistry() error {
 
 func (d *DeployOptions) packageRegistryPrecheckError(cause error) error {
 	return fmt.Errorf("PACKAGE-REGISTRY PRECHECK FAILED: package registry %q (%s) is unreachable or missing the bootstrap catalog: %w; "+
-		"for offline or mirror deployments run 'kcctl registry import' to mirror the release into a local registry "+
+		"run 'kcctl registry sync' or offline 'kcctl registry import --bundle <file>' to mirror the release into a local registry "+
 		"and pass --package-registry <that registry>",
 		d.deployConfig.PackageRegistry, d.packageRegistrySource(), cause)
 }
