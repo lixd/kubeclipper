@@ -13,12 +13,12 @@ jobs:
       NAMESPACE: ${{ vars.ACR_NAMESPACE }}
     steps:
       - uses: imjasonh/setup-crane@v0.4
-      - name: Generate two tiny dual-platform OCI indexes with identical uncompressed layers
+      - name: Generate dual-platform OCI indexes with identical 36 MiB test payloads
         run: |
           set -euo pipefail
           [[ "$HOST/$NAMESPACE" == registry.cn-hangzhou.aliyuncs.com/kubeclipper-release ]]
           python3 - <<'PY'
-          import gzip, hashlib, io, json, pathlib, subprocess, tarfile
+          import gzip, hashlib, io, json, pathlib, random, subprocess, tarfile
           def sha(data):
               return 'sha256:' + hashlib.sha256(data).hexdigest()
           def encode(obj):
@@ -39,6 +39,10 @@ jobs:
                       info = tarfile.TarInfo('probe.txt')
                       info.size = len(data)
                       tar.addfile(info, io.BytesIO(data))
+                      payload = random.Random(arch).randbytes(36 * 1024 * 1024)
+                      info = tarfile.TarInfo('payload.bin')
+                      info.size = len(payload)
+                      tar.addfile(info, io.BytesIO(payload))
                   raw = buf.getvalue()
                   compressed = gzip.compress(raw, mtime=0) if codec == 'gzip' else subprocess.check_output(['zstd','-qc'],input=raw)
                   platform = dict(os='linux', architecture=arch)
@@ -46,7 +50,7 @@ jobs:
                   layer = blob('layer.v1.tar+'+codec, compressed)
                   manifest = dict(schemaVersion=2, mediaType='application/vnd.oci.image.manifest.v1+json', config=config,layers=[layer])
                   index['manifests'].append(dict(**blob('manifest.v1+json',encode(manifest)),platform=platform))
-                  print(codec, arch, 'DiffID',sha(raw),'magic',compressed[:4].hex())
+                  print(codec, arch, 'DiffID',sha(raw),'magic',compressed[:4].hex(),'bytes',len(compressed))
               (root / 'index.json').write_bytes(encode(index))
           PY
       - name: Write probe tags only
