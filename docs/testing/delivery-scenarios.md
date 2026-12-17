@@ -19,7 +19,7 @@
    大归档导出、全文件校验与集群健康验收顺序执行，记录主机磁盘 I/O 压力。
 4. 两台主机均准备 SSH、可用的时间同步和支持的 Linux 系统。记录 CPU 架构。
    多网卡环境确认节点之间可达的接口。示例使用 Ubuntu 24.04、amd64 和 `ens3`。
-   现场验收脚本使用 Python 3，验证历史 v2 zstd 包时另需 `zstd`，将本目录 `scripts/verify-offline-import.py` 和
+   现场验收脚本使用 Python 3，将本目录 `scripts/verify-offline-import.py` 和
    `scripts/verify-registry-architectures.py` 一并复制到测试主机的本轮 `scripts` 目录。
 5. 准备以下变量，按现场地址填写。管理员测试口令使用 8–16 位，包含大小写字母和数字。
 

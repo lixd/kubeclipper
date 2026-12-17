@@ -481,10 +481,9 @@ the Agent layer and checks the compressed digest, uncompressed tar DiffID
 and payload digest before exposing the file. Docker pulls all layers for
 the selected platform; these images are not intended to run. `charts.tgz`
 and `configs.tar.gz` keep their original bytes inside the gzip layers.
-Readers also accept existing v2 layers compressed with zstd. New releases
-require gzip for compatibility with ACR. Rebuild from the original payloads
-and generate a new lock when changing compression. Sync preserves the bytes
-and digests in the lock.
+Publishing and extraction require gzip for compatibility with ACR.
+Rebuild earlier zstd packages from the original payloads and regenerate
+the release lock and offline bundles. Sync preserves the locked bytes.
 
 Publish all packages under `package-v2-*`, regenerate the embedded inventory,
 qualify a new lock and export fresh bundles. Deploy the matching kcctl, Server

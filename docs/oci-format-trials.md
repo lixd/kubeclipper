@@ -9,7 +9,6 @@ Linux/amd64，Go 1.26.12，go-containerregistry v0.20.2 内存仓库，Helm v3.1
 ```bash
 export KC_FORMAT_TRIALS=1
 go test -count=1 -v ./pkg/delivery/fetcher -run '^TestFormatTrial(Join|ORAS)$'
-go test -count=3 -v ./pkg/delivery/fetcher -run '^TestFormatTrialCompression$'
 go test -count=1 -v ./pkg/delivery/releasemanifest ./pkg/component/common \
   -run '^(TestFormatTrialHelm|TestFormatTrialAgentHelm|TestLockedRelease|TestChartPackagePublishDiscoverAndAcquire)$'
 go test -race -count=1 ./pkg/delivery/{bootstrap,fetcher,indexer,publisher,releasemanifest} ./pkg/component/common
@@ -77,7 +76,7 @@ OCI 1.1 manifest 固定 `artifactType=application/vnd.kubeclipper.bootstrap.v1`�
 
 zstd 层分别小 7.8% 和 7.3%，冷取耗时分别减少 49.5% 和 45.5%。解压计时从内存读取压缩内容到预分配缓冲区，不含预读和摘要对比。冷取从新缓存开始到三个文件就绪，包括本机仓库、下载、解压、校验与落盘，不含构建、发布、索引刷新、SSH 或安装。两种格式解压出的完整 tar 摘要一致，三个文件均核对了摘要。这不是生产网络或 arm64 主机的安装加速比。
 
-复现时在仓库根目录使用 Bash。以下命令在临时目录内构建当前检出版本的合包，不向外部仓库发布。要复用相同的基线，可先在 `6108dc1` 的检出目录执行构建，再回到包含本测试的目录运行 `go test`，保留 `KC_TRIAL_PACKAGES`。
+当前测试只测量多层 gzip 包的总体积与冷取耗时。以下命令在仓库根目录使用 Bash 运行。以下命令在临时目录内构建当前检出版本的合包，不向外部仓库发布。要复用相同的基线，可先在 `6108dc1` 的检出目录执行构建，再回到包含本测试的目录运行 `go test`，保留 `KC_TRIAL_PACKAGES`。
 
 ```bash
 export KC_TRIAL_PACKAGES="$(mktemp -d)"
@@ -101,7 +100,7 @@ KC_FORMAT_TRIALS=1 go test -count=3 -v ./pkg/delivery/fetcher -run '^TestFormatT
 go test -count=1 ./pkg/delivery/releasemanifest -run '^(TestLockedPackageCompression|TestLockedRelease)$'
 ```
 
-`TestLockedPackageCompression` 另用小型双架构包验证锁定导出、关闭上游、导入、深度核对、压缩标识及冷取。`TestLockedRelease` 保留原 gzip 锁重放用例。历史工具和真机冷安装尚未验证，默认仍用 gzip。试点和回退见[发布说明](oci-delivery.md#optional-zstd-compression-for-package-layers)。
+`TestLockedPackageCompression` 另用小型双架构包验证锁定导出、关闭上游、导入、深度核对、压缩标识及冷取。`TestLockedRelease` 保留原 gzip 锁重放用例。历史工具和真机冷安装尚未验证，默认仍用 gzip。当前只支持 gzip，见[迁移说明](oci-delivery.md#package-format-migration)。
 
 ## 上线与回退
 

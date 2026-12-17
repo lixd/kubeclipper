@@ -62,8 +62,7 @@ func TestPackageMappings(t *testing.T) {
 			}
 			require.NoError(t, err)
 			agent := parsed.Layers["agent"]
-			// This fixture covers v2 releases published before the switch to gzip.
-			require.Equal(t, types.OCILayerZStd, agent.MediaType)
+			require.Equal(t, types.OCILayer, agent.MediaType)
 			layer, err := img.LayerByDigest(agent.Digest)
 			require.NoError(t, err)
 			r, err := layer.Compressed()
@@ -76,9 +75,6 @@ func TestPackageMappings(t *testing.T) {
 			require.Equal(t, "a", out.String())
 			require.Error(t, agent.Extract(bytes.NewReader(data), "server", io.Discard, 10))
 			bad := agent
-			bad.MediaType = types.OCILayer
-			require.Error(t, bad.Extract(bytes.NewReader(data), "agent", io.Discard, 10))
-			bad = agent
 			bad.DiffID = parsed.Layers["server"].DiffID
 			require.Error(t, bad.Extract(bytes.NewReader(data), "agent", io.Discard, 10))
 			bad = agent
@@ -86,4 +82,15 @@ func TestPackageMappings(t *testing.T) {
 			require.Error(t, bad.Extract(bytes.NewReader(data), "agent", io.Discard, 10))
 		})
 	}
+}
+
+func TestRejectNonGzipLayer(t *testing.T) {
+	img := imagetest.Bootstrap(t, "registry", "3.1.1", "amd64", "revision", []byte("binary"))
+	manifest, err := img.Manifest()
+	require.NoError(t, err)
+	config, err := img.RawConfigFile()
+	require.NoError(t, err)
+	manifest.Layers[0].MediaType = types.OCILayerZStd
+	_, err = packageimage.Parse(manifest, config)
+	require.EqualError(t, err, "invalid package layer 0")
 }

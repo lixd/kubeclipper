@@ -5,7 +5,6 @@ import io
 import json
 from pathlib import Path
 import struct
-import subprocess
 import tarfile
 
 parser = argparse.ArgumentParser(description='Verify amd64 and arm64 Registry binaries in the bootstrap archive.')
@@ -41,14 +40,8 @@ for arch, expected in [('amd64', 62), ('arm64', 183)]:
     content, = [c for c in metadata['contents'] if c['name'] == 'registry']
     assert content['file'] == 'registry'
     i, = [i for i, layer in enumerate(image['layers']) if layer['digest'] == content['layerDigest']]
-    media_type = image['layers'][i]['mediaType']
-    compressed = blob(content['layerDigest'])
-    if media_type == 'application/vnd.oci.image.layer.v1.tar+gzip':
-        raw = gzip.decompress(compressed)
-    elif media_type == 'application/vnd.oci.image.layer.v1.tar+zstd':
-        raw = subprocess.check_output(['zstd', '-dc'], input=compressed)
-    else:
-        raise ValueError(f'Unsupported layer type {media_type}')
+    assert image['layers'][i]['mediaType'] == 'application/vnd.oci.image.layer.v1.tar+gzip'
+    raw = gzip.decompress(blob(content['layerDigest']))
     assert 'sha256:' + hashlib.sha256(raw).hexdigest() == config['rootfs']['diff_ids'][i]
     with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as payload:
         member, = payload.getmembers()
