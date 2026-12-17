@@ -1,8 +1,6 @@
 name: sync-acr
 
 on:
-  push:
-    branches: [verify-acr/49792278546]
   workflow_dispatch:
     inputs:
       qualification_run_id:
@@ -84,16 +82,16 @@ jobs:
           name: release-manifest-${{ github.run_id }}
           path: ${{ runner.temp }}/cn-manifest
       - name: Download current qualification inventory
-        if: ${{ !inputs.stable && github.event_name == 'push' && github.ref_type == 'tag' }}
+        if: ${{ !inputs.stable && github.event_name == 'push' }}
         uses: actions/download-artifact@v7
         with:
           name: oci-release-manifest-${{ github.run_id }}
           path: ${{ runner.temp }}/cn-manifest
       - name: Download successful qualification inventory
-        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/verify-acr/49792278546'
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.ref == 'refs/heads/verify-acr/49792278546' && github.event_name == 'push' && '49792278546' || inputs.qualification_run_id }}
+          RUN_ID: ${{ inputs.qualification_run_id }}
         run: |
           set -euo pipefail
           [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid qualification run ID" >&2; exit 1; }
@@ -151,18 +149,7 @@ jobs:
             trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
             printf '%s' "$GITHUB_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
             printf '%s' "$ACR_PASSWORD" | crane auth login "$ACR_REGISTRY" -u "$ACR_USERNAME" --password-stdin
-            layout="$RUNNER_TEMP/core-layout"
-            crane pull --format=oci "$source@$root" "$layout"
-            if [[ -f "$layout/blobs/sha256/${root#sha256:}" ]]; then
-              cp "$layout/blobs/sha256/${root#sha256:}" "$layout/index.json"
-            fi
-            printf '%s  %s\n' "${root#sha256:}" "$layout/index.json" | sha256sum --check
-            for blob in "$layout"/blobs/sha256/*; do
-              printf '%s  %s\n' "${blob##*/}" "$blob" | sha256sum --check --status
-              printf '%s bytes=%s magic=' "${blob##*/}" "$(stat -c %s "$blob")"
-              od -An -tx1 -N4 "$blob"
-            done
-            crane push --index "$layout" "$ref"
+            crane copy --no-clobber "$source@$root" "$ref"
           )
           [[ "$(crane digest "$ref")" == "$root" ]]
           for arch in amd64 arm64; do
