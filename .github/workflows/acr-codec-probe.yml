@@ -1,0 +1,88 @@
+name: acr-codec-probe
+on:
+  push:
+    branches: [verify-acr/codecs-49792278546]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'lixd/kubeclipper'
+    runs-on: ubuntu-24.04
+    env:
+      HOST: ${{ vars.ACR_REGISTRY }}
+      NAMESPACE: ${{ vars.ACR_NAMESPACE }}
+    steps:
+      - uses: imjasonh/setup-crane@v0.4
+      - name: Generate two tiny dual-platform OCI indexes with identical uncompressed layers
+        run: |
+          set -euo pipefail
+          [[ "$HOST/$NAMESPACE" == registry.cn-hangzhou.aliyuncs.com/kubeclipper-release ]]
+          python3 - <<'PY'
+          import gzip, hashlib, io, json, pathlib, subprocess, tarfile
+          def sha(data):
+              return 'sha256:' + hashlib.sha256(data).hexdigest()
+          def encode(obj):
+              return json.dumps(obj, separators=(',', ':')).encode()
+          def blob(kind, data):
+              digest = sha(data)
+              (root / 'blobs' / digest.replace(':', '/')).write_bytes(data)
+              return dict(mediaType='application/vnd.oci.image.' + kind, digest=digest, size=len(data))
+          for codec in ['gzip', 'zstd']:
+              root = pathlib.Path(codec)
+              (root / 'blobs/sha256').mkdir(parents=True)
+              (root / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}')
+              index = dict(schemaVersion=2, mediaType='application/vnd.oci.image.index.v1+json', manifests=[])
+              for arch in ['amd64','arm64']:
+                  buf = io.BytesIO()
+                  with tarfile.open(fileobj=buf, mode='w') as tar:
+                      data = ('acr test '+arch+'\n').encode()
+                      info = tarfile.TarInfo('probe.txt')
+                      info.size = len(data)
+                      tar.addfile(info, io.BytesIO(data))
+                  raw = buf.getvalue()
+                  compressed = gzip.compress(raw, mtime=0) if codec == 'gzip' else subprocess.check_output(['zstd','-qc'],input=raw)
+                  platform = dict(os='linux', architecture=arch)
+                  config = blob('config.v1+json', encode(dict(**platform,config={},rootfs=dict(type='layers',diff_ids=[sha(raw)]))))
+                  layer = blob('layer.v1.tar+'+codec, compressed)
+                  manifest = dict(schemaVersion=2, mediaType='application/vnd.oci.image.manifest.v1+json', config=config,layers=[layer])
+                  index['manifests'].append(dict(**blob('manifest.v1+json',encode(manifest)),platform=platform))
+                  print(codec, arch, 'DiffID',sha(raw),'magic',compressed[:4].hex())
+              (root / 'index.json').write_bytes(encode(index))
+          PY
+      - name: Write probe tags only
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/writer"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+          printf '%s' "$ACR_PASSWORD" | crane auth login "$HOST" -u "$ACR_USERNAME" --password-stdin
+          for codec in gzip zstd; do
+            ref="$HOST/$NAMESPACE/qualification-kubeclipper:codec-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$codec"
+            if crane push --index "$codec" "$ref" 2>"$RUNNER_TEMP/$codec.log"; then
+              echo "$codec: upload succeeded"
+              echo "$ref" > "$codec.ref"
+            else
+              echo "$codec: upload failed"
+              sed -E 's/\?[^ ]+/<redacted>/g' "$RUNNER_TEMP/$codec.log" | tail -2
+            fi
+          done
+      - name: Check anonymous root and platform reads
+        run: |
+          set -euo pipefail
+          failed=0
+          for codec in gzip zstd; do
+            if [[ ! -s "$codec.ref" ]]; then failed=1; continue; fi
+            ref="$(cat "$codec.ref")"
+            root="$(crane digest "$ref")"
+            echo "$codec root $root"
+            [[ "$root" == "sha256:$(sha256sum "$codec/index.json" | cut -d' ' -f1)" ]]
+            for arch in amd64 arm64; do
+              expected="$(jq -r --arg arch "$arch" '.manifests[] | select(.platform.architecture==$arch) | .digest' "$codec/index.json")"
+              [[ "$(crane digest --platform "linux/$arch" "${ref%:*}@$root")" == "$expected" ]]
+              crane export --platform "linux/$arch" "${ref%:*}@$root" - | tar -xOf - probe.txt | grep -Fx "acr test $arch"
+            done
+          done
+          exit "$failed"
