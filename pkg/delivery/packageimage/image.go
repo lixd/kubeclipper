@@ -7,6 +7,7 @@ package packageimage
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -148,7 +149,7 @@ func Parse(m *v1.Manifest, raw []byte) (Package, error) {
 	}
 	available := make(map[string]Layer, len(m.Layers))
 	for i, l := range m.Layers {
-		if l.MediaType != types.OCILayerZStd || l.Size <= 0 || l.Digest.Algorithm != "sha256" || cfg.RootFS.DiffIDs[i].Algorithm != "sha256" {
+		if (l.MediaType != types.OCILayer && l.MediaType != types.OCILayerZStd) || l.Size <= 0 || l.Digest.Algorithm != "sha256" || cfg.RootFS.DiffIDs[i].Algorithm != "sha256" {
 			return pkg, fmt.Errorf("invalid package layer %d", i)
 		}
 		if _, ok := available[l.Digest.String()]; ok {
@@ -203,11 +204,27 @@ func Parse(m *v1.Manifest, raw []byte) (Package, error) {
 	return pkg, nil
 }
 
+// New releases use gzip. Previously locked v2 images can still contain zstd layers.
+func (l Layer) decompress(src io.Reader) (io.ReadCloser, error) {
+	switch l.MediaType {
+	case types.OCILayer:
+		return gzip.NewReader(src)
+	case types.OCILayerZStd:
+		decoder, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(256<<20))
+		if err != nil {
+			return nil, err
+		}
+		return decoder.IOReadCloser(), nil
+	default:
+		return nil, fmt.Errorf("unsupported package layer media type %q", l.MediaType)
+	}
+}
+
 // Extract reads exactly one file. Hash the complete tar, including its end padding.
 func (l Layer) Extract(src io.Reader, file string, dst io.Writer, limit int64) error {
 	compressed := sha256.New()
 	input := &io.LimitedReader{R: src, N: l.Size + 1}
-	zr, err := zstd.NewReader(io.TeeReader(input, compressed), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(256<<20))
+	zr, err := l.decompress(io.TeeReader(input, compressed))
 	if err != nil {
 		return err
 	}

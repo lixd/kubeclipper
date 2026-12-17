@@ -126,7 +126,7 @@ func publishCompressionFixture(t *testing.T, cfg *registry.Config) *Manifest {
 
 func TestLockedPackageCompression(t *testing.T) {
 	const repo = "package-v2-bootstrap-kubeclipper"
-	magicBytes := []byte{0x28, 0xb5, 0x2f, 0xfd}
+	magicBytes := []byte{0x1f, 0x8b, 0x08}
 	t.Setenv(downloader.CacheDirEnv, t.TempDir())
 	src := httptest.NewServer(quietRegistry())
 	defer src.Close()
@@ -167,7 +167,7 @@ func TestLockedPackageCompression(t *testing.T) {
 		manifest, err := img.Manifest()
 		require.NoError(t, err)
 		require.Len(t, manifest.Layers, 1)
-		require.Equal(t, types.OCILayerZStd, manifest.Layers[0].MediaType)
+		require.Equal(t, types.OCILayer, manifest.Layers[0].MediaType)
 		layer, err := img.LayerByDigest(manifest.Layers[0].Digest)
 		require.NoError(t, err)
 		reader, err := layer.Compressed()

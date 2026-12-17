@@ -23,7 +23,7 @@ PY
 
 cat > "$workdir/manifest.py" <<'PY'
 import json, os
-codec = "gzip" if os.environ.get("COPY_TEST_MODE") == "legacy" else "zstd"
+codec = "zstd" if os.environ.get("COPY_TEST_MODE") == "zstd" else "gzip"
 print(json.dumps({"mediaType": "application/vnd.oci.image.manifest.v1+json",
                   "config": {"mediaType": "application/vnd.oci.image.config.v1+json"},
                   "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+" + codec,
@@ -73,7 +73,7 @@ chmod +x "$workdir/bin/"*
 export PATH="$workdir/bin:$PATH"
 export KC_SOURCE_URL=https://github.com/example/kubeclipper
 
-for mode in transient permanent legacy conflict; do
+for mode in transient permanent zstd conflict; do
   rm -f "$workdir/copied" "$workdir/count"
   export COPY_TEST_MODE="$mode"
   status=0
@@ -85,8 +85,8 @@ for mode in transient permanent legacy conflict; do
     [[ "$status" != 0 && ! -f "$workdir/copied" && "$(cat "$workdir/count")" == 3 ]]
   else
     [[ "$status" != 0 && ! -f "$workdir/count" ]]
-    if [[ "$mode" == legacy ]]; then
-      grep -q 'not a standard zstd image' "$workdir/$mode.log"
+    if [[ "$mode" == zstd ]]; then
+      grep -q 'not a standard gzip image' "$workdir/$mode.log"
     fi
   fi
 done

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
@@ -61,6 +62,8 @@ func TestPackageMappings(t *testing.T) {
 			}
 			require.NoError(t, err)
 			agent := parsed.Layers["agent"]
+			// This fixture covers v2 releases published before the switch to gzip.
+			require.Equal(t, types.OCILayerZStd, agent.MediaType)
 			layer, err := img.LayerByDigest(agent.Digest)
 			require.NoError(t, err)
 			r, err := layer.Compressed()
@@ -73,6 +76,9 @@ func TestPackageMappings(t *testing.T) {
 			require.Equal(t, "a", out.String())
 			require.Error(t, agent.Extract(bytes.NewReader(data), "server", io.Discard, 10))
 			bad := agent
+			bad.MediaType = types.OCILayer
+			require.Error(t, bad.Extract(bytes.NewReader(data), "agent", io.Discard, 10))
+			bad = agent
 			bad.DiffID = parsed.Layers["server"].DiffID
 			require.Error(t, bad.Extract(bytes.NewReader(data), "agent", io.Discard, 10))
 			bad = agent

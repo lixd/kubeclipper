@@ -47,7 +47,7 @@ the registry prefix) and pinned per platform in the release manifest as
 Conventions that the tooling enforces:
 
 - Each release package is an ordinary OCI image index for Linux amd64 and
-  arm64. Each platform has an image config and one `tar+zstd` filesystem
+  arm64. Each platform has an image config and one `tar+gzip` filesystem
   layer per local file. The `io.kubeclipper.package.manifest` config label
   records schema version 2, identity, platform, file digests and layer mappings.
   External references have no layer. Standard OCI labels carry version,
@@ -480,7 +480,11 @@ Indexing reads only manifests and configs. On a cold join KC fetches only
 the Agent layer and checks the compressed digest, uncompressed tar DiffID
 and payload digest before exposing the file. Docker pulls all layers for
 the selected platform; these images are not intended to run. `charts.tgz`
-and `configs.tar.gz` keep their original bytes inside the zstd layers.
+and `configs.tar.gz` keep their original bytes inside the gzip layers.
+Readers also accept existing v2 layers compressed with zstd. New releases
+require gzip for compatibility with ACR. Rebuild from the original payloads
+and generate a new lock when changing compression. Sync preserves the bytes
+and digests in the lock.
 
 Publish all packages under `package-v2-*`, regenerate the embedded inventory,
 qualify a new lock and export fresh bundles. Deploy the matching kcctl, Server

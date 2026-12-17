@@ -388,7 +388,7 @@ func TestBuildArtifactImageUsesStandardRootFSLayer(t *testing.T) {
 	if string(manifest.MediaType) != string(types.OCIManifestSchema1) {
 		t.Fatalf("manifest mediaType = %q", manifest.MediaType)
 	}
-	if len(manifest.Layers) != 1 || manifest.Layers[0].MediaType != types.OCILayerZStd {
+	if len(manifest.Layers) != 1 || manifest.Layers[0].MediaType != types.OCILayer {
 		t.Fatalf("layers = %+v", manifest.Layers)
 	}
 	config, err := img.ConfigFile()

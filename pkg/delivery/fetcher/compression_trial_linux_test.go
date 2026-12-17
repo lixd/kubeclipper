@@ -96,7 +96,7 @@ func TestFormatTrialReleaseCompression(t *testing.T) {
 		t.Run(arch, func(t *testing.T) {
 			srv := httptest.NewServer(registry.New())
 			defer srv.Close()
-			codec := trialCodec{compression.ZStd, types.OCILayerZStd}
+			codec := trialCodec{compression.GZip, types.OCILayer}
 			host := strings.TrimPrefix(srv.URL, "http://") + "/" + string(codec.method)
 			cfg := &deliveryregistry.Config{Registry: host, Scheme: "http"}
 			p, err := publisher.NewOCIArtifactPublisher().Publish(publisher.PublishRequest{

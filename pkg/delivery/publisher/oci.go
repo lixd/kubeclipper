@@ -268,7 +268,7 @@ func buildArtifactImage(workdir string, payloads []payloadFile, req PublishReque
 		if err := writePackageLayer(target, payload); err != nil {
 			return nil, err
 		}
-		layer, err := tarball.LayerFromFile(target, tarball.WithMediaType(types.OCILayerZStd), tarball.WithCompression(compression.ZStd))
+		layer, err := tarball.LayerFromFile(target, tarball.WithMediaType(types.OCILayer), tarball.WithCompression(compression.GZip))
 		if err != nil {
 			return nil, err
 		}

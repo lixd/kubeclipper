@@ -1,6 +1,6 @@
 # OCI 格式实验：单层包历史基线
 
-下文保留当时单层 gzip 包与其他格式的对照数据。当前 `package-v2-*` 使用逐文件 tar+zstd 层，旧压缩选项已移除，协议与迁移步骤见[交付说明](oci-delivery.md#package-format-migration)。当前 `TestFormatTrialJoin` 记录双架构三层包的按需下载请求，不再复现旧合包。
+下文保留当时单层 gzip 包与其他格式的对照数据。当前 `package-v2-*` 使用逐文件 tar+gzip 层，旧压缩选项已移除，协议与迁移步骤见[交付说明](oci-delivery.md#package-format-migration)。当前 `TestFormatTrialJoin` 记录双架构三层包的按需下载请求，不再复现旧合包。
 
 ## 环境与复现
 

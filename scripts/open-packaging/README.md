@@ -151,7 +151,7 @@ They do not need a Dockerfile. The generated image is still a normal OCI image:
 manifest: application/vnd.oci.image.manifest.v1+json
 config:   application/vnd.oci.image.config.v1+json
 label:    io.kubeclipper.package.manifest (schemaVersion 2)
-layer:    application/vnd.oci.image.layer.v1.tar+zstd (one per local file)
+layer:    application/vnd.oci.image.layer.v1.tar+gzip (one per local file)
 
 /opt/kubeclipper/resource/kubeclipper-agent
 /opt/kubeclipper/resource/kubeclipper-server

@@ -73,8 +73,8 @@ for arch in architectures.split():
         manifest = json.load(stream)
     if (manifest.get("mediaType") != "application/vnd.oci.image.manifest.v1+json" or manifest.get("artifactType")
             or manifest["config"]["mediaType"] != "application/vnd.oci.image.config.v1+json"
-            or any(layer["mediaType"] != "application/vnd.oci.image.layer.v1.tar+zstd" for layer in manifest["layers"])):
-        raise SystemExit(f"versioned package {arch} is not a standard zstd image")
+            or any(layer["mediaType"] != "application/vnd.oci.image.layer.v1.tar+gzip" for layer in manifest["layers"])):
+        raise SystemExit(f"versioned package {arch} is not a standard gzip image")
     with open(f"{directory}/{arch}.json", encoding="utf-8") as stream:
         config = json.load(stream)
         labels = (config.get("config") or {}).get("Labels") or {}
