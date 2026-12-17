@@ -197,3 +197,15 @@ jobs:
             "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
             "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
             kc-sync-target 127.0.0.1:5000 "$RUNNER_TEMP/direct"
+
+  sync-acr:
+    needs: sync-roundtrip
+    if: github.repository != 'kubeclipper/kubeclipper' && (vars.ACR_REGISTRY != '' || vars.ACR_NAMESPACE != '')
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    uses: ./.github/workflows/sync-acr.yml
+    secrets:
+      ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+      ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}

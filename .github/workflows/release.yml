@@ -17,7 +17,6 @@ permissions:
 
 env:
   OSS_DOWNLOAD_URL: ${{ vars.OSS_DOWNLOAD_URL || 'https://kubeclipper.oss-ap-southeast-1.aliyuncs.com/kc' }}
-  CN_PACKAGE_REGISTRY: registry.cn-hangzhou.aliyuncs.com/kubeclipper-release
 
 jobs:
   prepare:
@@ -29,7 +28,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Validate OSS release configuration
+      - name: Validate OSS and ACR release configuration
         env:
           OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT || 'oss-ap-southeast-1.aliyuncs.com' }}
           OSS_BUCKET: ${{ secrets.OSS_BUCKET || 'kubeclipper' }}
@@ -37,18 +36,18 @@ jobs:
           OSS_ACCESS_SECRET: ${{ secrets.OSS_ACCESS_SECRET }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          ACR_REGISTRY: ${{ vars.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ vars.ACR_NAMESPACE }}
         run: |
           set -euo pipefail
-          for name in OSS_ENDPOINT OSS_BUCKET OSS_ACCESS_KEY OSS_ACCESS_SECRET OSS_DOWNLOAD_URL ACR_USERNAME ACR_PASSWORD; do
-            [[ -n "${!name}" ]] || {
-              echo "$name is required for release publishing" >&2
-              exit 1
-            }
-          done
           python3 - <<'PY'
           import os
           from urllib.parse import urlsplit
 
+          for name in ("OSS_ENDPOINT", "OSS_BUCKET", "OSS_ACCESS_KEY", "OSS_ACCESS_SECRET",
+                       "OSS_DOWNLOAD_URL", "ACR_REGISTRY", "ACR_NAMESPACE", "ACR_USERNAME", "ACR_PASSWORD"):
+              if not os.environ.get(name):
+                  raise SystemExit(f"{name} is required for release publishing")
           value = os.environ["OSS_DOWNLOAD_URL"]
           url = urlsplit(value)
           if (any(char.isspace() for char in value)
@@ -258,104 +257,16 @@ jobs:
 
   cn-registry:
     needs: [build-cli, manifest]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - uses: imjasonh/setup-crane@v0.4
-      - name: Install manifest dependency
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-yaml
-      - uses: actions/download-artifact@v7
-        with:
-          name: kcctl-release-${{ github.run_id }}
-          path: ${{ runner.temp }}/cn-cli
-      - uses: actions/download-artifact@v7
-        with:
-          name: release-manifest-${{ github.run_id }}
-          path: ${{ runner.temp }}/cn-manifest
-      - name: Probe ACR with the locked core package before syncing release tags
-        env:
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo="$CN_PACKAGE_REGISTRY/qualification-kubeclipper"
-          ref="$repo:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          root="$(python3 - "$RUNNER_TEMP/cn-manifest/release-lock.yaml" <<'PY'
-          import os, sys, yaml
-          with open(sys.argv[1]) as stream:
-              lock = yaml.safe_load(stream)
-          target = "package-v2-bootstrap-kubeclipper:" + os.environ["GITHUB_REF_NAME"]
-          entry, = [a for a in lock["artifacts"] if a["target"] == target and a["type"] == "package-image"]
-          if sorted(p["platform"] for p in entry["platforms"]) != ["linux/amd64", "linux/arm64"]:
-              raise SystemExit("core package requires both locked platforms")
-          print(entry["rootDigest"])
-          PY
-          )"
-          source="ghcr.io/$GITHUB_REPOSITORY/qualification-$GITHUB_SHA/package-v2-bootstrap-kubeclipper"
-          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/probe.XXXXXXXX")"
-          export DOCKER_CONFIG
-          (
-            export DOCKER_CONFIG="$DOCKER_CONFIG/writer"
-            mkdir -m 700 "$DOCKER_CONFIG"
-            trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
-            printf '%s' "$GITHUB_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-            printf '%s' "$ACR_PASSWORD" | crane auth login "${CN_PACKAGE_REGISTRY%%/*}" -u "$ACR_USERNAME" --password-stdin
-            crane copy --no-clobber "$source@$root" "$ref"
-          )
-          [[ "$(crane digest "$ref")" == "$root" ]]
-          for arch in amd64 arm64; do
-            docker pull --platform "linux/$arch" "$ref"
-            id="$(docker create --platform "linux/$arch" "$ref" /bin/true)"
-            docker cp "$id:/opt/kubeclipper/resource/kubeclipper-agent" "$RUNNER_TEMP/agent-$arch"
-            docker rm "$id"
-            digest="$(crane config --platform "linux/$arch" "$repo@$root" | jq -er \
-              '.config.Labels["io.kubeclipper.package.manifest"] | fromjson | .contents[] | select(.name == "kubeclipper-agent") | .digest')"
-            printf '%s  %s\n' "${digest#sha256:}" "$RUNNER_TEMP/agent-$arch" | sha256sum --check
-          done
-      - name: Import and verify domestic registry
-        env:
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          (cd "$RUNNER_TEMP/cn-cli" && sha256sum --check kcctl-checksums.txt)
-          umask 077
-          credentials="$(mktemp -d "$RUNNER_TEMP/acr-credentials.XXXXXXXX")"
-          trap 'rm -rf "$credentials"' EXIT
-          printf '%s' "$ACR_PASSWORD" > "$credentials/password"
-          chmod +x "$RUNNER_TEMP/cn-cli/kcctl-linux-amd64"
-          KCZONE=global "$RUNNER_TEMP/cn-cli/kcctl-linux-amd64" registry sync \
-            --manifest "$RUNNER_TEMP/cn-manifest/release-manifest.yaml" \
-            --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml" \
-            --source-username "$GITHUB_ACTOR" --source-password "$GITHUB_TOKEN" \
-            --target "$CN_PACKAGE_REGISTRY" --arch all \
-            --target-username "$ACR_USERNAME" --target-password-file "$credentials/password"
-          DOCKER_CONFIG="$credentials" scripts/open-packaging/verify-release-manifest.sh \
-            --manifest "$RUNNER_TEMP/cn-manifest/release-manifest.yaml" \
-            --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml" \
-            --registry "$CN_PACKAGE_REGISTRY"
-      - name: Verify anonymous ACR sync to an empty local Registry
-        run: |
-          set -euo pipefail
-          cli="$RUNNER_TEMP/cn-cli/kcctl-linux-amd64"
-          KCZONE=cn "$cli" registry export \
-            --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml" --output "$RUNNER_TEMP/direct"
-          docker run -d --name kc-acr-mirror -p 127.0.0.1:5000:5000 registry:2
-          curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:5000/v2/
-          args=(--manifest "$RUNNER_TEMP/cn-manifest/release-manifest.yaml"
-                --release-lock "$RUNNER_TEMP/cn-manifest/release-lock.yaml"
-                --target 127.0.0.1:5000/kc --target-scheme http --arch all)
-          KCZONE=cn "$cli" registry sync "${args[@]}"
-          bash test/e2e/oci/registry-roundtrip.sh "$cli" \
-            "$RUNNER_TEMP/cn-manifest/release-manifest.yaml" \
-            "$RUNNER_TEMP/cn-manifest/release-lock.yaml" kc-acr-mirror 127.0.0.1:5000/kc "$RUNNER_TEMP/direct"
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    uses: ./.github/workflows/sync-acr.yml
+    with:
+      stable: true
+    secrets:
+      ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+      ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
 
   github-release:
     needs: [build-cli, manifest, cn-registry]

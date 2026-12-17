@@ -249,16 +249,48 @@ release tag, while the root script defaults to the latest promoted stable releas
 `KC_VERSION` overrides either default. Binary and checksum paths are identical
 for GitHub, OSS and custom download sites.
 
+### Sync GHCR to ACR
+
+Set these repository values under **Settings → Secrets and variables → Actions**:
+
+| Kind | Name | Value |
+| --- | --- | --- |
+| Variable | `ACR_REGISTRY` | Registry hostname only, e.g. `registry.cn-hangzhou.aliyuncs.com` |
+| Variable | `ACR_NAMESPACE` | One namespace, e.g. `kubeclipper-release` for production; use a separate test namespace for a fork |
+| Secret | `ACR_USERNAME` | Registry account with write access to the namespace |
+| Secret | `ACR_PASSWORD` | Registry password for that account |
+
+Allow anonymous pulls for the probe and all inventory repositories. Ensure the account
+can create repositories or provision them in advance. GHCR reads use `GITHUB_TOKEN`.
+
+On a fork, leave both variables unset for GHCR-only qualification. Setting either
+enables `sync-acr` after the `oci-qualification-*` tag run passes its GHCR round trip.
+Incomplete configuration fails the sync. To copy an existing candidate instead, once
+`sync-acr.yml` is on the fork's default branch, choose **Actions → sync-acr → Run workflow**
+and enter the numeric `qualification_run_id` from a successful `publish-oci-qualification`
+run in that fork. Its inventory artifact must still be available. The job uses that
+run's commit for the GHCR prefix and its original manifest and lock, not the dispatch
+branch's candidate. Neither path requires OSS credentials or creates a GitHub Release.
+
+In `kubeclipper/kubeclipper`, only the gated stable release calls the shared workflow,
+using the approved release CLI, manifest and lock. Both ACR variables and both secrets
+are required before publishing. Changing them does not change the `KCZONE=cn` default
+(`registry.cn-hangzhou.aliyuncs.com/kubeclipper-release`). To use another mirror,
+pass `--package-registry <host>/<namespace>`; it takes precedence over `KCZONE`.
+
 Before writing release tags to ACR, the workflow copies the locked GHCR core index
 to `qualification-kubeclipper:<run-id>-<attempt>` in the same ACR namespace.
 This probe repository must allow anonymous pulls. The job checks the root digest
 and extracts and verifies the Agent with Docker for both Linux architectures.
 Only then does the workflow use `kcctl registry sync --arch all`
-to copy the approved inventory to `registry.cn-hangzhou.aliyuncs.com/kubeclipper-release`.
+to copy the approved inventory to `<ACR_REGISTRY>/<ACR_NAMESPACE>`.
 The sync preserves digests and multi-platform indexes and rejects conflicting tags.
 The existing manifest verifier then checks the destination references using an empty Docker
-configuration so anonymous reads must succeed. This job requires `ACR_USERNAME` and
-`ACR_PASSWORD` repository Secrets. A sync or verification failure stops release promotion.
+configuration so anonymous reads must succeed. The job exports directly from ACR,
+syncs to an empty local Registry, then tests offline recovery from both the direct
+and mirrored exports. A sync or verification failure stops release promotion.
+
+### Publish release files to OSS
 
 OSS publishing is a required release job because the common installation entry is hosted there.
 The existing bucket is `kubeclipper` in `oss-ap-southeast-1`. Its public HTTPS endpoint serves
@@ -439,6 +471,8 @@ When multiple issues affect an item, the first applicable status below wins:
   (end-to-end gates including a **sync-roundtrip job** that runs
   `kcctl registry sync` into a local registry and exercises both direct and
   mirrored exports followed by disconnected import and deep verification).
+  [`sync-acr.yml`](../.github/workflows/sync-acr.yml) handles [ACR sync](#sync-ghcr-to-acr)
+  for forks and the gated `release.yml` workflow.
 
 ### Package format migration
 

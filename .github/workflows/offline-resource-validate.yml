@@ -13,7 +13,7 @@ on:
       - "scripts/open-packaging/**"
       - "scripts/get-kubeclipper.sh"
       - ".github/workflows/release.yml"
-      - ".github/workflows/sync-script.yml"
+      - ".github/workflows/sync-acr.yml"
       - ".github/workflows/offline-resource-validate.yml"
       - ".github/workflows/*publish-*.yml"
       - "docs/superpowers/specs/*offline-package*"
