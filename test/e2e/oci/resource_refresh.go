@@ -74,7 +74,7 @@ var _ = ginkgo.Describe("[OCI-ResourceRefresh]", func() {
 			Expect(packages[0].Transport).To(Equal(want))
 		}
 
-		firstVersion, secondVersion := "v1.36.4", "v1.36.5"
+		firstVersion, secondVersion := "v1.37.4", "v1.37.5"
 		first := publish(firstVersion)
 		output, err := run("refresh")
 		Expect(err).NotTo(HaveOccurred(), "%s", output)

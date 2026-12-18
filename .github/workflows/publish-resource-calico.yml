@@ -6,7 +6,7 @@ on:
       version:
         description: Calico version.
         required: true
-        default: v3.31.5
+        default: v3.33.1
         type: string
       registry_prefix:
         description: GHCR prefix. Defaults to ghcr.io/<repository-owner>/kubeclipper.

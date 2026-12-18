@@ -233,12 +233,12 @@ func describeOCILifecycle(label, description, calicoMode string, scenario ociSce
 		if label == "[OCI-UpgradeAdmission]" {
 			Expect(masterIDs).To(HaveLen(1))
 			Expect(workerIDs).To(BeEmpty(), "run upgrade admission on the AIO fixture")
-			Expect(startVersion).To(Equal("v1.36.4"), "this scenario checks the release's v1.36.4 version boundaries")
+			Expect(startVersion).To(Equal("v1.37.4"), "this scenario checks the release's v1.37.4 version boundaries")
 		}
 		if label == "[OCI-UpgradeRetry]" || label == "[OCI-UpgradeRetryPinned]" {
 			Expect(masterIDs).To(HaveLen(1))
 			Expect(workerIDs).To(HaveLen(1), "use a distinct Worker with routable Kubernetes addresses")
-			Expect(startVersion).To(Equal("v1.36.4"))
+			Expect(startVersion).To(Equal("v1.37.4"))
 		}
 		if label == "[OCI-UpgradeRetryPinned]" {
 			Expect(os.Getenv("KC_E2E_DISPOSABLE_REGISTRY")).To(Equal("1"), "this spec temporarily moves a package tag")
@@ -247,7 +247,7 @@ func describeOCILifecycle(label, description, calicoMode string, scenario ociSce
 		if label == "[OCI-UpgradeReset]" {
 			Expect(masterIDs).To(HaveLen(1))
 			Expect(workerIDs).To(BeEmpty(), "use the dedicated AIO fixture")
-			Expect(startVersion).To(Equal("v1.36.4"))
+			Expect(startVersion).To(Equal("v1.37.4"))
 			Expect(os.Getenv("KC_E2E_DELETE_SYNC_MASTER_SSH")).NotTo(BeEmpty(), "assign the fixture Master SSH destination")
 		}
 		if label == "[OCI-RegionPlacement]" {

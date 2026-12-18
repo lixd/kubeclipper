@@ -57,3 +57,30 @@ func TestExtensionInstallStepsPropagateFailures(t *testing.T) {
 		t.Fatalf("extension retry payload lost the resolved artifact: %#v", payload)
 	}
 }
+
+func TestExtensionUsesPinnedBundleForInstallAndCleanup(t *testing.T) {
+	for _, version := range []string{"v1", "v2"} {
+		plan := &deliveryapis.ResolvedArtifactPlan{Components: []deliveryapis.ResolvedComponent{{Kind: k8sExtension, Name: k8sExtension, Version: version}}}
+		raw, err := deliveryapis.EncodeResolvedArtifactPlan(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &v1.Cluster{}
+		c.Status.PackagePlan = raw
+		ctx := component.WithResolvedArtifactPlan(t.Context(), plan)
+		install, err := (&Extension{}).InitStepper(&v1.Cluster{}).InstallStepsWithContext(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remove, err := (&Extension{}).InitStepper(c).UninstallSteps(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []v1.Step{install[0], remove[0]} {
+			var payload Extension
+			if err := json.Unmarshal(step.Commands[0].CustomCommand, &payload); err != nil || payload.Version != version {
+				t.Fatalf("bundle %s: got %q (%v)", version, payload.Version, err)
+			}
+		}
+	}
+}

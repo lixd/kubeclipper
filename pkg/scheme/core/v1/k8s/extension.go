@@ -50,9 +50,10 @@ var (
 )
 
 const (
-	k8sExtension     = "k8s-extension"
-	extensionVersion = "v1"
-	extension        = "extension"
+	k8sExtension           = "k8s-extension"
+	extensionVersion       = "v1" // agent step protocol
+	extensionBundleVersion = "v2"
+	extension              = "extension"
 )
 
 // Extension is a step to install k8s extension,which include some useful tools
@@ -122,6 +123,12 @@ func (stepper *Extension) Uninstall(ctx context.Context, opts component.Options)
 
 func (stepper *Extension) InitStepper(c *v1.Cluster) *Extension {
 	stepper.Version = extensionVersion
+	// Node removal has no installation context. Use the persisted plan for cleanup.
+	if plan, err := deliveryapis.DecodeResolvedArtifactPlan(c.Status.PackagePlan); err == nil {
+		if _, found := componentcommon.FindResolvedComponent(plan, k8sExtension, k8sExtension, extensionBundleVersion); found {
+			stepper.Version = extensionBundleVersion
+		}
+	}
 	stepper.CriType = c.ContainerRuntime.Type
 	stepper.ImageRegistry = c.ResolvedImageRegistry
 	return stepper
@@ -132,8 +139,13 @@ func (stepper *Extension) InstallSteps(nodes []v1.StepNode) ([]v1.Step, error) {
 }
 
 func (stepper *Extension) InstallStepsWithContext(ctx context.Context, nodes []v1.StepNode) ([]v1.Step, error) {
+	// The step protocol stays at v1. New releases pin the tools bundle at v2.
+	plan := component.GetResolvedArtifactPlan(ctx)
+	if _, found := componentcommon.FindResolvedComponent(plan, k8sExtension, k8sExtension, extensionBundleVersion); found {
+		stepper.Version = extensionBundleVersion
+	}
 	resolved, err := componentcommon.RequireResolvedComponent(
-		component.GetResolvedArtifactPlan(ctx), k8sExtension, k8sExtension, stepper.Version,
+		plan, k8sExtension, k8sExtension, stepper.Version,
 	)
 	if err != nil {
 		return nil, err

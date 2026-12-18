@@ -63,12 +63,16 @@ ssh:
   pkFile: ""
   pkPassword: ""
 
+# Health check timeouts
+#etcdHealthCheckTimeout: 2m
+#kcServerHealthCheckTimeout: 30s
+
 # etcd config
 etcd:
-  #clientPort: 2379
-  #peerPort: 2380
-  #metricsPort: 2381
-  #dataDir: /var/lib/kc-etcd
+  clientPort: 12379
+  peerPort: 12380
+  metricsPort: 12381
+  dataDir: /var/lib/kc-etcd
 
 # kubeclipper service node's ip list,must be odd.
 # NOTE: must specify one server node at least.

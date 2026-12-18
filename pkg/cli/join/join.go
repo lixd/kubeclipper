@@ -19,7 +19,6 @@
 package join
 
 import (
-	"bytes"
 	"context"
 	"crypto/x509"
 	"fmt"
@@ -27,30 +26,25 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"text/template"
-
-	"gopkg.in/yaml.v2"
 
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v2"
 
+	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/config"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/deploy"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/logger"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/sudo"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/bootstrap"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/kc"
-
 	"github.com/kubeclipper/kubeclipper/pkg/utils/autodetection"
-
-	"github.com/kubeclipper/kubeclipper/pkg/cli/config"
-	"github.com/kubeclipper/kubeclipper/pkg/cli/sudo"
-	"github.com/kubeclipper/kubeclipper/pkg/delivery/bootstrap"
-	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
-
-	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
-	"github.com/kubeclipper/kubeclipper/pkg/cli/logger"
-	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
 	certutils "github.com/kubeclipper/kubeclipper/pkg/utils/certs"
+	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
 )
 
 const (
@@ -393,7 +387,7 @@ func (c *JoinOptions) runJoinAgentNode() error {
 		}
 	}
 	if err := deploy.UpdateDeployConfig(context.Background(), c.client, c.deployConfig, true); err != nil {
-		logger.Warn("drain agent node success,but update online deploy-config failed, you can update manual,err:", err)
+		logger.Warn("agent joined, but updating deploy-config failed: ", err)
 	}
 	logger.Info("agent node join completed. show command: 'kcctl get node'")
 	return nil
@@ -442,32 +436,26 @@ func (c *JoinOptions) agentNodeFiles(node string, metadata options.Metadata, ver
 	if err != nil {
 		return err
 	}
-	agentConfig := c.getKcAgentConfigTemplateContent(metadata)
-	cmdList := []string{
-		sshutils.WrapEcho(config.KcAgentService, "/usr/lib/systemd/system/kc-agent.service"), // write systemd file
-		"mkdir -pv /etc/kubeclipper-agent ",
-		sshutils.WrapEcho(agentConfig, "/etc/kubeclipper-agent/kubeclipper-agent.yaml"), // write agent.yaml
+	agentConfig, err := c.deployConfig.GetKcAgentConfigTemplateContent(metadata)
+	if err != nil {
+		return err
 	}
-	for _, cmd := range cmdList {
-		ret, err := sshutils.SSHCmdWithSudo(c.sshConfig, node, cmd)
-		if err != nil {
-			return err
-		}
-		if err = ret.Error(); err != nil {
-			return err
-		}
+	if err := sshutils.InstallConfig(c.sshConfig, node, "/etc/kubeclipper-agent/kubeclipper-agent.yaml", agentConfig); err != nil {
+		return err
 	}
 	return nil
 }
 
 func (c *JoinOptions) enableAgent(node string, metadata options.Metadata) error {
-	// enable agent service
-	ret, err := sshutils.SSHCmdWithSudo(c.sshConfig, node, "systemctl daemon-reload && systemctl enable kc-agent --now")
-	if err != nil {
-		return errors.Wrap(err, "enable kc agent")
+	if err := utils.PrepareService(c.sshConfig, node, "kc-agent", config.KcAgentService, true); err != nil {
+		return err
 	}
-	if err = ret.Error(); err != nil {
-		return errors.Wrap(err, "enable kc agent")
+	port, err := metadata.LogPort()
+	if err != nil {
+		return err
+	}
+	if err := utils.WaitAgent(c.sshConfig, node, port, c.deployConfig.KCServerHealthCheckTimeout); err != nil {
+		return fmt.Errorf("check journalctl -u kc-agent on %s: %w", node, err)
 	}
 	// add deploy-config
 	if c.deployConfig.Agents == nil {
@@ -489,41 +477,6 @@ func (c *JoinOptions) runJoinServerNode() error {
 func (c *JoinOptions) checkServerNode(node string) error {
 	// TODO: implement server node pre-check validation
 	return nil
-}
-
-func (c *JoinOptions) getKcAgentConfigTemplateContent(metadata options.Metadata) string {
-	tmpl, err := template.New("text").Parse(config.KcAgentConfigTmpl)
-	if err != nil {
-		logger.Fatalf("template parse failed: %s", err.Error())
-	}
-
-	var data = make(map[string]interface{})
-	data["Region"] = metadata.Region
-	data["FloatIP"] = metadata.FloatIP
-	logPort, err := metadata.LogPort()
-	if err != nil {
-		logger.Fatalf("invalid agent log port: %s", err.Error())
-	}
-	data["AgentLogPort"] = logPort
-	data["IPDetect"] = c.deployConfig.IPDetect
-	data["NodeIPDetect"] = c.deployConfig.NodeIPDetect
-	data["AgentID"] = metadata.AgentID
-	data["APIServerEndpoint"] = fmt.Sprintf("https://%s:%d", c.deployConfig.ServerIPs[0], c.deployConfig.ServerPort)
-	data["APIServerCAFile"] = filepath.Join(options.DefaultKcAgentConfigPath, options.DefaultAgentPKIPath, "ca.crt")
-	data["AgentCertFile"] = filepath.Join(options.DefaultKcAgentConfigPath, options.DefaultAgentPKIPath, "agent.crt")
-	data["AgentKeyFile"] = filepath.Join(options.DefaultKcAgentConfigPath, options.DefaultAgentPKIPath, "agent.key")
-	if c.deployConfig.Debug {
-		data["LogLevel"] = "debug"
-	} else {
-		data["LogLevel"] = "info"
-	}
-	data["OpLogDir"] = c.deployConfig.OpLog.Dir
-	data["OpLogThreshold"] = c.deployConfig.OpLog.Threshold
-	var buffer bytes.Buffer
-	if err = tmpl.Execute(&buffer, data); err != nil {
-		logger.Fatalf("template execute failed: %s", err.Error())
-	}
-	return buffer.String()
 }
 
 func (c *JoinOptions) sendCerts(ip, agentID string) error {
@@ -556,7 +509,11 @@ func (c *JoinOptions) sendCerts(ip, agentID string) error {
 		filepath.Join(certConfig.Path, "agent.key"),
 	}
 	for _, source := range sources {
-		if err := utils.SendPackageV2WithTempDir(c.sshConfig, source, []string{ip}, destination, nil, nil, c.deployConfig.TempDir); err != nil {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			return err
+		}
+		if err := sshutils.InstallConfig(c.sshConfig, ip, filepath.Join(destination, filepath.Base(source)), string(data)); err != nil {
 			return err
 		}
 	}

@@ -2248,7 +2248,7 @@ func (h *handler) InstallOrUninstallPlugins(request *restful.Request, response *
 	op.Labels[common.LabelOperationSponsor] = buildOperationSponsor(h.genericConfig)
 
 	if !dryRun {
-		// cluster.Status.Registries will be updated
+		// Record the desired registry state alongside the component reservation.
 		var statusRegistry []v1.RegistrySpec
 		statusRegistry, err = utils.GetClusterCRIRegistries(clu, h.clusterOperator)
 		if err != nil {
@@ -2263,7 +2263,12 @@ func (h *handler) InstallOrUninstallPlugins(request *restful.Request, response *
 		if criStep != nil {
 			op.Steps = append(op.Steps[:1], op.Steps...)
 			op.Steps[0] = *criStep
-			clu.Status.Registries = statusRegistry
+			clu.Status.RegistryTargetHash, err = utils.RegistryTargetHash(statusRegistry)
+			if err != nil {
+				restplus.HandleInternalError(response, request, err)
+				return
+			}
+			clu.Status.RegistryOperation = op.Name
 		}
 		clu, err = pcs.addOrRemoveComponentFromCluster(clu)
 		if err != nil {

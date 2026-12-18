@@ -114,7 +114,7 @@ func (r *OperationReconciler) reconcileOperation(
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	if retryRequested && !isLatestOperation(op, targetOperations.Items) {
+	if retryRequested && !IsLatestOperation(op, targetOperations.Items) {
 		reserved, reserveErr := r.componentRetryReserved(ctx, op)
 		if reserveErr != nil {
 			return reconcile.Result{}, reserveErr
@@ -129,7 +129,15 @@ func (r *OperationReconciler) reconcileOperation(
 	// a terminal phase, never release the lock, and permanently block the
 	// earlier operation it is waiting for.
 	if op.Status.Phase == operations.OperationPending && !isEarliestRunnable(op, targetOperations.Items) {
-		return reconcile.Result{RequeueAfter: defaultWaitRequeue}, nil
+		// A status write advances resourceVersion. A same-second waiter
+		// can then sort ahead of the holder, but must not block it.
+		lock, lockErr := r.Store.GetLock(ctx, LockName(op.Spec.TargetRef.Kind, op.Spec.TargetRef.UID), "")
+		if lockErr != nil && !apierrors.IsNotFound(lockErr) {
+			return reconcile.Result{}, lockErr
+		}
+		if lockErr != nil || lock == nil || !lockBelongsToOperation(lock, op) {
+			return reconcile.Result{RequeueAfter: defaultWaitRequeue}, nil
+		}
 	}
 	if operationCanceledBeforeStart(op, tasks) {
 		return r.finish(
@@ -292,7 +300,7 @@ func (r *OperationReconciler) retryStillLatest(
 	if err != nil {
 		return false, err
 	}
-	if isLatestOperation(op, latest.Items) {
+	if IsLatestOperation(op, latest.Items) {
 		return true, nil
 	}
 	reserved, reserveErr := r.componentRetryReserved(ctx, op)

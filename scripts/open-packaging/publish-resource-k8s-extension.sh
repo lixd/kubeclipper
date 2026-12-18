@@ -7,13 +7,13 @@ source "$SCRIPT_DIR/resource-packages/common.sh"
 
 registry_prefix="ghcr.io/kubeclipper/kubeclipper"
 image_registry_prefix=""
-version="v1"
+version="v2"
 arch="amd64"
 helm_version="3.18.6"
 etcd_version="3.5.21"
 nerdctl_version="1.4.0"
 cni_plugins_version="1.3.0"
-calico_version="3.31.5"
+calico_version="3.33.1"
 conntrack_version="1.4.9"
 images_file=""
 
@@ -29,7 +29,7 @@ Builds and publishes:
 Flags:
   --registry-prefix <ref>       Package Registry prefix. Default: ghcr.io/kubeclipper/kubeclipper.
   --image-registry-prefix <ref> Runtime image Registry prefix. Default: --registry-prefix.
-  --version <version>           Package version. Default: v1.
+  --version <version>           Package version. Default: v2.
   --arch <amd64|arm64>          Target architecture. Default: amd64.
   -h, --help                    Show this help.
 EOF

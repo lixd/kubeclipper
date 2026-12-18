@@ -21,7 +21,6 @@ package cluster
 import (
 	"context"
 
-	"github.com/onsi/ginkgo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
@@ -103,11 +102,13 @@ func initRegistries() []*corev1.Registry {
 	}
 }
 
-func afterEachDeleteRegistries(ctx context.Context, f *framework.Framework) func() {
-	return func() {
-		ginkgo.By("delete test registries")
-		for _, reg := range initRegistries() {
-			_ = f.Client.DeleteRegistry(ctx, reg.Name)
+// Delete only fixtures that this spec successfully created.
+func deleteRegistries(ctx context.Context, f *framework.Framework, names map[string]bool) {
+	for name := range names {
+		if err := f.Client.DeleteRegistry(ctx, name); err == nil {
+			delete(names, name)
+		} else {
+			framework.Logf("delete registry %s: %v", name, err)
 		}
 	}
 }

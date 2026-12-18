@@ -43,7 +43,7 @@ func checkOCIPinnedUpgradeRetry(ctx context.Context, client *kc.Client, kube *ku
 
 func runOCIUpgradeRetry(ctx context.Context, client *kc.Client, kube *kubernetes.Clientset, config *rest.Config,
 	target *corev1.Cluster, nodes map[string]corev1.Node, probe ociWorkload, registry *deliveryregistry.Config) {
-	const nextVersion = "v1.37.0"
+	const nextVersion = "v1.38.0"
 	upgradeTimeout := framework.NewTimeoutContextWithDefaults().ClusterInstall
 	master := nodes[target.Masters[0].ID].Status.NodeInfo.Hostname
 	worker := nodes[target.Workers[0].ID].Status.NodeInfo.Hostname

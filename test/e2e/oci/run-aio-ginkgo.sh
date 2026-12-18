@@ -82,7 +82,7 @@ for spec in "${specs[@]}"; do
   fi
   case "$spec" in
     UpgradeReset)
-      command=(env KC_E2E_KUBERNETES_VERSION=v1.36.4 "${command[@]}")
+      command=(env KC_E2E_KUBERNETES_VERSION=v1.37.4 "${command[@]}")
       ;;
     BackupReplay|BackupDeleteRetry|CronBackup)
       command=(sudo --preserve-env="$preserve" env HOME="$HOME" "${command[@]}")

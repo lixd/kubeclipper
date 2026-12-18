@@ -27,10 +27,10 @@ func supportedManifest() buildManifest {
 	manifest.Bootstrap.ConsoleVersion = "v1.6.0"
 	manifest.Bootstrap.RegistryVersion = "3.1.1"
 	manifest.Bootstrap.EtcdVersion = "3.5.21"
-	manifest.Resources.K8s.Versions = []string{"v1.37.0", "v1.36.1", "v1.35.0"}
-	manifest.Resources.K8sExtension.Versions = []string{"v1"}
-	manifest.Resources.CRI.Containerd.Versions = []string{"2.2.4", "1.7.29"}
-	manifest.Resources.CNI.Calico.Versions = []string{"v3.31.5", "v3.29.6"}
+	manifest.Resources.K8s.Versions = []string{"v1.38.0", "v1.37.4", "v1.36.8"}
+	manifest.Resources.K8sExtension.Versions = []string{"v2"}
+	manifest.Resources.CRI.Containerd.Versions = []string{"2.3.8"}
+	manifest.Resources.CNI.Calico.Versions = []string{"v3.33.1"}
 	manifest.Resources.KCRuntime.Versions = []string{"v2.0.0"}
 	manifest.Resources.RuntimeImageSets = map[string]struct {
 		Versions []string `json:"versions"`
@@ -43,8 +43,8 @@ func supportedManifest() buildManifest {
 func TestBuildPublishMatrixIncludesEveryReleaseComponent(t *testing.T) {
 	manifest := supportedManifest()
 	matrix := buildPublishMatrix(&manifest)
-	if len(matrix) != 15 {
-		t.Fatalf("buildPublishMatrix() produced %d entries, want 15: %+v", len(matrix), matrix)
+	if len(matrix) != 13 {
+		t.Fatalf("buildPublishMatrix() produced %d entries, want 13: %+v", len(matrix), matrix)
 	}
 	wanted := map[publishMatrixEntry]bool{
 		{Component: "bootstrap-kubeclipper", Version: manifest.Release, Architecture: "all"}: false,
@@ -92,7 +92,7 @@ func TestVerifyPolicyCoverageRejectsMissingPolicyDefault(t *testing.T) {
 	manifest := supportedManifest()
 	manifest.Resources.CRI.Containerd.Versions = []string{"2.2.4"}
 	err := verifyPolicyCoverage(&manifest, deliveryapis.DefaultSupportPolicy())
-	if err == nil || !strings.Contains(err.Error(), "1.7.29 is not advertised") {
+	if err == nil || !strings.Contains(err.Error(), "2.3.8 is not advertised") {
 		t.Fatalf("verifyPolicyCoverage() error = %v", err)
 	}
 }
@@ -147,9 +147,9 @@ func TestVerifyPolicyCoverageRejectsInvalidPublishVersions(t *testing.T) {
 		{
 			name: "duplicate resource version",
 			mutate: func(manifest *buildManifest) {
-				manifest.Resources.K8s.Versions = append(manifest.Resources.K8s.Versions, "v1.36.1")
+				manifest.Resources.K8s.Versions = append(manifest.Resources.K8s.Versions, "v1.36.8")
 			},
-			message: "k8s/k8s contains duplicate version v1.36.1",
+			message: "k8s/k8s contains duplicate version v1.36.8",
 		},
 	}
 	for _, test := range tests {

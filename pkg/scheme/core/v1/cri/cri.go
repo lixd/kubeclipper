@@ -38,6 +38,11 @@ func init() {
 		&ContainerdRegistryConfigure{}); err != nil {
 		panic(err)
 	}
+	if err := component.RegisterAgentStep(
+		ManagedRegistryConfigureIdentity,
+		&ContainerdRegistryConfigure{}); err != nil {
+		panic(err)
+	}
 }
 
 const (
@@ -54,6 +59,8 @@ const (
 var (
 	ContainerdRegistryConfigureIdentity = fmt.Sprintf(
 		component.RegisterStepKeyFormat, criContainerd, criVersion, component.TypeRegistryConfigure)
+	ManagedRegistryConfigureIdentity = fmt.Sprintf(
+		component.RegisterStepKeyFormat, criContainerd, "v2", component.TypeRegistryConfigure)
 )
 
 var k8sMatchPauseVersion = map[string]string{

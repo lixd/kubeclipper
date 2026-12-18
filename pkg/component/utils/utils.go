@@ -20,6 +20,8 @@ package utils
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
@@ -224,4 +226,25 @@ func replaceRegistryByHost(registries []v1.RegistrySpec, item v1.RegistrySpec) [
 		}
 	}
 	return append(result, item)
+}
+
+func RegistriesEqual(a, b []v1.RegistrySpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !reflect.DeepEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// RegistryTargetHash identifies the configuration sent to a component operation.
+func RegistryTargetHash(registries []v1.RegistrySpec) (string, error) {
+	data, err := json.Marshal(registries)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }

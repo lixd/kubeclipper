@@ -18121,7 +18121,7 @@ calicoctl:
 kubernetesServiceEndpoint:
   host: ""
   port: "6443"`
-const calicoV3315 = `installation:
+const calicoOperatorBase = `installation:
   enabled: true
   kubernetesProvider: ""
   registry: {{with .CNI.ImageRegistry}}{{registryHost .}}/{{end}}
@@ -18249,7 +18249,8 @@ dnsConfig: {}
 
 tigeraOperator:
   image: {{if registryPath .CNI.ImageRegistry}}tigera-operator{{else}}tigera/operator{{end}}
-  version: v1.40.8
+`
+const calicoV3315 = calicoOperatorBase + `  version: v1.40.8
   registry: {{with .CNI.ImageRegistry}}{{.}}{{else}}quay.io{{end}}
 calicoctl:
   image: {{with .CNI.ImageRegistry}}{{.}}{{else}}quay.io{{end}}/calico/ctl
@@ -18259,3 +18260,9 @@ calicoctl:
 kubernetesServiceEndpoint:
   host: ""
   port: "6443"`
+
+const calicoV3331 = calicoOperatorBase + `  version: v1.44.1
+  registry: {{with .CNI.ImageRegistry}}{{.}}{{else}}quay.io{{end}}
+calicoctl:
+  image: {{with .CNI.ImageRegistry}}{{.}}{{else}}quay.io{{end}}/{{if registryPath .CNI.ImageRegistry}}calico-calico{{else}}calico/calico{{end}}
+  tag: v3.33.1`

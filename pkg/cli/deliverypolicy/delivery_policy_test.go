@@ -190,9 +190,9 @@ func TestRunTemplate(t *testing.T) {
 	if !strings.Contains(string(data), "containerd") || !strings.Contains(string(data), "calico") {
 		t.Fatalf("template yaml = %q", string(data))
 	}
-	assertTemplateSlot(t, policy, "cri", "cri", "containerd", "2.2.4")
-	assertTemplateSlot(t, policy, "cni", "cni", "calico", "v3.31.5")
-	assertTemplateSlot(t, policy, "k8s-extension", "k8s-extension", "k8s-extension", "v1")
+	assertTemplateSlot(t, policy, "cri", "cri", "containerd", "2.3.8")
+	assertTemplateSlot(t, policy, "cni", "cni", "calico", "v3.33.1")
+	assertTemplateSlot(t, policy, "k8s-extension", "k8s-extension", "k8s-extension", "v2")
 	assertTemplateSlot(t, policy, "bootstrap-kubeclipper", "bootstrap", "kubeclipper", "v2.0.12")
 	assertTemplateSlot(t, policy, "bootstrap-etcd", "bootstrap", "etcd", "3.5.21")
 }

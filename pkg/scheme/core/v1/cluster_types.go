@@ -140,6 +140,9 @@ type ClusterStatus struct {
 	// are not part of this field; they are selected by the static manifests and
 	// ImageRegistry.
 	PackagePlan *runtime.RawExtension `json:"packagePlan,omitempty"`
+	// Track an in-flight registry sync separately from the last applied configuration.
+	RegistryOperation  string `json:"registryOperation,omitempty"`
+	RegistryTargetHash string `json:"registryTargetHash,omitempty"`
 	// ControlPlane Health
 	ControlPlaneHealth []ControlPlaneHealth `json:"controlPlaneHealth,omitempty"`
 }

@@ -32,10 +32,10 @@ KC package repositories use flat names under the selected registry prefix:
 <registry>/package-v2-bootstrap-etcd:<ver>
 <registry>/package-v2-bootstrap-registry:<ver>
 <registry>/package-v2-bootstrap-console:<release>
-<registry>/package-v2-k8s:v1.37.0                   kubeadm/kubelet/kubectl bundle
+<registry>/package-v2-k8s:v1.38.0                   kubeadm/kubelet/kubectl bundle
 <registry>/package-v2-containerd:<ver>
 <registry>/package-v2-calico:<ver>
-<registry>/package-v2-k8s-extension:v1    kubectl etc. (a cluster component)
+<registry>/package-v2-k8s-extension:v2              helm, etcdctl, etcdutl, calicoctl and node tools
 ```
 
 Runtime images (the `nfs` v4.1.0 / k8s pause image sets,
@@ -155,14 +155,16 @@ and embeds the digest references into the operation steps. The agent fetcher
 and unpacks to the node's cache; a digest already present in a validated local
 cache short-circuits the fetch (works fully offline).
 
-Kubernetes upgrades require a source version of v1.36.4 or later. Existing
-v1.35.8 clusters remain available for installation and management. An upgrade
-from v1.35.8 is rejected before an upgrade operation is created because the
-required containerd and Calico migration is outside this upgrade path.
+The OCI inventory covers Kubernetes v1.38.0 (default), v1.37.4 and v1.36.8
+with containerd 2.3.8 and Calico v3.33.1. The AIO upgrade check starts at
+v1.37.4 and targets v1.38.0. The upgrade API requires a source version of
+v1.36.4 or later and compatible runtime and CNI versions. It does not migrate
+older containerd or Calico installations.
 
-For the bundled Kubernetes v1.37.0 combination of containerd 2.2.4 and
-Calico v3.31.5, current host validation covers Ubuntu 24.04 on amd64 with
-Calico VXLAN. ARM64 packages receive build and artifact validation.
+The v2 extension package adds etcdutl and updates calicoctl. The agent step
+protocol stays at v1 for clusters with a previously resolved v1 package.
+For Calico v3.33.1 the offline operator chart includes the matching CRDs.
+Rebuild and verify the release lock before distributing the new packages.
 
 Multi-node upgrades use ordinary Pod eviction and honor PodDisruptionBudgets.
 Single-node upgrades require a maintenance window and explicit consent. Stop
@@ -171,11 +173,11 @@ maintenance option allows drain to delete Pods directly, bypassing **all affecte
 PDBs, including application PDBs**, and causes application downtime.
 
 ```bash
-kcctl cluster upgrade --cluster-name my-cluster --version v1.37.0 --single-node-maintenance
+kcctl cluster upgrade --cluster-name my-cluster --version v1.38.0 --single-node-maintenance
 ```
 
 The equivalent upgrade API body is
-`{"version":"v1.37.0","singleNodeMaintenance":true}`. In Console, select the
+`{"version":"v1.38.0","singleNodeMaintenance":true}`. In Console, select the
 single-node maintenance checkbox in the cluster upgrade dialog. The option is
 restricted to one-master, zero-worker clusters and defaults to disabled.
 Upgrade logs include observed API server and kubelet versions after an attempt.
@@ -510,7 +512,7 @@ Stop on failure; do not transcode or substitute another registry.
   `scripts/open-packaging/publish-oci.sh` instead.
 - The retired `nfs-provisioner` addon was removed; use `nfs-csi` (OCI
   runtime-image-set based) instead.
-- Supported Kubernetes matrix (aligned with README): v1.35.x, v1.36.x, v1.37.x
+- Supported Kubernetes matrix (aligned with README): v1.36.x, v1.37.x, v1.38.x
   — each published as `k8s/<version>` resource packages.
 
 ## 8. Troubleshooting quick reference

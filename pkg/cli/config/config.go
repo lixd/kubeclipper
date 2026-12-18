@@ -24,7 +24,6 @@ import (
 	"os"
 	"path/filepath"
 
-	cliutils "github.com/kubeclipper/kubeclipper/pkg/cli/utils"
 	pkgerr "github.com/pkg/errors"
 	"k8s.io/client-go/util/homedir"
 	"sigs.k8s.io/yaml"
@@ -116,8 +115,32 @@ func (c *Config) Dump() error {
 		return err
 	}
 	fpath := filepath.Join(homedir.HomeDir(), DefaultConfigPath)
-	cfgPath := filepath.Join(fpath, "config")
-	return cliutils.WriteToFile(cfgPath, cfgBytes)
+
+	return WritePrivateFile(filepath.Join(fpath, "config"), cfgBytes)
+}
+
+// WritePrivateFile atomically replaces a config containing credentials with a mode 0600 file.
+func WritePrivateFile(path string, b []byte) error {
+	const privateDirMode = 0700
+	if err := os.MkdirAll(filepath.Dir(path), privateDirMode); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".kc-config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 // Flatten changes the config object into a selfContained config (useful for making secrets)
@@ -158,4 +181,12 @@ func flattenContent(path *string, contents *[]byte) error {
 	}
 
 	return nil
+}
+
+// NodeBinaries lists the executables verified and installed for a node role.
+func NodeBinaries(server bool) []string {
+	if !server {
+		return []string{"kubeclipper-agent"}
+	}
+	return []string{"kubeclipper-server", "kubeclipper-agent", "etcd", "etcdctl", "etcdutl", "caddy"}
 }

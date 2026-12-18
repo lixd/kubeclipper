@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 arch="amd64"
-version="2.2.4"
+version="2.3.8"
 runc_version="1.3.3"
 crictl_version="1.35.0"
 output="./resource"
@@ -18,7 +18,7 @@ Usage:
   build-containerd-package.sh [flags]
 
 Flags:
-  --version <version>          containerd version. Default: 2.2.4.
+  --version <version>          containerd version. Default: 2.3.8.
   --runc-version <version>     runc version. Default: 1.3.3.
   --crictl-version <version>   crictl version. Default: 1.35.0.
   --arch <amd64|arm64|all>     Target architecture. Default: amd64.

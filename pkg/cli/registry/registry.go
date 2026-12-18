@@ -370,6 +370,9 @@ func (o *RegistryOptions) ValidateArgsDeploy() error {
 	if o.Node == "" {
 		return fmt.Errorf("--node must be specified")
 	}
+	if !filepath.IsAbs(o.DataRoot) || filepath.Clean(o.DataRoot) == "/" || !utils.SafePackagePath(o.DataRoot) {
+		return fmt.Errorf("invalid registry data directory %q", o.DataRoot)
+	}
 	if o.Arch != "" && o.Arch != releasemanifest.ArchAMD64 && o.Arch != releasemanifest.ArchARM64 {
 		return fmt.Errorf("--arch must be amd64 or arm64")
 	}
@@ -410,20 +413,12 @@ func (o *RegistryOptions) deployRegistry() error {
 	if err != nil {
 		return pkgerr.WithMessage(err, "render kc registry config failed")
 	}
-	cmdList := []string{
-		"mkdir -pv /etc/kubeclipper-registry",
-		sshutils.WrapEcho(data, "/etc/kubeclipper-registry/kubeclipper-registry.yaml"),
-		sshutils.WrapEcho(config.KcRegistryService, "/usr/lib/systemd/system/kc-registry.service"),
-		"systemctl daemon-reload && systemctl enable kc-registry --now",
+	if installErr := sshutils.InstallConfig(o.SSHConfig, o.Node,
+		"/etc/kubeclipper-registry/kubeclipper-registry.yaml", data); installErr != nil {
+		return installErr
 	}
-	for _, cmd := range cmdList {
-		ret, err := sshutils.SSHCmdWithSudo(o.SSHConfig, o.Node, cmd)
-		if err != nil {
-			return pkgerr.WithMessagef(err, "run deploy kc registry cmd[%s] failed", cmd)
-		}
-		if err = ret.Error(); err != nil {
-			return pkgerr.WithMessagef(err, "deploy kc registry cmd[%s] failed", cmd)
-		}
+	if serviceErr := utils.PrepareService(o.SSHConfig, o.Node, "kc-registry", config.KcRegistryService, true); serviceErr != nil {
+		return serviceErr
 	}
 
 	// check registry health
@@ -437,7 +432,7 @@ func (o *RegistryOptions) deployRegistry() error {
 		return ok, nil
 	})
 	if err != nil {
-		return fmt.Errorf("registry health check failed on %s: %w", o.Node, err)
+		return fmt.Errorf("registry %s is not ready: %w", o.registry(), err)
 	}
 	return nil
 }
@@ -459,6 +454,22 @@ func (o *RegistryOptions) GetKcRegistryConfigTemplateContent() (string, error) {
 }
 
 func (o *RegistryOptions) Install() error {
+	start := time.Now()
+	defer func() { logger.Infof("Registry deployment took %s", time.Since(start).Round(time.Millisecond)) }()
+	listeners, err := utils.Listeners(context.Background(), o.SSHConfig, o.Node)
+	if err != nil {
+		return err
+	}
+	if utils.ParseListeners(listeners)[o.RegistryPort] {
+		return fmt.Errorf("registry port %d on %s is in use", o.RegistryPort, o.Node)
+	}
+
+	for _, existing := range []string{"/etc/kubeclipper-registry/kubeclipper-registry.yaml", "/usr/lib/systemd/system/kc-registry.service",
+		filepath.Join(o.DataRoot, "docker", "registry")} {
+		if checkErr := sshutils.DefaultWalk(sshutils.SSHCmdWithSudo(o.SSHConfig, o.Node, "test ! -e "+existing)); checkErr != nil {
+			return fmt.Errorf("cannot confirm that %s is absent on %s, refusing to install registry: %w", existing, o.Node, checkErr)
+		}
+	}
 	if err := o.installRegistryBinary(); err != nil {
 		return fmt.Errorf("install registry binary error: %s", err.Error())
 	}

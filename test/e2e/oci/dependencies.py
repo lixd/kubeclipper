@@ -20,11 +20,11 @@ def main():
         raise SystemExit("expected a KubeClipper ReleaseManifest")
 
     packages = {
-        ("k8s", "k8s", "v1.36.4"),
-        ("k8s", "k8s", "v1.37.0"),
-        ("cri", "containerd", "2.2.4"),
-        ("cni", "calico", "v3.31.5"),
-        ("k8s-extension", "k8s-extension", "v1"),
+        ("k8s", "k8s", "v1.37.4"),
+        ("k8s", "k8s", "v1.38.0"),
+        ("cri", "containerd", "2.3.8"),
+        ("cni", "calico", "v3.33.1"),
+        ("k8s-extension", "k8s-extension", "v2"),
     }
     runtime_only = {("kc-runtime", "kc-runtime", "v2.0.0")}
     found_packages = set()
@@ -38,12 +38,14 @@ def main():
         if artifact["type"] == "package-image" and identity in packages:
             found_packages.add(identity)
             selected.append(artifact)
-        if artifact["type"] == "runtime-image" and identity in packages | runtime_only:
+        # A shared image (e.g. pause) is attributed to the first Kubernetes
+        # release in the inventory, which can precede the upgrade pair.
+        if artifact["type"] == "runtime-image" and (identity in packages | runtime_only or (component["kind"] == "k8s" and artifact["target"].startswith("pause:"))):
             found_images.add(identity)
             selected.append(artifact)
 
     missing_packages = packages - found_packages
-    missing_images = (packages | runtime_only) - {("cri", "containerd", "2.2.4")} - found_images
+    missing_images = (packages | runtime_only) - {("cri", "containerd", "2.3.8")} - found_images
     if missing_packages or missing_images:
         raise SystemExit(
             f"incomplete amd64 dependencies, packages={sorted(missing_packages)}, "

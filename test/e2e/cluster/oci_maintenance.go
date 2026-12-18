@@ -280,11 +280,11 @@ func checkOCIUpgradeAdmission(ctx context.Context, client *kc.Client, k8s *kuber
 		version, reason string
 		maintenance     bool
 	}{
-		{"v1.36.4", "already at version", true},
-		{"v1.35.8", "cannot downgrade", true},
-		{"v1.38.0", "too high", true},
+		{"v1.37.4", "already at version", true},
+		{"v1.36.8", "cannot downgrade", true},
+		{"v1.39.0", "too high", true},
 		{"invalid", "wrong version format", true},
-		{"v1.37.0", "singleNodeMaintenance=true", false},
+		{"v1.38.0", "singleNodeMaintenance=true", false},
 	}
 	for _, test := range cases {
 		err := client.UpgradeCluster(ctx, target.Name, &coreapi.ClusterUpgrade{Version: test.version, SingleNodeMaintenance: test.maintenance})

@@ -238,7 +238,7 @@ func (sources ociRegistrySources) check(ctx context.Context, client *kc.Client, 
 		Expect(message).To(ContainSubstring("imageRegistry cannot be changed"))
 	}
 	status, message := registrySourceRequest(ctx, client, "POST", path+"/upgrade", map[string]interface{}{
-		"version": "v1.37.0", "singleNodeMaintenance": true, "imageRegistry": sources.names[1-index],
+		"version": "v1.38.0", "singleNodeMaintenance": true, "imageRegistry": sources.names[1-index],
 	})
 	Expect(status).To(Equal(http.StatusBadRequest))
 	Expect(message).To(ContainSubstring("unknown field"))

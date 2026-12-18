@@ -18,22 +18,26 @@ package clustercontroller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/golang/mock/gomock"
 	"go.uber.org/zap"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/kubeclipper/kubeclipper/pkg/component/utils"
 	"github.com/kubeclipper/kubeclipper/pkg/logger"
-	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
-
 	clustermock "github.com/kubeclipper/kubeclipper/pkg/models/cluster/mock"
 	operationv2store "github.com/kubeclipper/kubeclipper/pkg/models/operationv2"
+	operationv2builder "github.com/kubeclipper/kubeclipper/pkg/operationv2"
+	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
 	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	operations "github.com/kubeclipper/kubeclipper/pkg/scheme/operations/v1alpha1"
 )
@@ -430,15 +434,80 @@ func TestUpdateCRIRegistriesSkipsDeletingCluster(t *testing.T) {
 func TestRegistriesEqualComparesCredentialsByValue(t *testing.T) {
 	a := []v1.RegistrySpec{{Scheme: "https", Host: "registry.example.com", RegistryAuth: &v1.RegistryAuth{Username: "test", Password: "first"}}}
 	b := []v1.RegistrySpec{{Scheme: "https", Host: "registry.example.com", RegistryAuth: &v1.RegistryAuth{Username: "test", Password: "first"}}}
-	if !registriesEqual(a, b) {
+	if !utils.RegistriesEqual(a, b) {
 		t.Fatal("identical credentials with separate allocations must not trigger reconfiguration")
 	}
 	b[0].RegistryAuth.Password = "changed"
-	if registriesEqual(a, b) {
+	if utils.RegistriesEqual(a, b) {
 		t.Fatal("changed credentials must trigger reconfiguration")
 	}
 	b[0].RegistryAuth = nil
-	if registriesEqual(a, b) {
+	if utils.RegistriesEqual(a, b) {
 		t.Fatal("removing credentials must trigger reconfiguration")
+	}
+}
+
+type registryStore struct {
+	operationv2store.Store
+	op *operations.Operation
+}
+
+func (s *registryStore) GetOperation(_ context.Context, name, _ string) (*operations.Operation, error) {
+	if s.op == nil || s.op.Name != name {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "operations"}, name)
+	}
+	return s.op, nil
+}
+func (s *registryStore) ListOperations(context.Context, types.UID, string) (*operations.OperationList, error) {
+	l := &operations.OperationList{}
+	if s.op != nil {
+		l.Items = append(l.Items, *s.op)
+	}
+	return l, nil
+}
+func TestRegistrySyncWaitsForSuccessfulRetry(t *testing.T) {
+	ctx := t.Context()
+	c := &v1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "test", UID: "uid"}, KubernetesVersion: "v1.38.0", ImageRegistry: "primary"}
+	gone := "gone"
+	c.ContainerRuntime.Type = v1.CRIContainerd
+	c.ContainerRuntime.Registries = []v1.CRIRegistry{{RegistryRef: &gone}}
+	c.Status.Phase = v1.ClusterRunning
+	primary := v1.RegistrySpec{Host: "registry.example.com", Scheme: "https"}
+	c.Status.Registries = []v1.RegistrySpec{primary, {Host: "gone.example.com", Scheme: "https"}}
+	operator := clustermock.NewMockOperator(gomock.NewController(t))
+	operator.EXPECT().GetRegistry(gomock.Any(), "primary").Return(&v1.Registry{RegistrySpec: primary}, nil).AnyTimes()
+	operator.EXPECT().GetRegistry(gomock.Any(), gone).Return(nil, apierrors.NewNotFound(schema.GroupResource{Resource: "registries"}, gone)).AnyTimes()
+	operator.EXPECT().UpdateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, next *v1.Cluster) (*v1.Cluster, error) { return next.DeepCopy(), nil }).Times(2)
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "worker", Labels: map[string]string{common.LabelClusterName: c.Name}}}
+	operator.EXPECT().GetNodeEx(gomock.Any(), node.Name, "").Return(node, nil)
+	store := &registryStore{}
+	r := &ClusterReconciler{ClusterOperator: operator, ClusterWriter: operator, NodeLister: &fakeNodeLister{nodes: []*v1.Node{node}}, OperationStore: store}
+	syncRegistries := func() {
+		t.Helper()
+		if err := r.updateCRIRegistries(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncRegistries()
+	id := c.Status.RegistryOperation
+	if err := json.Unmarshal([]byte(c.Annotations[operationv2builder.ComponentPlanAnnotation]), &store.op); err != nil {
+		t.Fatal(err)
+	}
+	if id == "" || store.op.Name != id || c.Status.RegistryTargetHash == "" || c.Status.Phase != v1.ClusterUpdating {
+		t.Fatal("missing registry reservation")
+	}
+	c.Status.Phase = v1.ClusterRunning
+	for _, phase := range []operations.OperationPhase{operations.OperationRunning, operations.OperationFailed} {
+		store.op.Status.Phase = phase
+		syncRegistries()
+		if len(c.Status.Registries) != 2 || len(c.ContainerRuntime.Registries) != 1 || c.Status.RegistryOperation != id {
+			t.Fatalf("lost applied state during %s", phase)
+		}
+	}
+	store.op.Status.Phase = operations.OperationSucceeded
+	syncRegistries()
+	syncRegistries()
+	if len(c.Status.Registries) != 1 || len(c.ContainerRuntime.Registries) != 0 || c.Status.RegistryOperation != "" || c.Status.RegistryTargetHash != "" {
+		t.Fatal("registry state did not finalize")
 	}
 }

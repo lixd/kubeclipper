@@ -43,10 +43,10 @@ const (
 `
 	clusterUpgradeExample = `
 	# Upgrade cluster using its saved image registry
-	kcctl cluster upgrade --cluster-name clu-1 --version v1.37.0
+	kcctl cluster upgrade --cluster-name clu-1 --version v1.38.0
 
 	# Single-node upgrade with explicit downtime and PDB bypass
-	kcctl cluster upgrade --cluster-name clu-1 --version v1.37.0 --single-node-maintenance
+	kcctl cluster upgrade --cluster-name clu-1 --version v1.38.0 --single-node-maintenance
 `
 )
 
@@ -173,7 +173,7 @@ func (c *ClusterUpgradeOpts) checkVersionExist() error {
 		}
 	}
 	if !versions.Has(c.Version) {
-		return fmt.Errorf("version [%s] you specify is not avalible", c.Version)
+		return fmt.Errorf("version [%s] you specify is not available", c.Version)
 	}
 	return nil
 }

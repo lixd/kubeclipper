@@ -223,7 +223,8 @@ var _ = SIGDescribe("[Serial]", func() {
 	ginkgo.It("[Fast] [AIO] [Registry] should create registry", func() {
 		ctx := context.TODO()
 
-		cleanupRegistries = afterEachDeleteRegistries(ctx, f)
+		owned := make(map[string]bool)
+		cleanupRegistries = func() { deleteRegistries(ctx, f, owned) }
 
 		before, err := f.Client.ListRegistries(ctx, kc.Queries{})
 		framework.ExpectNoError(err)
@@ -234,6 +235,7 @@ var _ = SIGDescribe("[Serial]", func() {
 
 			_, err := f.Client.CreateRegistry(ctx, reg)
 			framework.ExpectNoError(err)
+			owned[reg.Name] = true
 		}
 
 		ginkgo.By("Check whether registries is created successfully")
@@ -246,6 +248,7 @@ var _ = SIGDescribe("[Serial]", func() {
 
 			err := f.Client.DeleteRegistry(ctx, reg.Name)
 			framework.ExpectNoError(err)
+			delete(owned, reg.Name)
 		}
 
 		ginkgo.By("Check whether registries is deleted successfully")
@@ -260,7 +263,8 @@ var _ = SIGDescribe("[Serial]", func() {
 		clu := baseCluster.DeepCopy()
 		nodes := beforeEachCheckNodeEnough(f, 1)
 
-		cleanupRegistries = afterEachDeleteRegistries(ctx, f)
+		owned := make(map[string]bool)
+		cleanupRegistries = func() { deleteRegistries(ctx, f, owned) }
 
 		registries := initRegistries()
 
@@ -271,6 +275,7 @@ var _ = SIGDescribe("[Serial]", func() {
 
 			_, err := f.Client.CreateRegistry(ctx, reg)
 			framework.ExpectNoError(err)
+			owned[reg.Name] = true
 
 			registryHosts = append(registryHosts, reg.Host)
 			criRegistries = append(criRegistries, corev1.CRIRegistry{
@@ -302,6 +307,7 @@ var _ = SIGDescribe("[Serial]", func() {
 		ginkgo.By("delete registries")
 		for _, reg := range registries {
 			framework.ExpectNoError(f.Client.DeleteRegistry(ctx, reg.Name))
+			delete(owned, reg.Name)
 		}
 
 		ginkgo.By("check whether the cluster registries is automatically removed after registries are deleted")

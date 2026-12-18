@@ -52,19 +52,9 @@ artifacts:
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-calico:v3.29.6
-  target: package-v2-calico:v3.29.6
-  platforms:
-  - linux/amd64
-  - linux/arm64
-- type: package-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-calico:v3.31.5
-  target: package-v2-calico:v3.31.5
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-calico:v3.33.1
+  target: package-v2-calico:v3.33.1
   platforms:
   - linux/amd64
   - linux/arm64
@@ -72,19 +62,9 @@ artifacts:
   component:
     kind: cri
     name: containerd
-    version: 1.7.29
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-containerd:1.7.29
-  target: package-v2-containerd:1.7.29
-  platforms:
-  - linux/amd64
-  - linux/arm64
-- type: package-image
-  component:
-    kind: cri
-    name: containerd
-    version: 2.2.4
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-containerd:2.2.4
-  target: package-v2-containerd:2.2.4
+    version: 2.3.8
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-containerd:2.3.8
+  target: package-v2-containerd:2.3.8
   platforms:
   - linux/amd64
   - linux/arm64
@@ -92,9 +72,9 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.35.8
-  target: package-v2-k8s:v1.35.8
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.36.8
+  target: package-v2-k8s:v1.36.8
   platforms:
   - linux/amd64
   - linux/arm64
@@ -102,9 +82,9 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.36.4
-  target: package-v2-k8s:v1.36.4
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.4
+  target: package-v2-k8s:v1.37.4
   platforms:
   - linux/amd64
   - linux/arm64
@@ -112,9 +92,9 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.0
-  target: package-v2-k8s:v1.37.0
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.38.0
+  target: package-v2-k8s:v1.38.0
   platforms:
   - linux/amd64
   - linux/arm64
@@ -122,9 +102,9 @@ artifacts:
   component:
     kind: k8s-extension
     name: k8s-extension
-    version: v1
-  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s-extension:v1
-  target: package-v2-k8s-extension:v1
+    version: v2
+  source: ghcr.io/kubeclipper/kubeclipper/package-v2-k8s-extension:v2
+  target: package-v2-k8s-extension:v2
   platforms:
   - linux/amd64
   - linux/arm64
@@ -232,507 +212,87 @@ artifacts:
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-apiserver:v3.29.6
-  target: calico-apiserver:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/calico-calico:v3.33.1
+  target: calico-calico:v3.33.1
   platforms:
   - linux/amd64
-  upstream: docker.io/calico/apiserver:v3.29.6
+  upstream: quay.io/calico/calico:v3.33.1
 - type: runtime-image
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-apiserver:v3.29.6
-  target: calico-apiserver:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/calico-calico:v3.33.1
+  target: calico-calico:v3.33.1
   platforms:
   - linux/arm64
-  upstream: docker.io/calico/apiserver:v3.29.6
+  upstream: quay.io/calico/calico:v3.33.1
 - type: runtime-image
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-cni:v3.29.6
-  target: calico-cni:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/calico-node:v3.33.1
+  target: calico-node:v3.33.1
   platforms:
   - linux/amd64
-  upstream: docker.io/calico/cni:v3.29.6
+  upstream: quay.io/calico/node:v3.33.1
 - type: runtime-image
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-cni:v3.29.6
-  target: calico-cni:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/calico-node:v3.33.1
+  target: calico-node:v3.33.1
   platforms:
   - linux/arm64
-  upstream: docker.io/calico/cni:v3.29.6
+  upstream: quay.io/calico/node:v3.33.1
 - type: runtime-image
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-csi:v3.29.6
-  target: calico-csi:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/calico-third-party-cni-plugins:v3.33.1
+  target: calico-third-party-cni-plugins:v3.33.1
   platforms:
   - linux/amd64
-  upstream: docker.io/calico/csi:v3.29.6
+  upstream: quay.io/calico/third-party-cni-plugins:v3.33.1
 - type: runtime-image
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-csi:v3.29.6
-  target: calico-csi:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/calico-third-party-cni-plugins:v3.33.1
+  target: calico-third-party-cni-plugins:v3.33.1
   platforms:
   - linux/arm64
-  upstream: docker.io/calico/csi:v3.29.6
+  upstream: quay.io/calico/third-party-cni-plugins:v3.33.1
 - type: runtime-image
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-kube-controllers:v3.29.6
-  target: calico-kube-controllers:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/tigera-operator:v1.44.1
+  target: tigera-operator:v1.44.1
   platforms:
   - linux/amd64
-  upstream: docker.io/calico/kube-controllers:v3.29.6
+  upstream: quay.io/tigera/operator:v1.44.1
 - type: runtime-image
   component:
     kind: cni
     name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-kube-controllers:v3.29.6
-  target: calico-kube-controllers:v3.29.6
+    version: v3.33.1
+  source: ghcr.io/kubeclipper/kubeclipper/tigera-operator:v1.44.1
+  target: tigera-operator:v1.44.1
   platforms:
   - linux/arm64
-  upstream: docker.io/calico/kube-controllers:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node-driver-registrar:v3.29.6
-  target: calico-node-driver-registrar:v3.29.6
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/node-driver-registrar:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node-driver-registrar:v3.29.6
-  target: calico-node-driver-registrar:v3.29.6
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/node-driver-registrar:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node:v3.29.6
-  target: calico-node:v3.29.6
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/node:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node:v3.29.6
-  target: calico-node:v3.29.6
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/node:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-pod2daemon-flexvol:v3.29.6
-  target: calico-pod2daemon-flexvol:v3.29.6
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/pod2daemon-flexvol:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-pod2daemon-flexvol:v3.29.6
-  target: calico-pod2daemon-flexvol:v3.29.6
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/pod2daemon-flexvol:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-typha:v3.29.6
-  target: calico-typha:v3.29.6
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/typha:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/calico-typha:v3.29.6
-  target: calico-typha:v3.29.6
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/typha:v3.29.6
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/tigera-operator:v1.36.14
-  target: tigera-operator:v1.36.14
-  platforms:
-  - linux/amd64
-  upstream: quay.io/tigera/operator:v1.36.14
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.29.6
-  source: ghcr.io/kubeclipper/kubeclipper/tigera-operator:v1.36.14
-  target: tigera-operator:v1.36.14
-  platforms:
-  - linux/arm64
-  upstream: quay.io/tigera/operator:v1.36.14
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-apiserver:v3.31.5
-  target: calico-apiserver:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/apiserver:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-apiserver:v3.31.5
-  target: calico-apiserver:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/apiserver:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-cni:v3.31.5
-  target: calico-cni:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/cni:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-cni:v3.31.5
-  target: calico-cni:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/cni:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-csi:v3.31.5
-  target: calico-csi:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/csi:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-csi:v3.31.5
-  target: calico-csi:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/csi:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-kube-controllers:v3.31.5
-  target: calico-kube-controllers:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/kube-controllers:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-kube-controllers:v3.31.5
-  target: calico-kube-controllers:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/kube-controllers:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node-driver-registrar:v3.31.5
-  target: calico-node-driver-registrar:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/node-driver-registrar:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node-driver-registrar:v3.31.5
-  target: calico-node-driver-registrar:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/node-driver-registrar:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node:v3.31.5
-  target: calico-node:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/node:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-node:v3.31.5
-  target: calico-node:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/node:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-pod2daemon-flexvol:v3.31.5
-  target: calico-pod2daemon-flexvol:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/pod2daemon-flexvol:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-pod2daemon-flexvol:v3.31.5
-  target: calico-pod2daemon-flexvol:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/pod2daemon-flexvol:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-typha:v3.31.5
-  target: calico-typha:v3.31.5
-  platforms:
-  - linux/amd64
-  upstream: docker.io/calico/typha:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/calico-typha:v3.31.5
-  target: calico-typha:v3.31.5
-  platforms:
-  - linux/arm64
-  upstream: docker.io/calico/typha:v3.31.5
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/tigera-operator:v1.40.8
-  target: tigera-operator:v1.40.8
-  platforms:
-  - linux/amd64
-  upstream: quay.io/tigera/operator:v1.40.8
-- type: runtime-image
-  component:
-    kind: cni
-    name: calico
-    version: v3.31.5
-  source: ghcr.io/kubeclipper/kubeclipper/tigera-operator:v1.40.8
-  target: tigera-operator:v1.40.8
-  platforms:
-  - linux/arm64
-  upstream: quay.io/tigera/operator:v1.40.8
+  upstream: quay.io/tigera/operator:v1.44.1
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.13.1
-  target: coredns:v1.13.1
-  platforms:
-  - linux/amd64
-  upstream: registry.k8s.io/coredns/coredns:v1.13.1
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.13.1
-  target: coredns:v1.13.1
-  platforms:
-  - linux/arm64
-  upstream: registry.k8s.io/coredns/coredns:v1.13.1
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/etcd:3.6.6-0
-  target: etcd:3.6.6-0
-  platforms:
-  - linux/amd64
-  upstream: registry.k8s.io/etcd:3.6.6-0
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/etcd:3.6.6-0
-  target: etcd:3.6.6-0
-  platforms:
-  - linux/arm64
-  upstream: registry.k8s.io/etcd:3.6.6-0
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.35.8
-  target: kube-apiserver:v1.35.8
-  platforms:
-  - linux/amd64
-  upstream: registry.k8s.io/kube-apiserver:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.35.8
-  target: kube-apiserver:v1.35.8
-  platforms:
-  - linux/arm64
-  upstream: registry.k8s.io/kube-apiserver:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.35.8
-  target: kube-controller-manager:v1.35.8
-  platforms:
-  - linux/amd64
-  upstream: registry.k8s.io/kube-controller-manager:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.35.8
-  target: kube-controller-manager:v1.35.8
-  platforms:
-  - linux/arm64
-  upstream: registry.k8s.io/kube-controller-manager:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.35.8
-  target: kube-proxy:v1.35.8
-  platforms:
-  - linux/amd64
-  upstream: registry.k8s.io/kube-proxy:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.35.8
-  target: kube-proxy:v1.35.8
-  platforms:
-  - linux/arm64
-  upstream: registry.k8s.io/kube-proxy:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.35.8
-  target: kube-scheduler:v1.35.8
-  platforms:
-  - linux/amd64
-  upstream: registry.k8s.io/kube-scheduler:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.35.8
-  target: kube-scheduler:v1.35.8
-  platforms:
-  - linux/arm64
-  upstream: registry.k8s.io/kube-scheduler:v1.35.8
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/pause:3.10.1
-  target: pause:3.10.1
-  platforms:
-  - linux/amd64
-  upstream: registry.k8s.io/pause:3.10.1
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.35.8
-  source: ghcr.io/kubeclipper/kubeclipper/pause:3.10.1
-  target: pause:3.10.1
-  platforms:
-  - linux/arm64
-  upstream: registry.k8s.io/pause:3.10.1
-- type: runtime-image
-  component:
-    kind: k8s
-    name: k8s
-    version: v1.36.4
+    version: v1.36.8
   source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.14.2
   target: coredns:v1.14.2
   platforms:
@@ -742,7 +302,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
+    version: v1.36.8
   source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.14.2
   target: coredns:v1.14.2
   platforms:
@@ -752,7 +312,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
+    version: v1.36.8
   source: ghcr.io/kubeclipper/kubeclipper/etcd:3.6.8-0
   target: etcd:3.6.8-0
   platforms:
@@ -762,7 +322,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
+    version: v1.36.8
   source: ghcr.io/kubeclipper/kubeclipper/etcd:3.6.8-0
   target: etcd:3.6.8-0
   platforms:
@@ -772,87 +332,87 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.36.4
-  target: kube-apiserver:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.36.8
+  target: kube-apiserver:v1.36.8
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-apiserver:v1.36.4
+  upstream: registry.k8s.io/kube-apiserver:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.36.4
-  target: kube-apiserver:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.36.8
+  target: kube-apiserver:v1.36.8
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-apiserver:v1.36.4
+  upstream: registry.k8s.io/kube-apiserver:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.36.4
-  target: kube-controller-manager:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.36.8
+  target: kube-controller-manager:v1.36.8
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-controller-manager:v1.36.4
+  upstream: registry.k8s.io/kube-controller-manager:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.36.4
-  target: kube-controller-manager:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.36.8
+  target: kube-controller-manager:v1.36.8
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-controller-manager:v1.36.4
+  upstream: registry.k8s.io/kube-controller-manager:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.36.4
-  target: kube-proxy:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.36.8
+  target: kube-proxy:v1.36.8
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-proxy:v1.36.4
+  upstream: registry.k8s.io/kube-proxy:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.36.4
-  target: kube-proxy:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.36.8
+  target: kube-proxy:v1.36.8
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-proxy:v1.36.4
+  upstream: registry.k8s.io/kube-proxy:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.36.4
-  target: kube-scheduler:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.36.8
+  target: kube-scheduler:v1.36.8
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-scheduler:v1.36.4
+  upstream: registry.k8s.io/kube-scheduler:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
-  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.36.4
-  target: kube-scheduler:v1.36.4
+    version: v1.36.8
+  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.36.8
+  target: kube-scheduler:v1.36.8
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-scheduler:v1.36.4
+  upstream: registry.k8s.io/kube-scheduler:v1.36.8
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
+    version: v1.36.8
   source: ghcr.io/kubeclipper/kubeclipper/pause:3.10.2
   target: pause:3.10.2
   platforms:
@@ -862,7 +422,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.36.4
+    version: v1.36.8
   source: ghcr.io/kubeclipper/kubeclipper/pause:3.10.2
   target: pause:3.10.2
   platforms:
@@ -872,7 +432,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
+    version: v1.37.4
   source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.14.6
   target: coredns:v1.14.6
   platforms:
@@ -882,7 +442,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
+    version: v1.37.4
   source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.14.6
   target: coredns:v1.14.6
   platforms:
@@ -892,7 +452,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
+    version: v1.37.4
   source: ghcr.io/kubeclipper/kubeclipper/etcd:3.7.0-0
   target: etcd:3.7.0-0
   platforms:
@@ -902,7 +462,7 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
+    version: v1.37.4
   source: ghcr.io/kubeclipper/kubeclipper/etcd:3.7.0-0
   target: etcd:3.7.0-0
   platforms:
@@ -912,87 +472,207 @@ artifacts:
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.37.0
-  target: kube-apiserver:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.37.4
+  target: kube-apiserver:v1.37.4
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-apiserver:v1.37.0
+  upstream: registry.k8s.io/kube-apiserver:v1.37.4
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.37.0
-  target: kube-apiserver:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.37.4
+  target: kube-apiserver:v1.37.4
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-apiserver:v1.37.0
+  upstream: registry.k8s.io/kube-apiserver:v1.37.4
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.37.0
-  target: kube-controller-manager:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.37.4
+  target: kube-controller-manager:v1.37.4
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-controller-manager:v1.37.0
+  upstream: registry.k8s.io/kube-controller-manager:v1.37.4
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.37.0
-  target: kube-controller-manager:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.37.4
+  target: kube-controller-manager:v1.37.4
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-controller-manager:v1.37.0
+  upstream: registry.k8s.io/kube-controller-manager:v1.37.4
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.37.0
-  target: kube-proxy:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.37.4
+  target: kube-proxy:v1.37.4
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-proxy:v1.37.0
+  upstream: registry.k8s.io/kube-proxy:v1.37.4
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.37.0
-  target: kube-proxy:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.37.4
+  target: kube-proxy:v1.37.4
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-proxy:v1.37.0
+  upstream: registry.k8s.io/kube-proxy:v1.37.4
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.37.0
-  target: kube-scheduler:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.37.4
+  target: kube-scheduler:v1.37.4
   platforms:
   - linux/amd64
-  upstream: registry.k8s.io/kube-scheduler:v1.37.0
+  upstream: registry.k8s.io/kube-scheduler:v1.37.4
 - type: runtime-image
   component:
     kind: k8s
     name: k8s
-    version: v1.37.0
-  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.37.0
-  target: kube-scheduler:v1.37.0
+    version: v1.37.4
+  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.37.4
+  target: kube-scheduler:v1.37.4
   platforms:
   - linux/arm64
-  upstream: registry.k8s.io/kube-scheduler:v1.37.0
+  upstream: registry.k8s.io/kube-scheduler:v1.37.4
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.15.0
+  target: coredns:v1.15.0
+  platforms:
+  - linux/amd64
+  upstream: registry.k8s.io/coredns/coredns:v1.15.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/coredns:v1.15.0
+  target: coredns:v1.15.0
+  platforms:
+  - linux/arm64
+  upstream: registry.k8s.io/coredns/coredns:v1.15.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/etcd:3.7.3-0
+  target: etcd:3.7.3-0
+  platforms:
+  - linux/amd64
+  upstream: registry.k8s.io/etcd:3.7.3-0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/etcd:3.7.3-0
+  target: etcd:3.7.3-0
+  platforms:
+  - linux/arm64
+  upstream: registry.k8s.io/etcd:3.7.3-0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.38.0
+  target: kube-apiserver:v1.38.0
+  platforms:
+  - linux/amd64
+  upstream: registry.k8s.io/kube-apiserver:v1.38.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-apiserver:v1.38.0
+  target: kube-apiserver:v1.38.0
+  platforms:
+  - linux/arm64
+  upstream: registry.k8s.io/kube-apiserver:v1.38.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.38.0
+  target: kube-controller-manager:v1.38.0
+  platforms:
+  - linux/amd64
+  upstream: registry.k8s.io/kube-controller-manager:v1.38.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-controller-manager:v1.38.0
+  target: kube-controller-manager:v1.38.0
+  platforms:
+  - linux/arm64
+  upstream: registry.k8s.io/kube-controller-manager:v1.38.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.38.0
+  target: kube-proxy:v1.38.0
+  platforms:
+  - linux/amd64
+  upstream: registry.k8s.io/kube-proxy:v1.38.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-proxy:v1.38.0
+  target: kube-proxy:v1.38.0
+  platforms:
+  - linux/arm64
+  upstream: registry.k8s.io/kube-proxy:v1.38.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.38.0
+  target: kube-scheduler:v1.38.0
+  platforms:
+  - linux/amd64
+  upstream: registry.k8s.io/kube-scheduler:v1.38.0
+- type: runtime-image
+  component:
+    kind: k8s
+    name: k8s
+    version: v1.38.0
+  source: ghcr.io/kubeclipper/kubeclipper/kube-scheduler:v1.38.0
+  target: kube-scheduler:v1.38.0
+  platforms:
+  - linux/arm64
+  upstream: registry.k8s.io/kube-scheduler:v1.38.0
 - type: runtime-image
   component:
     kind: k8s-extension
     name: k8s-extension
-    version: v1
+    version: v2
   source: ghcr.io/kubeclipper/kubeclipper/netshoot:v0.13
   target: netshoot:v0.13
   platforms:
@@ -1002,7 +682,7 @@ artifacts:
   component:
     kind: k8s-extension
     name: k8s-extension
-    version: v1
+    version: v2
   source: ghcr.io/kubeclipper/kubeclipper/netshoot:v0.13
   target: netshoot:v0.13
   platforms:

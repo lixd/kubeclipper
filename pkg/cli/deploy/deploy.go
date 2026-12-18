@@ -27,6 +27,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -45,53 +46,47 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/uuid"
+	"github.com/sethvargo/go-password/password"
+	"github.com/spf13/cobra"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/homedir"
 	k8sversion "k8s.io/component-base/version"
+	"sigs.k8s.io/yaml"
 
+	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	"github.com/kubeclipper/kubeclipper/pkg/authentication/user"
-
+	"github.com/kubeclipper/kubeclipper/pkg/cli/config"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/logger"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/sudo"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
 	"github.com/kubeclipper/kubeclipper/pkg/constatns"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	"github.com/kubeclipper/kubeclipper/pkg/delivery/bootstrap"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/source"
+	apierrors "github.com/kubeclipper/kubeclipper/pkg/errors"
+	"github.com/kubeclipper/kubeclipper/pkg/query"
 	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/kc"
-
 	"github.com/kubeclipper/kubeclipper/pkg/utils/autodetection"
+	certutils "github.com/kubeclipper/kubeclipper/pkg/utils/certs"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/netutil"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/preflight"
-
-	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/wait"
-
-	"github.com/kubeclipper/kubeclipper/pkg/query"
-
-	"github.com/sethvargo/go-password/password"
-	"sigs.k8s.io/yaml"
-
-	"github.com/kubeclipper/kubeclipper/pkg/cli/sudo"
-
-	"github.com/kubeclipper/kubeclipper/pkg/cli/config"
-	"github.com/kubeclipper/kubeclipper/pkg/delivery/bootstrap"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
-
-	"github.com/kubeclipper/kubeclipper/pkg/cli/logger"
-
-	"github.com/spf13/cobra"
-
-	apierrors "github.com/kubeclipper/kubeclipper/pkg/errors"
-
-	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
-	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
-	certutils "github.com/kubeclipper/kubeclipper/pkg/utils/certs"
 )
 
 const (
 	kcServerClientIdentity        = "system:kc-server"
+	serverUnitName                = "kc-server"
+	agentUnitName                 = "kc-agent"
+	consoleUnitName               = "kc-console"
+	etcdUnitName                  = "kc-etcd"
+	loopbackAddress               = "127.0.0.1"
 	serviceHealthCheckTimeout     = 5 * time.Second
 	authenticationJWTSecretLength = 24
 	authenticationJWTSecretDigits = 5
@@ -119,6 +114,8 @@ type DeployOptions struct {
 	deployConfig *options.DeployConfig
 	allNodes     []string
 	servers      map[string]string
+	etcdConfigs  map[string]string
+	workDir      string
 	agents       []string // user input's agents,maybe with region,need to parse.
 	fips         []string // ip:fip
 	aio          bool
@@ -175,8 +172,10 @@ func NewCmdDeploy(streams options.IOStreams) *cobra.Command {
 			if err := o.ValidateArgs(); err != nil {
 				return err
 			}
-			o.preRun()
-			if err := o.preCheck(); err != nil {
+			if err := deploymentStage("node discovery", "", o.preRun); err != nil {
+				return &deployPrecheckError{cause: err}
+			}
+			if err := deploymentStage("preflight", "", o.preCheck); err != nil {
 				return &deployPrecheckError{cause: err}
 			}
 			return o.RunDeploy()
@@ -343,6 +342,54 @@ func (d *DeployOptions) ValidateArgs() error {
 	if filepath.Clean(d.deployConfig.TempDir) == string(filepath.Separator) {
 		return fmt.Errorf("temp directory must not be the filesystem root")
 	}
+	e := d.deployConfig.EtcdConfig
+	if e == nil || !filepath.IsAbs(e.DataDir) || filepath.Clean(e.DataDir) == "/" {
+		return fmt.Errorf("etcd data directory must be an absolute non-root path")
+	}
+	if d.deployConfig.EtcdHealthCheckTimeout <= 0 {
+		return fmt.Errorf("etcd health check timeout must be positive")
+	}
+	ids := map[string]string{}
+	for host, agent := range d.deployConfig.Agents {
+		id := agent.AgentID
+		if id == "" {
+			continue
+		}
+		if !utils.SafePackagePath(id) || strings.Contains(id, "/") {
+			return fmt.Errorf("invalid agent ID on %s", host)
+		}
+		if other, ok := ids[id]; ok {
+			return fmt.Errorf("duplicate agent ID on %s and %s", other, host)
+		}
+		ids[id] = host
+	}
+	if d.deployConfig.KCServerHealthCheckTimeout <= 0 {
+		return fmt.Errorf("kc-server health check timeout must be positive")
+	}
+	for _, dir := range []string{d.deployConfig.TempDir, e.DataDir} {
+		if !utils.SafePackagePath(dir) {
+			return fmt.Errorf("invalid deployment directory %q", dir)
+		}
+	}
+	for _, host := range sets.NewString(d.deployConfig.ServerIPs...).Insert(d.deployConfig.Agents.ListIP()...).List() {
+		ports, err := d.requiredPorts(host)
+		if err != nil {
+			return err
+		}
+		used := map[int]string{}
+		for _, p := range ports {
+			if p.port < 1 || p.port > 65535 {
+				return fmt.Errorf("invalid %s port %d", p.name, p.port)
+			}
+			if prev, ok := used[p.port]; ok {
+				return fmt.Errorf("%s and %s share port %d on %s", prev, p.name, p.port, host)
+			}
+			used[p.port] = p.name
+		}
+	}
+	if sets.NewString(d.deployConfig.ServerIPs...).Len() != len(d.deployConfig.ServerIPs) {
+		return fmt.Errorf("duplicate server addresses")
+	}
 	if !d.aio && d.deployConfig.SSHConfig.PkFile == "" && d.deployConfig.SSHConfig.Password == "" {
 		return fmt.Errorf("one of --pk-file or --passwd must be specified")
 	}
@@ -358,20 +405,77 @@ func (d *DeployOptions) ValidateArgs() error {
 	return nil
 }
 
-func (d *DeployOptions) preRun() {
+func nodeErrors(hosts []string, fn func(string) error) []error {
+	errs := make([]error, len(hosts))
+	var wg sync.WaitGroup
+	const maxParallelNodes = 8
+	slots := make(chan struct{}, maxParallelNodes)
+	for i, host := range hosts {
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			errs[i] = fn(host)
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
+func runOnNodes(stage string, hosts []string, fn func(string) error) error {
+	errs := nodeErrors(hosts, fn)
+	for i, err := range errs {
+		if err != nil {
+			errs[i] = fmt.Errorf("%s [%s]: %w", stage, hosts[i], err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *DeployOptions) run(host string, commands ...string) error {
+	return sshutils.DefaultWalk(sshutils.SSHCmdWithSudo(d.deployConfig.SSHConfig, host, sshutils.Combine(commands)))
+}
+
+func (d *DeployOptions) preRun() error {
 	for agent, metadata := range d.deployConfig.Agents {
 		if metadata.AgentID == "" {
 			metadata.AgentID = uuid.New().String()
 			d.deployConfig.Agents[agent] = metadata
 		}
 	}
-	for _, sip := range d.deployConfig.ServerIPs {
-		hostname, err := sshutils.GetRemoteHostName(d.deployConfig.SSHConfig, sip)
+	var mu sync.Mutex
+	if err := runOnNodes("hostname", d.deployConfig.ServerIPs, func(host string) error {
+		name, err := sshutils.GetRemoteHostName(d.deployConfig.SSHConfig, host)
 		if err != nil {
-			logger.Fatalf("get remote hostname failed,err:%v", err)
+			return err
 		}
-		d.servers[sip] = hostname
+		mu.Lock()
+		d.servers[host] = strings.TrimSpace(name)
+		mu.Unlock()
+		return nil
+	}); err != nil {
+		return err
 	}
+	d.etcdConfigs = make(map[string]string)
+	return runOnNodes("kc-etcd preflight", d.deployConfig.ServerIPs, func(host string) error {
+		dir := filepath.Join(d.deployConfig.EtcdConfig.DataDir, "member")
+		if err := d.run(host, "test ! -e "+dir); err != nil {
+			return fmt.Errorf("cannot confirm that %s is absent, refusing to bootstrap etcd: %w", dir, err)
+		}
+		floating, err := sshutils.IsFloatIP(d.deployConfig.SSHConfig, host)
+		if err != nil {
+			return err
+		}
+		data, err := d.etcdConfig(host, floating)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		d.etcdConfigs[host] = data
+		mu.Unlock()
+		return nil
+	})
 }
 
 type precheckFunc func(sshConfig *sshutils.SSH, host string) error
@@ -382,11 +486,8 @@ const (
 )
 
 var (
-	precheckKcEtcdFunc                = generateCommonPreCheckFunc("kc-etcd")
-	precheckKcServerFunc              = generateCommonPreCheckFunc("kc-server")
-	precheckKcAgentFunc               = generateCommonPreCheckFunc("kc-agent")
-	precheckNtpFunc      precheckFunc = func(sshConfig *sshutils.SSH, host string) error {
-		ret, err := sshutils.SSHCmdWithSudo(sshConfig, host, timeSyncPrecheckCommand)
+	precheckNtpFunc precheckFunc = func(sshConfig *sshutils.SSH, host string) error {
+		ret, err := sshutils.SSHCmd(sshConfig, host, timeSyncPrecheckCommand)
 		if ret.ExitCode == timeSyncServiceMissingExitCode {
 			return fmt.Errorf("no supported time synchronization service is running (chrony, ntp, or systemd-timesyncd)")
 		}
@@ -397,21 +498,53 @@ var (
 	}
 )
 
+type servicePort struct {
+	port int
+	name string
+}
+
+func (d *DeployOptions) requiredPorts(host string) ([]servicePort, error) {
+	var ports []servicePort
+	c := d.deployConfig
+	if slices.Contains(c.ServerIPs, host) {
+		e := c.EtcdConfig
+		ports = []servicePort{
+			{e.ClientPort, "kc-etcd-client"}, {e.PeerPort, "kc-etcd-peer"}, {e.MetricsPort, "kc-etcd-metrics"},
+			{c.ServerPort, serverUnitName}, {c.ConsolePort, consoleUnitName},
+		}
+	}
+	if agent, ok := c.Agents[host]; ok {
+		port, err := agent.LogPort()
+		if err != nil {
+			return nil, err
+		}
+		ports = append(ports, servicePort{port, "kc-agent-log"})
+	}
+	return ports, nil
+}
+
+func checkListeners(output string, ports []servicePort) error {
+	listening := utils.ParseListeners(output)
+	var conflicts []error
+	for _, p := range ports {
+		if listening[p.port] {
+			conflicts = append(conflicts, fmt.Errorf("port %d is already in use, required by %s", p.port, p.name))
+		}
+	}
+	return errors.Join(conflicts...)
+}
+
+func checkPorts(sshConfig *sshutils.SSH, host string, ports []servicePort) error {
+	output, err := utils.Listeners(context.Background(), sshConfig, host)
+	if err != nil {
+		return err
+	}
+	return checkListeners(output, ports)
+}
+
 func PrecheckPortFunc(port int, serviceName string) precheckFunc {
 	return func(sshConfig *sshutils.SSH, host string) error {
-		ret, err := sshutils.SSHCmdWithSudo(sshConfig, host, "ss -tlnp")
-		if err != nil {
-			ret, err = sshutils.SSHCmdWithSudo(sshConfig, host, "netstat -tlnp")
-			if err != nil {
-				return fmt.Errorf("check port %d failed: %w", port, err)
-			}
-		}
-		output := ret.StdoutToString("")
-		if strings.Contains(output, fmt.Sprintf(":%d ", port)) ||
-			strings.Contains(output, fmt.Sprintf(":%d\t", port)) {
-			return fmt.Errorf("port %d is already in use, required by %s", port, serviceName)
-		}
-		return nil
+		return checkPorts(sshConfig, host, []servicePort{{port, serviceName}})
 	}
 }
 
@@ -473,10 +606,9 @@ type deployPrecheckError struct {
 
 func (e *deployPrecheckError) Error() string {
 	message := "deploy precheck failed:\n  " + strings.ReplaceAll(e.cause.Error(), "\n", "\n  ")
-	if failure, ok := e.cause.(*precheckFailure); ok {
-		if _, ok := failure.cause.(*existingServiceError); ok {
-			return message + "\nclean old environment before deploying"
-		}
+	var existing *existingServiceError
+	if errors.As(e.cause, &existing) {
+		return message + "\nclean old environment before deploying"
 	}
 	return message
 }
@@ -497,19 +629,7 @@ func parseSystemdUnitState(output string) (systemdUnitState, error) {
 
 func (d *DeployOptions) precheckService(name string, nodes []string, fn precheckFunc) error {
 	logger.Infof("============>%s PRECHECK ...", name)
-	errs := make([]error, len(nodes))
-	wg := sync.WaitGroup{}
-	for i, node := range nodes {
-		wg.Add(1)
-		go func(idx int, host string) {
-			defer wg.Done()
-			if err := fn(d.deployConfig.SSHConfig, host); err != nil {
-				errs[idx] = err
-			}
-		}(i, node)
-	}
-	wg.Wait()
-
+	errs := nodeErrors(nodes, func(host string) error { return fn(d.deployConfig.SSHConfig, host) })
 	hasError := false
 	for _, err := range errs {
 		if err != nil {
@@ -570,132 +690,48 @@ func (d *DeployOptions) nodeReference(nodes []string, index int) string {
 }
 
 func (d *DeployOptions) precheckTimeLag() error {
-	logger.Infof("============>TIME-LAG PRECHECK ...")
-	type timeLagEntry struct {
-		lag float64
-		err error
-	}
-	entries := make([]timeLagEntry, len(d.allNodes))
-	wg := sync.WaitGroup{}
-	now := time.Now()
-	logger.Infof("BaseLine Time: %s", now.Format(time.RFC3339))
-	for i, node := range d.allNodes {
-		wg.Add(1)
-		go func(idx int, host string) {
-			defer wg.Done()
-			ret, err := sshutils.SSHCmd(d.deployConfig.SSHConfig, host, "date +%s")
-			if err != nil {
-				logger.Errorf("get timestamp from %s failed: %s", host, err.Error())
-				entries[idx] = timeLagEntry{err: fmt.Errorf("get timestamp: %w", err)}
-				return
-			}
-			output := ret.StdoutToString("")
-			ts, err := strconv.ParseInt(output, 10, 64)
-			if err != nil {
-				logger.Errorf("parse timestamp from %s failed: %s", host, err.Error())
-				entries[idx] = timeLagEntry{err: fmt.Errorf("parse timestamp %q: %w", output, err)}
-				return
-			}
-			t := time.Unix(ts, 0)
-			diff := t.Sub(now).Seconds()
-			logger.Infof("[%s] %v seconds", host, diff)
-			if math.Abs(diff) > float64(5) {
-				entries[idx] = timeLagEntry{lag: diff}
-			}
-		}(i, node)
-	}
-	wg.Wait()
-
-	var failures []string
-	for i, entry := range entries {
-		if entry.err == nil && entry.lag == 0 {
-			continue
+	return d.precheckService("TIME-LAG", d.allNodes, func(ss *sshutils.SSH, host string) error {
+		start := time.Now()
+		ret, err := sshutils.SSHCmd(ss, host, "date +%s")
+		if err != nil {
+			return fmt.Errorf("get timestamp: %w", err)
 		}
-		role := d.nodeRole(d.allNodes[i])
-		ref := fmt.Sprintf("[%s@%s]", role, d.allNodes[i])
-		if role == "" {
-			ref = fmt.Sprintf("[%s]", d.allNodes[i])
+		midpoint := start.Add(time.Since(start) / 2)
+		ts, err := strconv.ParseInt(strings.TrimSpace(ret.Stdout), 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse timestamp: %w", err)
 		}
-		if entry.err != nil {
-			failures = append(failures, fmt.Sprintf("%s %v", ref, entry.err))
-			continue
+		diff := time.Unix(ts, 0).Sub(midpoint).Seconds()
+		const maxClockSkewSeconds = 5
+		if math.Abs(diff) > maxClockSkewSeconds {
+			return fmt.Errorf("time lag %.1fs exceeds 5s", diff)
 		}
-		failures = append(failures, fmt.Sprintf("%s time lag %.1fs exceeds 5s", ref, entry.lag))
-	}
-	if len(failures) == 0 {
-		logger.Infof("all nodes time lag less then 5 seconds")
-		logger.Infof("============>TIME-LAG PRECHECK OK!")
 		return nil
-	}
-	logger.Warnf("time lag exceeds 5s threshold:")
-	for _, failure := range failures {
-		logger.Warnf("  - %s", failure)
-	}
-	logger.Errorf("===========>TIME-LAG PRECHECK FAILED!")
-	return fmt.Errorf("TIME-LAG precheck failed: %s", strings.Join(failures, "; "))
+	})
 }
 
 func (d *DeployOptions) precheckPorts() error {
-	toolCheck := func(sshConfig *sshutils.SSH, host string) error {
-		_, err := sshutils.SSHCmdWithSudo(sshConfig, host, "which ss")
+	return d.precheckService("PORT", d.allNodes, func(ss *sshutils.SSH, host string) error {
+		ports, err := d.requiredPorts(host)
 		if err != nil {
-			_, err = sshutils.SSHCmdWithSudo(sshConfig, host, "which netstat")
-			if err != nil {
-				return fmt.Errorf("port precheck requires ss or netstat: %w", err)
-			}
-		}
-		return nil
-	}
-	if err := d.precheckService("PORT-TOOL", d.allNodes, toolCheck); err != nil {
-		return err
-	}
-
-	serverPorts := []struct {
-		port int
-		name string
-	}{
-		{d.deployConfig.EtcdConfig.ClientPort, "kc-etcd-client"},
-		{d.deployConfig.EtcdConfig.PeerPort, "kc-etcd-peer"},
-		{d.deployConfig.EtcdConfig.MetricsPort, "kc-etcd-metrics"},
-		{d.deployConfig.ServerPort, "kc-server"},
-		{d.deployConfig.ConsolePort, "kc-console"},
-	}
-	for _, p := range serverPorts {
-		if err := d.precheckService(
-			fmt.Sprintf("PORT-%d(%s)", p.port, p.name),
-			d.deployConfig.ServerIPs,
-			PrecheckPortFunc(p.port, p.name),
-		); err != nil {
 			return err
 		}
-	}
-	// Only configured Agent nodes run kc-agent. A server-only node can use this
-	// port for an unrelated service.
-	return d.precheckService(
-		"PORT(kc-agent-log)",
-		d.deployConfig.Agents.ListIP(),
-		func(sshConfig *sshutils.SSH, host string) error {
-			logPort, err := d.deployConfig.Agents[host].LogPort()
-			if err != nil {
-				return err
-			}
-			return PrecheckPortFunc(logPort, "kc-agent-log")(sshConfig, host)
-		},
-	)
+		return checkPorts(ss, host, ports)
+	})
 }
 
 func (d *DeployOptions) preCheck() error {
 	if err := d.precheckPackageRegistry(); err != nil {
 		return err
 	}
-	if err := d.precheckService("kc-etcd", d.deployConfig.ServerIPs, precheckKcEtcdFunc); err != nil {
-		return err
-	}
-	if err := d.precheckService("kc-server", d.deployConfig.ServerIPs, precheckKcServerFunc); err != nil {
-		return err
-	}
-	if err := d.precheckService("kc-agent", d.allNodes, precheckKcAgentFunc); err != nil {
-		return err
+	for _, unit := range []string{etcdUnitName, consoleUnitName, serverUnitName, agentUnitName} {
+		nodes := d.deployConfig.ServerIPs
+		if unit == agentUnitName {
+			nodes = d.allNodes
+		}
+		if err := d.precheckService(unit, nodes, generateCommonPreCheckFunc(unit)); err != nil {
+			return err
+		}
 	}
 	if err := d.precheckService("DISK", d.allNodes, func(sshConfig *sshutils.SSH, host string) error {
 		ret, err := sshutils.SSHCmdWithSudo(sshConfig, host, preflight.DiskCommand("/usr/local", "/var/lib", d.deployConfig.TempDir))
@@ -727,6 +763,21 @@ func (d *DeployOptions) preCheck() error {
 	return nil
 }
 
+func deploymentStage(name, unit string, run func() error) error {
+	start := time.Now()
+	logger.Infof("Starting %s", name)
+	err := run()
+	elapsed := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		if unit != "" {
+			return fmt.Errorf("%s failed after %s (check journalctl -u %s -b -n 100 --no-pager on the affected host): %w", name, elapsed, unit, err)
+		}
+		return fmt.Errorf("%s failed after %s: %w", name, elapsed, err)
+	}
+	logger.Infof("Completed %s in %s", name, elapsed)
+	return nil
+}
+
 func (d *DeployOptions) RunDeploy() error {
 	release, err := releasemanifest.BootstrapManifest(context.Background(), k8sversion.Get().GitVersion, d.deployConfig.PackageRegistry, d.lockPath)
 	if err != nil {
@@ -740,51 +791,34 @@ func (d *DeployOptions) deployRelease(release *releasemanifest.Manifest) error {
 	if err := writeLocalDeployConfig(d.deployConfig); err != nil {
 		return fmt.Errorf("save deployment recovery config: %w", err)
 	}
-	if !release.Locked() {
-		if err := d.generateAndSendCerts(); err != nil {
+	d.workDir = filepath.Join(d.deployConfig.TempDir, "kc-deploy-"+uuid.New().String())
+	defer d.removeTempFile()
+	var agentsStartedAt time.Time
+	for _, step := range []struct {
+		name, unit string
+		run        func() error
+	}{
+		{"install OCI packages", "", d.sendPackage},
+		{"stage release lock", "", func() error {
+			if !release.Locked() {
+				return nil
+			}
+			return release.StageLock(func(local, remote string) error {
+				return copyPackageRegistryConfig(d.deployConfig.SSHConfig, d.deployConfig.ServerIPs, local, remote, d.deployConfig.TempDir)
+			})
+		}},
+		{"issue and distribute certificates", "", d.generateAndSendCerts},
+		{"configure package registry", "", d.sendPackageRegistryConfig},
+		{"start kc-etcd", etcdUnitName, d.deployEtcd},
+		{"wait for etcd quorum and members", etcdUnitName, d.waitEtcdReady},
+		{"start kc-server", serverUnitName, d.deployKcServer},
+		{"start kc-agent", agentUnitName, func() error { agentsStartedAt = time.Now(); return d.deployKcAgent() }},
+		{"start kc-console", consoleUnitName, d.deployKcConsole},
+		{"upload configuration", serverUnitName, func() error { return d.uploadConfig(agentsStartedAt) }},
+	} {
+		if err := deploymentStage(step.name, step.unit, step.run); err != nil {
 			return err
 		}
-	}
-	logger.Infof("------ Send packages ------")
-	if err := d.sendPackage(); err != nil {
-		return err
-	}
-	if release.Locked() {
-		if err := release.StageLock(func(local, remote string) error {
-			return copyPackageRegistryConfig(d.deployConfig.SSHConfig, d.deployConfig.ServerIPs, local, remote, d.deployConfig.TempDir)
-		}); err != nil {
-			return err
-		}
-		if err := d.generateAndSendCerts(); err != nil {
-			return err
-		}
-	}
-	if err := d.sendPackageRegistryConfig(); err != nil {
-		return err
-	}
-	logger.Infof("------ Install kc-etcd ------")
-	d.deployEtcd()
-	if err := d.waitEtcdReady(); err != nil {
-		return err
-	}
-	logger.Infof("------ Install kc-server ------")
-	d.deployKcServer()
-	logger.Infof("------ Install kc-agent ------")
-	agentsStartedAt := time.Now()
-	d.deployKcAgent()
-	logger.Infof("------ Install kc-console ------")
-	d.deployKcConsole()
-	logger.Infof("------ Delete intermediate files ------")
-	d.removeTempFile()
-	logger.Infof("------ Upload configs ------")
-	if err := d.waitEtcdReady(); err != nil {
-		return err
-	}
-	client := d.uploadConfig()
-	ctx, cancel := context.WithTimeout(context.Background(), d.deployConfig.KCServerHealthCheckTimeout)
-	defer cancel()
-	if err := d.waitAgentsReady(ctx, client, agentsStartedAt, d.agentServiceRunning); err != nil {
-		return err
 	}
 	if err := writeLocalDeployConfig(d.deployConfig); err != nil {
 		return fmt.Errorf("sync local deploy config: %w", err)
@@ -803,7 +837,7 @@ func (d *DeployOptions) sendPackage() error {
 		Hosts:          d.allNodes,
 		NeedAgent:      true,
 		RegistryConfig: d.packageRegistryConfig,
-		RemoteTempDir:  d.deployConfig.TempDir,
+		RemoteTempDir:  d.workDir,
 	})
 }
 
@@ -965,21 +999,14 @@ func (d *DeployOptions) generateAndSendCerts() error {
 	if err := d.sendCertAndKey(cas, options.DefaultCaPath); err != nil {
 		return err
 	}
-	//if err := d.sendClientCertAndKey(cas, true); err != nil {
-	//	return err
-	//}
-	//if err := d.sendClientCertAndKey(kcctlCert, false); err != nil {
-	//	return err
-	//}
-
 	if err := d.sendCertAndKey(etcdCert, options.DefaultEtcdPKIPath); err != nil {
 		return err
 	}
-	for agentIP := range agentCerts {
-		cert := agentCerts[agentIP]
-		if err := d.sendAgentIdentity(agentIP, &cert, &cas[0]); err != nil {
-			return err
-		}
+	if err := runOnNodes("install agent identity", d.deployConfig.Agents.ListIP(), func(host string) error {
+		cert := agentCerts[host]
+		return d.sendAgentIdentity(host, &cert, &cas[0])
+	}); err != nil {
+		return err
 	}
 
 	if d.deployConfig.TLS {
@@ -995,19 +1022,22 @@ func (d *DeployOptions) generateAndSendCerts() error {
 	return nil
 }
 
-func (d *DeployOptions) deployEtcd() {
-	for _, host := range d.deployConfig.ServerIPs {
-		data := d.getEtcdTemplateContent(host)
-		cmd := sshutils.WrapEcho(data, "/usr/lib/systemd/system/kc-etcd.service") +
-			" && systemctl daemon-reload && systemctl enable kc-etcd --now"
-		ret, err := sshutils.SSHCmdWithSudo(d.deployConfig.SSHConfig, host, cmd)
-		if err != nil {
-			logger.Fatalf("[%s]deploy etcd failed due to %s", host, err.Error())
+func (d *DeployOptions) deployEtcd() error {
+	hosts := d.deployConfig.ServerIPs
+	if err := runOnNodes("prepare kc-etcd", hosts, func(host string) error {
+		data := d.etcdConfigs[host]
+		if data == "" {
+			return fmt.Errorf("missing etcd configuration")
 		}
-		if err = ret.Error(); err != nil {
-			logger.Fatalf("[%s]deploy etcd failed due to %s", host, err.Error())
+		if err := sshutils.InstallConfig(d.deployConfig.SSHConfig, host, "/etc/kubeclipper-server/etcd.yaml", data); err != nil {
+			return err
 		}
+		return utils.PrepareService(d.deployConfig.SSHConfig, host, etcdUnitName, config.EtcdServiceTmpl, false)
+	}); err != nil {
+		return err
 	}
+	// Type=notify waits for quorum. Queue all members before polling their endpoints.
+	return runOnNodes("start kc-etcd", hosts, func(host string) error { return d.run(host, "systemctl --no-block start kc-etcd") })
 }
 
 type etcdHealthClient interface {
@@ -1030,7 +1060,7 @@ func (d *DeployOptions) waitEtcdReady() error {
 	}
 	defer closeEtcdHealthClients(clients)
 
-	ctx, cancel := context.WithTimeout(context.Background(), d.deployConfig.KCServerHealthCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), d.deployConfig.EtcdHealthCheckTimeout)
 	defer cancel()
 	if err := retryFunc(ctx, 3*time.Second, "waitEtcdReady", "cluster", func(string) error {
 		return checkEtcdEndpoints(ctx, clients, endpoints)
@@ -1131,151 +1161,111 @@ func checkEtcdEndpoints(ctx context.Context, clients []etcdHealthClient, endpoin
 	return nil
 }
 
-func (d *DeployOptions) getEtcdTemplateContent(ip string) string {
-	tmpl, err := template.New("text").Parse(config.EtcdServiceTmpl)
-	if err != nil {
-		logger.Fatalf("template parse failed: %s", err.Error())
+func (d *DeployOptions) etcdConfig(ip string, isFloatIP bool) (string, error) {
+	e := d.deployConfig.EtcdConfig
+	if d.servers[ip] == "" {
+		return "", fmt.Errorf("missing etcd member name for %s", ip)
 	}
-	isFloatIP, _ := sshutils.IsFloatIP(d.deployConfig.SSHConfig, ip)
-	var initialCluster []string
-	for k, v := range d.servers {
-		initialCluster = append(initialCluster, fmt.Sprintf("%s=https://%s:%d", v, k, d.deployConfig.EtcdConfig.PeerPort))
+	endpoint := func(host string, port int) string { return net.JoinHostPort(host, strconv.Itoa(port)) }
+	members := make([]string, 0, len(d.servers))
+	names := sets.NewString()
+	for host, name := range d.servers {
+		if name == "" || names.Has(name) || strings.ContainsAny(name, ",=") {
+			return "", fmt.Errorf("invalid or duplicate etcd member name %q", name)
+		}
+		names.Insert(name)
+		members = append(members, name+"=https://"+endpoint(host, e.PeerPort))
 	}
-	var data = make(map[string]interface{})
-	data["NodeName"] = d.servers[ip]
-	data["AdvertiseAddress"] = fmt.Sprintf("%s:%d", ip, d.deployConfig.EtcdConfig.ClientPort)
-	data["ServerCertPath"] = filepath.Join(
-		options.DefaultKcServerConfigPath,
-		options.DefaultEtcdPKIPath,
-		fmt.Sprintf("%s.crt", options.EtcdServer),
-	)
-	data["DataDIR"] = d.deployConfig.EtcdConfig.DataDir
-	data["PeerAddress"] = fmt.Sprintf("%s:%d", ip, d.deployConfig.EtcdConfig.PeerPort)
-	data["InitialCluster"] = strings.Join(initialCluster, ",")
-	data["ClusterToken"] = "kc-etcd-cluster"
-	data["ServerCertKeyPath"] = filepath.Join(
-		options.DefaultKcServerConfigPath,
-		options.DefaultEtcdPKIPath,
-		fmt.Sprintf("%s.key", options.EtcdServer),
-	)
+	slices.Sort(members)
+	client := "https://" + endpoint(ip, e.ClientPort)
+	if ip != loopbackAddress {
+		client = "https://" + endpoint(loopbackAddress, e.ClientPort) + "," + client
+	}
+	peer := "https://" + endpoint(ip, e.PeerPort)
 	if isFloatIP {
-		// if user specify a float ip,we replace to listen 0.0.0.0
-		data["PeerURLs"] = fmt.Sprintf("https://0.0.0.0:%d", d.deployConfig.EtcdConfig.PeerPort)
-		data["ClientURLs"] = fmt.Sprintf("https://0.0.0.0:%d", d.deployConfig.EtcdConfig.ClientPort)
-	} else {
-		data["ClientURLs"] = fmt.Sprintf("https://127.0.0.1:%d,https://%s:%d", d.deployConfig.EtcdConfig.ClientPort, ip, d.deployConfig.EtcdConfig.ClientPort)
-		data["PeerURLs"] = fmt.Sprintf("https://%s:%d", ip, d.deployConfig.EtcdConfig.PeerPort)
+		client = "https://" + endpoint("0.0.0.0", e.ClientPort)
+		peer = "https://" + endpoint("0.0.0.0", e.PeerPort)
 	}
-	data["MetricsURLs"] = fmt.Sprintf("http://127.0.0.1:%d", d.deployConfig.EtcdConfig.MetricsPort)
-	data["PeerCertPath"] = filepath.Join(
-		options.DefaultKcServerConfigPath,
-		options.DefaultEtcdPKIPath,
-		fmt.Sprintf("%s.crt", options.EtcdPeer),
-	)
-	data["PeerCertKeyPath"] = filepath.Join(
-		options.DefaultKcServerConfigPath,
-		options.DefaultEtcdPKIPath,
-		fmt.Sprintf("%s.key", options.EtcdPeer),
-	)
-	data["CaPath"] = filepath.Join(options.DefaultKcServerConfigPath, options.DefaultCaPath, fmt.Sprintf("%s.crt", options.Ca))
+	certDir := filepath.Join(options.DefaultKcServerConfigPath, options.DefaultEtcdPKIPath)
+	data := map[string]string{
+		"NodeName": d.servers[ip], "InitialCluster": strings.Join(members, ","), "DataDIR": e.DataDir,
+		"AdvertiseAddress": endpoint(ip, e.ClientPort), "PeerAddress": endpoint(ip, e.PeerPort),
+		"ClientURLs": client, "PeerURLs": peer, "MetricsURLs": "http://" + endpoint(loopbackAddress, e.MetricsPort),
+		"ServerCertPath":    filepath.Join(certDir, options.EtcdServer+".crt"),
+		"ServerCertKeyPath": filepath.Join(certDir, options.EtcdServer+".key"),
+		"PeerCertPath":      filepath.Join(certDir, options.EtcdPeer+".crt"),
+		"PeerCertKeyPath":   filepath.Join(certDir, options.EtcdPeer+".key"),
+		"CaPath":            filepath.Join(options.DefaultKcServerConfigPath, options.DefaultCaPath, options.Ca+".crt"),
+	}
+	tmpl, err := template.New("etcd").Option("missingkey=error").Parse(config.EtcdConfigTmpl)
+	if err != nil {
+		return "", err
+	}
 	var buffer bytes.Buffer
 	if err := tmpl.Execute(&buffer, data); err != nil {
-		logger.Fatalf("template execute failed: %s", err.Error())
+		return "", err
 	}
-	return buffer.String()
+	return buffer.String(), nil
 }
 
-func (d *DeployOptions) getKcConsoleTemplateContent() string {
+func (d *DeployOptions) getKcConsoleTemplateContent() (string, error) {
 	tmpl, err := template.New("text").Parse(config.KcCaddyTmpl)
 	if err != nil {
-		logger.Fatalf("template parse failed: %s", err.Error())
+		return "", err
 	}
-	var serverUpstream string
+	var upstreams []string
 	scheme := "http"
 	if d.deployConfig.TLS {
 		scheme = "https"
 	}
 	for k := range d.servers {
-		serverUpstream = serverUpstream + fmt.Sprintf(" %s://%s:%d",
-			scheme, k, d.deployConfig.ServerPort)
+		upstreams = append(upstreams, scheme+"://"+net.JoinHostPort(k, strconv.Itoa(d.deployConfig.ServerPort)))
 	}
 	var data = make(map[string]interface{})
 	data["TLS"] = d.deployConfig.TLS
 	data["TLSServerName"] = options.KCServerAltName
 	data["CACert"] = filepath.Join(options.DefaultKcConsoleConfigPath, options.DefaultCaPath, "ca.crt")
 	data["ConsolePort"] = d.deployConfig.ConsolePort
-	data["ServerUpstream"] = serverUpstream
+	slices.Sort(upstreams)
+	data["ServerUpstream"] = strings.Join(upstreams, " ")
 	var buffer bytes.Buffer
 	if err := tmpl.Execute(&buffer, data); err != nil {
-		logger.Fatalf("template execute failed: %s", err.Error())
+		return "", err
 	}
-	return buffer.String()
+	return buffer.String(), nil
 }
 
-func (d *DeployOptions) deployKcServer() {
-	cmdList := []string{
-		"mkdir -pv /etc/kubeclipper-server",
-		sshutils.WrapEcho(config.KcServerService, "/usr/lib/systemd/system/kc-server.service"),
-	}
-	for _, cmd := range cmdList {
-		err := sshutils.CmdBatchWithSudo(d.deployConfig.SSHConfig, d.deployConfig.ServerIPs, cmd, sshutils.DefaultWalk)
+func (d *DeployOptions) deployKcServer() error {
+	return runOnNodes(serverUnitName, d.deployConfig.ServerIPs, func(host string) error {
+		data, err := d.deployConfig.GetKcServerConfigTemplateContent(host)
 		if err != nil {
-			logger.Fatalf("deploy kc server failed due to %s", err.Error())
+			return err
 		}
-	}
-
-	for _, host := range d.deployConfig.ServerIPs {
-		const configPath = "/etc/kubeclipper-server/kubeclipper-server.yaml"
-		if err := d.copyKcServerConfig(host, configPath); err != nil {
-			logger.Fatalf("[%s]write kc server config: %s", host, err.Error())
+		if err := sshutils.InstallConfig(d.deployConfig.SSHConfig, host, "/etc/kubeclipper-server/kubeclipper-server.yaml", data); err != nil {
+			return err
 		}
-		cmd := "chown root:root " + configPath + " && chmod 600 " + configPath +
-			" && systemctl daemon-reload && systemctl enable kc-server --now"
-		ret, err := sshutils.SSHCmdWithSudo(d.deployConfig.SSHConfig, host, cmd)
-		if err != nil {
-			logger.Fatalf("[%s]deploy kc server failed due to %s", host, err.Error())
+		if err := utils.PrepareService(d.deployConfig.SSHConfig, host, serverUnitName, config.KcServerService, true); err != nil {
+			return err
 		}
-		if err = ret.Error(); err != nil {
-			logger.Fatalf("[%s]deploy kc server failed due to %s", host, err.Error())
-		}
-
-		// wait kc-server start
 		ctx, cancel := context.WithTimeout(context.Background(), d.deployConfig.KCServerHealthCheckTimeout)
 		defer cancel()
-		err = retryFunc(ctx, 3*time.Second, "waitServiceRunning", host, d.waitServerRunning)
-		if err != nil {
-			logger.Fatalf("kc server status is not ready: %s", err.Error())
-		}
-	}
-}
-
-func (d *DeployOptions) copyKcServerConfig(host, remotePath string) error {
-	data, err := d.deployConfig.GetKcServerConfigTemplateContent(host)
-	if err != nil {
-		return err
-	}
-	dir, err := os.MkdirTemp("", "kc-server-config-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	localPath := filepath.Join(dir, filepath.Base(remotePath))
-	if err := os.WriteFile(localPath, []byte(data), 0600); err != nil {
-		return err
-	}
-	matches, err := d.deployConfig.SSHConfig.CopyForMD5V2WithTempDir(host, localPath, remotePath, "", d.deployConfig.TempDir)
-	if err != nil {
-		return err
-	}
-	if !matches {
-		return fmt.Errorf("copied config does not match the generated file")
-	}
-	return nil
+		return retryFunc(ctx, 3*time.Second, "kc-server health", host, d.waitServerRunning)
+	})
 }
 
 func (d *DeployOptions) waitServerRunning(host string) error {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	if d.deployConfig.TLS {
+		ca, err := os.ReadFile(filepath.Join(options.HomeDIR, options.DefaultPath, options.DefaultCaPath, options.Ca+".crt"))
+		if err != nil {
+			return err
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(ca) {
+			return fmt.Errorf("invalid KC server CA certificate")
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: options.KCServerAltName, MinVersion: tls.VersionTLS12}
 	}
 	client := &http.Client{Transport: tr, Timeout: serviceHealthCheckTimeout}
 
@@ -1288,15 +1278,16 @@ func (d *DeployOptions) waitServerRunning(host string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	const maxHealthBody = 1024
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHealthBody))
 	if err != nil {
 		return err
 	}
-	if string(body) == "ok" {
+	if resp.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == "ok" {
 		return nil
 	}
 
-	return fmt.Errorf("%s kc server status is unhealth", host)
+	return fmt.Errorf("kc-server %s /healthz returned HTTP %d without a valid health response", host, resp.StatusCode)
 }
 
 func retryFunc(ctx context.Context, intervalTime time.Duration, funcName, host string, fn func(host string) error) error {
@@ -1313,51 +1304,66 @@ func retryFunc(ctx context.Context, intervalTime time.Duration, funcName, host s
 		select {
 		case <-ctx.Done():
 			logger.Warnf("retry function '%s' timeout...", funcName)
-			return ctx.Err()
+			return fmt.Errorf("%s on %s: %w (last error: %w)", funcName, host, ctx.Err(), err)
 		case <-ticker.C:
 		}
 	}
 }
 
-func (d *DeployOptions) deployKcConsole() {
-	data := d.getKcConsoleTemplateContent()
-
-	cmdList := []string{
-		fmt.Sprintf("mkdir -pv /etc/kc-console && cp -rf %s/kc/kc-console /etc/kc-console/dist", d.deployConfig.TempDir),
-		sshutils.WrapEcho(config.KcConsoleServiceTmpl, "/usr/lib/systemd/system/kc-console.service"),
-		sshutils.WrapEcho(data, "/etc/kc-console/Caddyfile") + " && systemctl daemon-reload && systemctl enable kc-console --now",
+func (d *DeployOptions) deployKcConsole() error {
+	data, err := d.getKcConsoleTemplateContent()
+	if err != nil {
+		return err
 	}
-	for _, cmd := range cmdList {
-		err := sshutils.CmdBatchWithSudo(d.deployConfig.SSHConfig, d.deployConfig.ServerIPs, cmd, sshutils.DefaultWalk)
-		if err != nil {
-			logger.Fatalf("deploy kc console failed due to %s", err.Error())
+	return runOnNodes(consoleUnitName, d.deployConfig.ServerIPs, func(host string) error {
+		if err := sshutils.InstallConfig(d.deployConfig.SSHConfig, host, "/etc/kc-console/Caddyfile", data+"\n"); err != nil {
+			return err
 		}
-	}
+		if err := d.run(host, "mkdir -p /etc/kc-console/dist", "cp -rf "+d.workDir+"/kc/kc-console/. /etc/kc-console/dist/"); err != nil {
+			return err
+		}
+		if err := utils.PrepareService(d.deployConfig.SSHConfig, host, consoleUnitName, config.KcConsoleServiceTmpl, true); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), d.deployConfig.KCServerHealthCheckTimeout)
+		defer cancel()
+		return retryFunc(ctx, time.Second, "console HTTP", host, func(host string) error {
+			probe, stop := context.WithTimeout(ctx, serviceHealthCheckTimeout)
+			defer stop()
+			return utils.ConsoleReady(probe, d.deployConfig.SSHConfig, host, d.deployConfig.ConsolePort)
+		})
+	})
 }
 
-func (d *DeployOptions) deployKcAgent() {
-	for agent := range d.deployConfig.Agents {
-		metadata := d.deployConfig.Agents[agent]
-		agentConfig, err := d.deployConfig.GetKcAgentConfigTemplateContent(metadata)
+func (d *DeployOptions) deployKcAgent() error {
+	return runOnNodes(agentUnitName, d.deployConfig.Agents.ListIP(), func(host string) error {
+		data, err := d.deployConfig.GetKcAgentConfigTemplateContent(d.deployConfig.Agents[host])
 		if err != nil {
-			logger.Fatal(err)
+			return err
 		}
-		cmdList := []string{
-			sshutils.WrapEcho(config.KcAgentService, "/usr/lib/systemd/system/kc-agent.service"),
-			"mkdir -pv /etc/kubeclipper-agent",
-			sshutils.WrapEcho(agentConfig, "/etc/kubeclipper-agent/kubeclipper-agent.yaml"),
-			"systemctl daemon-reload && systemctl enable kc-agent --now",
+		if installErr := sshutils.InstallConfig(d.deployConfig.SSHConfig, host,
+			"/etc/kubeclipper-agent/kubeclipper-agent.yaml", data); installErr != nil {
+			return installErr
 		}
-		for _, cmd := range cmdList {
-			ret, err := sshutils.SSHCmdWithSudo(d.deployConfig.SSHConfig, agent, cmd)
-			if err != nil {
-				logger.Fatalf("[%s]deploy kc agent failed due to %s", agent, err.Error())
-			}
-			if err = ret.Error(); err != nil {
-				logger.Fatalf("[%s]deploy kc agent failed due to %s", agent, err.Error())
-			}
+		if serviceErr := utils.PrepareService(d.deployConfig.SSHConfig, host, agentUnitName, config.KcAgentService, true); serviceErr != nil {
+			return serviceErr
 		}
+		port, err := d.deployConfig.Agents[host].LogPort()
+		if err != nil {
+			return err
+		}
+		return utils.WaitAgent(d.deployConfig.SSHConfig, host, port, d.deployConfig.KCServerHealthCheckTimeout)
+	})
+}
+
+func (d *DeployOptions) installFile(hosts []string, source, dest string) error {
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return err
 	}
+	return runOnNodes("install "+dest, hosts, func(host string) error {
+		return sshutils.InstallConfig(d.deployConfig.SSHConfig, host, dest, string(data))
+	})
 }
 
 // waitAgentsReady requires a heartbeat from this deployment, rather than a
@@ -1439,9 +1445,7 @@ func (d *DeployOptions) sendAgentIdentity(agentIP string, cert, ca *certutils.Co
 		path.Join(ca.Path, ca.BaseName+".crt"),
 	}
 	for _, source := range sources {
-		if err := utils.SendPackageV2WithTempDir(
-			d.deployConfig.SSHConfig, source, []string{agentIP}, destination, nil, nil, d.deployConfig.TempDir,
-		); err != nil {
+		if err := d.installFile([]string{agentIP}, source, filepath.Join(destination, filepath.Base(source))); err != nil {
 			return err
 		}
 	}
@@ -1449,52 +1453,24 @@ func (d *DeployOptions) sendAgentIdentity(agentIP string, cert, ca *certutils.Co
 }
 
 func (d *DeployOptions) removeTempFile() {
-	cmdList := []string{
-		fmt.Sprintf("rm -rf %s/kc", d.deployConfig.TempDir),
+	if d.workDir == "" {
+		return
 	}
-	for _, cmd := range cmdList {
-		err := sshutils.CmdBatchWithSudo(d.deployConfig.SSHConfig, d.allNodes, cmd, sshutils.DefaultWalk)
-		if err != nil {
-			logger.Errorf("remove temp file filed due to %s", err.Error())
-		}
+	if err := runOnNodes("clean staging directory", d.allNodes, func(host string) error {
+		return d.run(host, "rm -rf -- "+d.workDir)
+	}); err != nil {
+		logger.Warnf("%v", err)
 	}
 }
 
 func (d *DeployOptions) sendCertAndKey(contents []certutils.Config, pki string) error {
 	for _, content := range contents {
-		err := utils.SendPackageV2WithTempDir(d.deployConfig.SSHConfig,
-			path.Join(content.Path, content.BaseName+".key"),
-			d.deployConfig.ServerIPs,
-			filepath.Join(options.DefaultKcServerConfigPath, pki), nil, nil, d.deployConfig.TempDir)
-		if err != nil {
-			return err
-		}
-		err = utils.SendPackageV2WithTempDir(d.deployConfig.SSHConfig,
-			path.Join(content.Path, content.BaseName+".crt"),
-			d.deployConfig.ServerIPs,
-			filepath.Join(options.DefaultKcServerConfigPath, pki), nil, nil, d.deployConfig.TempDir)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (d *DeployOptions) sendAgentCertAndKey(contents []certutils.Config, pki string) error {
-	for _, content := range contents {
-		err := utils.SendPackageV2WithTempDir(d.deployConfig.SSHConfig,
-			path.Join(content.Path, content.BaseName+".key"),
-			d.deployConfig.Agents.ListIP(),
-			filepath.Join(options.DefaultKcAgentConfigPath, pki), nil, nil, d.deployConfig.TempDir)
-		if err != nil {
-			return err
-		}
-		err = utils.SendPackageV2WithTempDir(d.deployConfig.SSHConfig,
-			path.Join(content.Path, content.BaseName+".crt"),
-			d.deployConfig.Agents.ListIP(),
-			filepath.Join(options.DefaultKcAgentConfigPath, pki), nil, nil, d.deployConfig.TempDir)
-		if err != nil {
-			return err
+		for _, suffix := range []string{".key", ".crt"} {
+			name := content.BaseName + suffix
+			if err := d.installFile(d.deployConfig.ServerIPs, filepath.Join(content.Path, name),
+				filepath.Join(options.DefaultKcServerConfigPath, pki, name)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1502,18 +1478,16 @@ func (d *DeployOptions) sendAgentCertAndKey(contents []certutils.Config, pki str
 
 func (d *DeployOptions) sendConsoleCert(contents []certutils.Config, pki string) error {
 	for _, content := range contents {
-		err := utils.SendPackageV2WithTempDir(d.deployConfig.SSHConfig,
-			path.Join(content.Path, content.BaseName+".crt"),
-			d.deployConfig.ServerIPs,
-			filepath.Join(options.DefaultKcConsoleConfigPath, pki), nil, nil, d.deployConfig.TempDir)
-		if err != nil {
+		name := content.BaseName + ".crt"
+		if err := d.installFile(d.deployConfig.ServerIPs, filepath.Join(content.Path, name),
+			filepath.Join(options.DefaultKcConsoleConfigPath, pki, name)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *DeployOptions) uploadConfig() *kc.Client {
+func (d *DeployOptions) uploadConfig(agentsStartedAt time.Time) error {
 	scheme := "http"
 	if d.deployConfig.TLS {
 		scheme = "https"
@@ -1554,35 +1528,34 @@ func (d *DeployOptions) uploadConfig() *kc.Client {
 	}
 	c, err := kc.FromConfig(cfg)
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	if err := uploadDefaultRegistry(c, d.packageRegistryConfig); err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	d.deployConfig.DefaultImageRegistry = constatns.DefaultImageRegistryName
-	uploadDeployConfig(c, d.deployConfig)
-	uploadDeliveryPolicy(c)
-	uploadCerts(c)
-	if err = cfg.Dump(); err != nil {
-		logger.Fatal(err)
+	if err := uploadDeployConfig(c, d.deployConfig); err != nil {
+		return err
 	}
-	if err = d.sendDefaultAdminConf(); err != nil {
-		logger.Fatal(err)
+	if err := uploadDeliveryPolicy(c); err != nil {
+		return err
 	}
-	return c
+	if err := uploadCerts(c); err != nil {
+		return err
+	}
+	if err := cfg.Dump(); err != nil {
+		return err
+	}
+	if err := d.sendDefaultAdminConf(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), d.deployConfig.KCServerHealthCheckTimeout)
+	defer cancel()
+	return d.waitAgentsReady(ctx, c, agentsStartedAt, d.agentServiceRunning)
 }
 
 func (d *DeployOptions) sendDefaultAdminConf() error {
-	afterHook := fmt.Sprintf(
-		"mv %s %s/admin.conf",
-		path.Join(options.DefaultKcServerConfigPath, options.DefaultConfig),
-		options.DefaultKcServerConfigPath,
-	)
-	err := utils.SendPackageWithTempDir(d.deployConfig.SSHConfig,
-		options.DefaultConfigPath,
-		d.deployConfig.ServerIPs,
-		options.DefaultKcServerConfigPath, nil, &afterHook, d.deployConfig.TempDir)
-	return err
+	return d.installFile(d.deployConfig.ServerIPs, options.DefaultConfigPath, filepath.Join(options.DefaultKcServerConfigPath, "admin.conf"))
 }
 
 // configWriteAttempts / configWriteRetryGap keep retrying the very first
@@ -1596,13 +1569,14 @@ const (
 	configWriteRetryGap = 5 * time.Second
 )
 
-func createOrUpdateConfigMap(client *kc.Client, cm *v1.ConfigMap) {
+func createOrUpdateConfigMap(client *kc.Client, cm *v1.ConfigMap) error {
 	err := retryConfigWrite(func() error {
 		return putConfigMap(client, cm)
 	})
 	if err != nil {
-		logger.Fatalf("upload configmap %s failed: %v", cm.Name, err)
+		return fmt.Errorf("upload configmap %s failed: %w", cm.Name, err)
 	}
+	return nil
 }
 
 func putConfigMap(client *kc.Client, cm *v1.ConfigMap) error {
@@ -1647,10 +1621,10 @@ func isTransientConfigWrite(err error) bool {
 	return false
 }
 
-func uploadDeployConfig(client *kc.Client, deployConfig *options.DeployConfig) {
+func uploadDeployConfig(client *kc.Client, deployConfig *options.DeployConfig) error {
 	dcData, err := yaml.Marshal(deployConfig)
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	dc := &v1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
@@ -1664,7 +1638,7 @@ func uploadDeployConfig(client *kc.Client, deployConfig *options.DeployConfig) {
 			constatns.DeployConfigConfigMapKey: string(dcData),
 		},
 	}
-	createOrUpdateConfigMap(client, dc)
+	return createOrUpdateConfigMap(client, dc)
 }
 
 // uploadDefaultRegistry seeds the cluster image Registry resource named
@@ -1736,14 +1710,14 @@ func uploadDefaultRegistry(client *kc.Client, reg *deliveryregistry.Config) erro
 	return nil
 }
 
-func uploadDeliveryPolicy(client *kc.Client) {
+func uploadDeliveryPolicy(client *kc.Client) error {
 	existing, err := client.DescribeConfigMap(context.TODO(), deliveryapis.DeliveryPolicyConfigMapName)
 	if err == nil && len(existing.Items) > 0 {
-		return
+		return nil
 	}
 	policyData, err := json.MarshalIndent(deliveryapis.DefaultSupportPolicy(), "", "  ")
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	policy := &v1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
@@ -1757,18 +1731,18 @@ func uploadDeliveryPolicy(client *kc.Client) {
 			deliveryapis.DeliveryPolicyConfigMapKey: string(policyData),
 		},
 	}
-	createOrUpdateConfigMap(client, policy)
+	return createOrUpdateConfigMap(client, policy)
 }
 
-func uploadCerts(client *kc.Client) {
+func uploadCerts(client *kc.Client) error {
 	caPath := filepath.Join(options.HomeDIR, options.DefaultPath, options.DefaultCaPath)
 	cacrt, err := os.ReadFile(fmt.Sprintf("%s/ca.crt", caPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	cakey, err := os.ReadFile(fmt.Sprintf("%s/ca.key", caPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	cacm := &v1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
@@ -1783,40 +1757,42 @@ func uploadCerts(client *kc.Client) {
 			"ca.key": base64.StdEncoding.EncodeToString(cakey),
 		},
 	}
-	createOrUpdateConfigMap(client, cacm)
+	if updateErr := createOrUpdateConfigMap(client, cacm); updateErr != nil {
+		return updateErr
+	}
 
 	etcdPath := filepath.Join(options.HomeDIR, options.DefaultPath, options.DefaultEtcdPKIPath)
 	etcdcrt, err := os.ReadFile(fmt.Sprintf("%s/etcd.crt", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdkey, err := os.ReadFile(fmt.Sprintf("%s/etcd.key", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdpeercrt, err := os.ReadFile(fmt.Sprintf("%s/etcd-peer.crt", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdpeerkey, err := os.ReadFile(fmt.Sprintf("%s/etcd-peer.key", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdclientcrt, err := os.ReadFile(fmt.Sprintf("%s/kc-server-etcd-client.crt", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdclientkey, err := os.ReadFile(fmt.Sprintf("%s/kc-server-etcd-client.key", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdhealthcheckcrt, err := os.ReadFile(fmt.Sprintf("%s/kube-etcd-healthcheck-client.crt", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdhealthcheckkey, err := os.ReadFile(fmt.Sprintf("%s/kube-etcd-healthcheck-client.key", etcdPath))
 	if err != nil {
-		logger.Fatal(err)
+		return err
 	}
 	etcdcm := &v1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
@@ -1837,7 +1813,7 @@ func uploadCerts(client *kc.Client) {
 			"kube-etcd-healthcheck-client.key": base64.StdEncoding.EncodeToString(etcdhealthcheckkey),
 		},
 	}
-	createOrUpdateConfigMap(client, etcdcm)
+	return createOrUpdateConfigMap(client, etcdcm)
 
 }
 
@@ -1863,7 +1839,7 @@ func certList(pki, caName string, altNames []string, commonNameUsage map[string]
 			"localhost": "localhost",
 		},
 		IPs: map[string]net.IP{
-			"127.0.0.1":               net.IPv4(127, 0, 0, 1),
+			loopbackAddress:           net.ParseIP(loopbackAddress),
 			net.IPv6loopback.String(): net.IPv6loopback,
 		},
 	}
@@ -1909,7 +1885,7 @@ func clientCertList(pki, caName string, altNames, organization []string, commonN
 			"localhost": "localhost",
 		},
 		IPs: map[string]net.IP{
-			"127.0.0.1":               net.IPv4(127, 0, 0, 1),
+			loopbackAddress:           net.ParseIP(loopbackAddress),
 			net.IPv6loopback.String(): net.IPv6loopback,
 		},
 	}

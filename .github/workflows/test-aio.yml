@@ -51,8 +51,8 @@ jobs:
           inventory["registries"] = {"package": registry, "image": registry}
           dependencies = set()
           if os.environ.get("KC_E2E_DEPENDENCY_URL"):
-              dependencies = {("k8s", "v1.36.4"), ("k8s", "v1.37.0"), ("containerd", "2.2.4"),
-                              ("calico", "v3.31.5"), ("k8s-extension", "v1")}
+              dependencies = {("k8s", "v1.37.4"), ("k8s", "v1.38.0"), ("containerd", "2.3.8"),
+                              ("calico", "v3.33.1"), ("k8s-extension", "v2")}
           selected = []
           for artifact in inventory["artifacts"]:
               c = artifact["component"]
@@ -189,7 +189,7 @@ jobs:
             skopeo --override-os linux --override-arch amd64 copy --preserve-digests \
               --dest-tls-verify=false "docker://$source" "docker://$target"
           done < "$RUNNER_TEMP/aio.tsv" | tee dist/oci-evidence/import.log
-          bash test/e2e/oci/registry-contracts.sh ./dist/kcctl 127.0.0.1:5000 v1.36.4 \
+          bash test/e2e/oci/registry-contracts.sh ./dist/kcctl 127.0.0.1:5000 v1.37.4 \
             | tee dist/oci-evidence/registry-contracts.log
 
       - name: Lock local AIO package digests
@@ -254,8 +254,8 @@ jobs:
         if: env.KC_E2E_DEPENDENCY_URL != ''
         env:
           KC_E2E_BACKEND_REVISION: ${{ github.sha }}
-          KC_E2E_KUBERNETES_VERSION: v1.36.4
-          KC_E2E_UPGRADE_VERSION: v1.37.0
+          KC_E2E_KUBERNETES_VERSION: v1.37.4
+          KC_E2E_UPGRADE_VERSION: v1.38.0
           KC_E2E_PROBE_IMAGE: docker.io/library/busybox:1.36.1
           KC_E2E_IMAGE_REGISTRY: kc-package-registry
           KC_E2E_FS_BACKUP: '1'
@@ -282,7 +282,7 @@ jobs:
         env:
           KC_E2E_BACKEND_REVISION: ${{ github.sha }}
           KC_E2E_MASTERS: ${{ env.CYPRESS_ociNodeID }}
-          KC_E2E_KUBERNETES_VERSION: v1.36.4
+          KC_E2E_KUBERNETES_VERSION: v1.37.4
           KC_E2E_PROBE_IMAGE: docker.io/library/busybox:1.36.1
           KC_E2E_IMAGE_REGISTRY: kc-package-registry
           KC_E2E_CONTROL_PLANE_CA_FILE: /etc/kubernetes/pki/ca.crt
@@ -299,8 +299,8 @@ jobs:
           CYPRESS_password: Thinkbig1
           CYPRESS_ociBackendRevision: ${{ github.sha }}
           CYPRESS_ociConsoleRevision: ${{ steps.console.outputs.revision }}
-          CYPRESS_ociKubernetesVersion: v1.36.4
-          CYPRESS_ociUpgradeVersion: v1.37.0
+          CYPRESS_ociKubernetesVersion: v1.37.4
+          CYPRESS_ociUpgradeVersion: v1.38.0
           CYPRESS_ociImageRegistry: kc-package-registry
         run: npm run test:e2e:oci
 

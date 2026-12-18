@@ -19,10 +19,14 @@
 package registry
 
 import (
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
 )
 
@@ -518,5 +522,28 @@ func TestRoundTripEmptyConfig(t *testing.T) {
 	}
 	if len(loaded.Registries) != 0 {
 		t.Fatalf("expected empty registries, got %d", len(loaded.Registries))
+	}
+}
+
+func TestInstallRejectsBusyPortBeforeWritingFiles(t *testing.T) {
+	if _, err := exec.LookPath("ss"); err != nil {
+		if _, err = exec.LookPath("netstat"); err != nil {
+			t.Skip("requires ss or netstat")
+		}
+	}
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	o := NewRegistryOptions(options.IOStreams{})
+	o.Node = "127.0.0.1"
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatal("expected TCP listener")
+	}
+	o.RegistryPort = addr.Port
+	if err = o.Install(); err == nil || !strings.Contains(err.Error(), "is in use") {
+		t.Fatalf("expected port conflict: %v", err)
 	}
 }

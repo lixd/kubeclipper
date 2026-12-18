@@ -21,9 +21,9 @@ package apis
 func DefaultSupportPolicy() *SupportPolicy {
 	policy := NewSupportPolicy("default")
 	policy.Spec.Policies = []KubernetesSupportPolicy{
-		defaultKubernetesSupportPolicy("k8s-v1.37", "v1.37.*", "2.2.4", "v3.31.5"),
-		defaultKubernetesSupportPolicy("k8s-v1.36", "v1.36.*", "2.2.4", "v3.31.5"),
-		defaultKubernetesSupportPolicy("k8s-v1.35", "v1.35.*", "1.7.29", "v3.29.6"),
+		defaultKubernetesSupportPolicy("k8s-v1.38", "v1.38.*", "2.3.8", "v3.33.1"),
+		defaultKubernetesSupportPolicy("k8s-v1.37", "v1.37.*", "2.3.8", "v3.33.1"),
+		defaultKubernetesSupportPolicy("k8s-v1.36", "v1.36.*", "2.3.8", "v3.33.1"),
 	}
 	return policy
 }
@@ -35,7 +35,7 @@ func defaultKubernetesSupportPolicy(name, kubernetesVersion, containerdVersion, 
 		ComponentSlots: []ComponentSlotRule{
 			defaultSupportComponentSlot("cri", "cri", "containerd", containerdVersion),
 			defaultSupportComponentSlot("cni", "cni", "calico", calicoVersion),
-			defaultSupportComponentSlot("k8s-extension", "k8s-extension", "k8s-extension", "v1"),
+			defaultSupportComponentSlot("k8s-extension", "k8s-extension", "k8s-extension", "v2"),
 			defaultSupportComponentSlot("bootstrap-kubeclipper", "bootstrap", "kubeclipper", "v2.0.12"),
 			defaultSupportComponentSlot("bootstrap-etcd", "bootstrap", "etcd", "3.5.21"),
 		},

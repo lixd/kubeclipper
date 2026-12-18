@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/resource-packages/common.sh"
 
 registry_prefix="ghcr.io/kubeclipper/kubeclipper"
-version="2.2.4"
+version="2.3.8"
 arch="amd64"
 runc_version="1.3.3"
 crictl_version="1.35.0"
@@ -21,7 +21,7 @@ Builds and publishes:
 
 Flags:
   --registry-prefix <ref>  Package Registry prefix. Default: ghcr.io/kubeclipper/kubeclipper.
-  --version <version>      containerd version. Default: 2.2.4.
+  --version <version>      containerd version. Default: 2.3.8.
   --arch <amd64|arm64>     Target architecture. Default: amd64.
   --runc-version <version> runc version. Default: 1.3.3.
   --crictl-version <ver>   crictl version. Default: 1.35.0.

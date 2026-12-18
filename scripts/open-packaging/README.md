@@ -207,14 +207,14 @@ You can also call individual builders when debugging one component:
 
 ```bash
 scripts/open-packaging/resource-builders/build-containerd-package.sh \
-  --version 2.2.4 \
+  --version 2.3.8 \
   --runc-version 1.3.3 \
   --crictl-version 1.35.0 \
   --arch amd64 \
   --output /data/kc-resource
 
 scripts/open-packaging/resource-builders/build-calico-package.sh \
-  --version v3.31.5 \
+  --version v3.33.1 \
   --arch amd64 \
   --output /data/kc-resource
 
@@ -231,13 +231,13 @@ everything into one large static-server package:
 
 ```text
 /data/kc-resource/
-  k8s/v1.37.0/amd64/configs.tar.gz
-  k8s/v1.37.0/amd64/images.txt
+  k8s/v1.38.0/amd64/configs.tar.gz
+  k8s/v1.38.0/amd64/images.txt
   kc-runtime/v2.0.0/amd64/images.txt
   nfs/v4.1.0/amd64/images.txt
-  containerd/2.2.4/amd64/configs.tar.gz
-  calico/v3.31.5/amd64/charts.tgz
-  calico/v3.31.5/amd64/images.txt
+  containerd/2.3.8/amd64/configs.tar.gz
+  calico/v3.33.1/amd64/charts.tgz
+  calico/v3.33.1/amd64/images.txt
 ```
 
 Notes:
@@ -251,8 +251,13 @@ Notes:
   builder. Docker is only a cross-architecture fallback. The standard proxy
   variables work for the native build; `KC_APT_MIRROR`, `KC_DOCKER_PROXY`, and
   `KC_DOCKER_NETWORK` apply to the Docker fallback.
-- `build-calico-package.sh` ships image lists for `v3.26.1`, `v3.29.6`, and
-  `v3.31.5`. Use `--images-file` for other versions.
+- `build-calico-package.sh` ships image lists for `v3.26.1`, `v3.29.6`, `v3.31.5`,
+  and `v3.33.1`. For v3.33.1 the builder verifies the two upstream archives
+  and puts the rendered CRDs in the operator chart's `crds/` directory.
+  Run `scripts/open-packaging/verify-supported-versions.sh` on Linux amd64
+  to validate the chart, kubeadm configs and both platforms' runtime lists.
+  Set `KUBEADM_TEST_DIR` to reuse binaries named by version. For local Calico
+  archives pass `--chart-file <operator.tgz> --crds-file <crds.tgz>`.
 - `build-addon-package.sh` covers optional image/chart style addons such as
   `nvidia-dra-driver-gpu` and `nvidia-gpu-operator`. These are not part of the
   default core cluster release manifest.
@@ -365,19 +370,19 @@ The local `resource/` tree is only an internal temporary directory.
 ```bash
 scripts/open-packaging/publish-resource-k8s.sh \
   --registry-prefix 10.0.0.10:5000 \
-  --version v1.37.0
+  --version v1.38.0
 
 scripts/open-packaging/publish-resource-k8s-extension.sh \
   --registry-prefix 10.0.0.10:5000 \
-  --version v1
+  --version v2
 
 scripts/open-packaging/publish-resource-containerd.sh \
   --registry-prefix 10.0.0.10:5000 \
-  --version 2.2.4
+  --version 2.3.8
 
 scripts/open-packaging/publish-resource-calico.sh \
   --registry-prefix 10.0.0.10:5000 \
-  --version v3.31.5
+  --version v3.33.1
 
 scripts/open-packaging/publish-resource-kc-runtime.sh \
   --image-registry-prefix 10.0.0.10:5000 \
@@ -403,7 +408,7 @@ scripts/open-packaging/push-runtime-images.sh \
   --image-registry 10.0.0.10:5000 \
   --component k8s \
   --arch amd64 \
-  --version v1.37.0
+  --version v1.38.0
 
 scripts/open-packaging/push-runtime-images.sh \
   --images-lock /opt/kubeclipper-server/resource/images.lock \
@@ -417,7 +422,7 @@ scripts/open-packaging/push-runtime-images.sh \
   --image-registry 10.0.0.10:5000 \
   --component calico \
   --arch amd64 \
-  --version v3.31.5
+  --version v3.33.1
 ```
 
 The publisher deliberately separates the old static-server payloads:
@@ -464,20 +469,20 @@ Or copy one package image by digest/tag:
 
 ```bash
 skopeo copy --all \
-  docker://ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.0 \
-  docker://harbor.local/kubeclipper/package-v2-k8s:v1.37.0
+  docker://ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.38.0 \
+  docker://harbor.local/kubeclipper/package-v2-k8s:v1.38.0
 ```
 
 For fully offline environments, users can also use native image archives:
 
 ```bash
-docker pull ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.0
-docker save ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.0 \
+docker pull ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.38.0
+docker save ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.38.0 \
   -o kubeclipper-package-images.tar
 docker load -i kubeclipper-package-images.tar
-docker tag ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.37.0 \
-  harbor.local/kubeclipper/package-v2-k8s:v1.37.0
-docker push harbor.local/kubeclipper/package-v2-k8s:v1.37.0
+docker tag ghcr.io/kubeclipper/kubeclipper/package-v2-k8s:v1.38.0 \
+  harbor.local/kubeclipper/package-v2-k8s:v1.38.0
+docker push harbor.local/kubeclipper/package-v2-k8s:v1.38.0
 ```
 
 Charts are included in ordinary package images such as `package-v2-calico`, so

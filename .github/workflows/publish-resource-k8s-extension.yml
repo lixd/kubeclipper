@@ -6,7 +6,7 @@ on:
       version:
         description: K8s extension package version.
         required: true
-        default: v1
+        default: v2
         type: string
       registry_prefix:
         description: GHCR prefix. Defaults to ghcr.io/<repository-owner>/kubeclipper.

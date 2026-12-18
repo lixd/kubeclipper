@@ -27,7 +27,7 @@ func checkOCIUpgradeReset(ctx context.Context, client *kc.Client, kube *kubernet
 	host := os.Getenv("KC_E2E_DELETE_SYNC_MASTER_SSH")
 	agent := nodes[target.Masters[0].ID]
 	Expect(runOCIHostCommand(ctx, host, "hostname")).To(Equal(agent.Status.NodeInfo.Hostname))
-	Expect(target.KubernetesVersion).To(Equal("v1.36.4"))
+	Expect(target.KubernetesVersion).To(Equal("v1.37.4"))
 	versionCommand := "kubelet --version && kubeadm version -o short"
 	binaries := runOCIHostCommand(ctx, host, versionCommand)
 	Expect(binaries).To(Equal("Kubernetes " + target.KubernetesVersion + "\n" + target.KubernetesVersion))
@@ -45,7 +45,7 @@ func checkOCIUpgradeReset(ctx context.Context, client *kc.Client, kube *kubernet
 		runOCIHostCommand(ctx, host, "sudo -n systemd-run --quiet --on-active=3m /bin/sh -c '"+restore+"'")
 		defer runOCIHostCommand(context.Background(), host, "sudo -n /bin/sh -c '"+restore+"'")
 		runOCIHostCommand(ctx, host, "sudo -n mv -- "+kubectl+" "+backup+" && sudo -n /bin/sh -c '! command -v kubectl'")
-		Expect(client.UpgradeCluster(ctx, target.Name, &coreapi.ClusterUpgrade{Version: "v1.37.0", SingleNodeMaintenance: true})).To(Succeed())
+		Expect(client.UpgradeCluster(ctx, target.Name, &coreapi.ClusterUpgrade{Version: "v1.38.0", SingleNodeMaintenance: true})).To(Succeed())
 		failed = waitForOCIOperationTerminal(ctx, client, target.UID, corev1.OperationUpgradeCluster, "", 2*time.Minute)
 		Expect(failed.Status.Phase).To(Equal(operations.OperationFailed))
 		Expect(failed.Status.Reason).To(Equal(operations.OperationReasonStepFailed))

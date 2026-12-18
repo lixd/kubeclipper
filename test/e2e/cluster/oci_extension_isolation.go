@@ -32,7 +32,7 @@ func checkOCIExtensionIsolation(ctx context.Context, client *kc.Client, clusters
 		Expect(plan).NotTo(BeNil())
 		plans[i] = plan
 	}
-	extension, err := componentcommon.RequireResolvedComponent(plans[0], "k8s-extension", "k8s-extension", "v1")
+	extension, err := componentcommon.RequireResolvedComponent(plans[0], "k8s-extension", "k8s-extension", "v2")
 	Expect(err).NotTo(HaveOccurred())
 	Expect(extension.Transport.Type).To(Equal(delivery.TransportOCI))
 	Expect(extension.Transport.Digest).To(MatchRegexp("^sha256:[0-9a-f]{64}$"))

@@ -7,13 +7,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 arch="amd64"
-version="v1"
+version="v2"
 output="./resource"
 helm_version="3.18.6"
 etcd_version="3.5.21"
 nerdctl_version="1.4.0"
 cni_plugins_version="1.3.0"
-calico_version="3.31.5"
+calico_version="3.33.1"
 conntrack_version="1.4.9"
 images_file=""
 
@@ -23,14 +23,14 @@ Usage:
   build-k8s-extension-package.sh [flags]
 
 Flags:
-  --version <version>             Package version. Default: v1.
+  --version <version>             Package version. Default: v2.
   --arch <amd64|arm64|all>        Target architecture. Default: amd64.
   --output <dir>                  Resource output root. Default: ./resource.
   --helm-version <version>        Helm version. Default: 3.18.6.
   --etcd-version <version>        etcd version for etcdctl. Default: 3.5.21.
   --nerdctl-version <version>     nerdctl version. Default: 1.4.0.
   --cni-plugins-version <version> CNI plugins version. Default: 1.3.0.
-  --calico-version <version>      calicoctl version. Default: 3.31.5.
+  --calico-version <version>      calicoctl version. Default: 3.33.1.
   --conntrack-version <version>   conntrack-tools version. Default: 1.4.9.
   --images-file <file>            Image list file. Defaults to bundled list.
   -h, --help                      Show this help.
@@ -105,7 +105,7 @@ build_one() {
   etcd_download_url="https://github.com/etcd-io/etcd/releases/download/v$etcd_version/etcd-v$etcd_version-linux-$target_arch.tar.gz"
   download "$etcd_download_url" "$down_dir/etcd.tar.gz"
   tar -xzf "$down_dir/etcd.tar.gz" -C "$down_dir"
-  cp -f "$down_dir/etcd-v$etcd_version-linux-$target_arch/etcdctl" "$build_dir/usr/local/bin/etcdctl"
+  cp -f "$down_dir/etcd-v$etcd_version-linux-$target_arch/"{etcdctl,etcdutl} "$build_dir/usr/local/bin/"
 
   "$SCRIPT_DIR/build-conntrack-binary.sh" \
     --version "$conntrack_version" \
@@ -122,7 +122,7 @@ build_one() {
   tar -xzf "$down_dir/cni-plugins.tgz" -C "$build_dir/opt/cni/bin"
 
   download "https://github.com/projectcalico/calico/releases/download/v$calico_version/calicoctl-linux-$target_arch" "$build_dir/usr/local/bin/calicoctl"
-  chmod +x "$build_dir/usr/bin/conntrack" "$build_dir/usr/local/bin/helm" "$build_dir/usr/local/bin/etcdctl" "$build_dir/usr/local/bin/nerdctl" "$build_dir/usr/local/bin/calicoctl"
+  chmod +x "$build_dir/usr/bin/conntrack" "$build_dir/usr/local/bin/helm" "$build_dir/usr/local/bin/etcdctl" "$build_dir/usr/local/bin/etcdutl" "$build_dir/usr/local/bin/nerdctl" "$build_dir/usr/local/bin/calicoctl"
 
   generate_manifest "$build_dir" "$build_dir/opt/kc/manifest/k8s-extension/$version/$target_arch/config/manifest.json"
   pack_configs "$build_dir" "$package_dir"

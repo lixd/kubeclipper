@@ -75,16 +75,16 @@ var _ = ginkgo.Describe("[OCI-DeliveryPolicy] [Serial]", func() {
 				}
 			}
 			Expect(slices.ContainsFunc(meta.Addons, func(resource scheme.MetaResource) bool {
-				return resource.Type == "cri" && resource.Name == "containerd" && resource.Version == "2.2.4" && resource.Arch == "amd64"
+				return resource.Type == "cri" && resource.Name == "containerd" && resource.Version == "2.3.8" && resource.Arch == "amd64"
 			})).To(BeTrue(), "component metadata must contain the published runtime allowed by the retained policy")
 			return available
 		}
 		before := versions()
-		Expect(before).To(ContainElements("v1.36.4", "v1.37.0"))
+		Expect(before).To(ContainElements("v1.37.4", "v1.38.0"))
 
 		ginkgo.By("[3-23, 2.6-09] Comparing a narrower policy, applying it, and reading the changed version list")
 		narrowed.Spec.Policies = slices.DeleteFunc(narrowed.Spec.Policies, func(policy delivery.KubernetesSupportPolicy) bool {
-			return policy.Match.KubernetesVersion == "v1.36.*"
+			return policy.Match.KubernetesVersion == "v1.37.*"
 		})
 		payload, err := json.Marshal(narrowed)
 		Expect(err).NotTo(HaveOccurred())
@@ -94,7 +94,7 @@ var _ = ginkgo.Describe("[OCI-DeliveryPolicy] [Serial]", func() {
 		path := filepath.Join(dir, "policy.json")
 		Expect(os.WriteFile(path, payload, 0600)).To(Succeed())
 		Expect(string(run("validate", "-f", path))).To(ContainSubstring("is valid"))
-		Expect(string(run("diff", "-f", path))).To(ContainSubstring("k8s-v1.36"))
+		Expect(string(run("diff", "-f", path))).To(ContainSubstring("k8s-v1.37"))
 		current, err := f.Client.GetDeliveryPolicy(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(current).To(Equal(original), "validate and diff must leave the stored policy unchanged")
@@ -113,7 +113,7 @@ var _ = ginkgo.Describe("[OCI-DeliveryPolicy] [Serial]", func() {
 		Expect(printed.Spec).To(Equal(narrowed.Spec))
 		Expect(string(run("diff", "-f", path))).To(ContainSubstring("has no changes"))
 		after := versions()
-		Expect(after).To(ContainElement("v1.37.0"))
-		Expect(after).NotTo(ContainElement("v1.36.4"))
+		Expect(after).To(ContainElement("v1.38.0"))
+		Expect(after).NotTo(ContainElement("v1.37.4"))
 	})
 })

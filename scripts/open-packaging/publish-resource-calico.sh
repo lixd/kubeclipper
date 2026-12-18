@@ -7,7 +7,7 @@ source "$SCRIPT_DIR/resource-packages/common.sh"
 
 registry_prefix="ghcr.io/kubeclipper/kubeclipper"
 image_registry_prefix=""
-version="v3.31.5"
+version="v3.33.1"
 arch="amd64"
 chart_name="tigera-operator"
 chart_version=""
@@ -26,7 +26,7 @@ Builds and publishes:
 Flags:
   --registry-prefix <ref>       Package Registry prefix. Default: ghcr.io/kubeclipper/kubeclipper.
   --image-registry-prefix <ref> Runtime image Registry prefix. Default: --registry-prefix.
-  --version <vX.Y.Z>            Calico version. Default: v3.31.5.
+  --version <vX.Y.Z>            Calico version. Default: v3.33.1.
   --arch <amd64|arm64>          Target architecture. Default: amd64.
   -h, --help                    Show this help.
 EOF

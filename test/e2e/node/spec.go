@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/onsi/ginkgo"
@@ -87,15 +88,17 @@ var _ = SIGDescribe("[Serial]", func() {
 
 		ginkgo.By("Get msg")
 		pubkey, _ := base64.StdEncoding.DecodeString(pub.PublicKey)
-		username := os.Getenv("KUBECLIPPER_E2E_SSH_USERNAME")
-		if username == "" {
-			username = "root"
+		user, password := os.Getenv("KC_E2E_SSH_USER"), os.Getenv("KC_E2E_SSH_PASSWORD")
+		if user == "" {
+			user = os.Getenv("KUBECLIPPER_E2E_SSH_USERNAME")
 		}
-		password := os.Getenv("KUBECLIPPER_E2E_SSH_PASSWORD")
 		if password == "" {
-			password = "Thinkbig1"
+			password = os.Getenv("KUBECLIPPER_E2E_SSH_PASSWORD")
 		}
-		u, err := certs.RsaEncrypt([]byte(username), pubkey)
+		if user == "" || password == "" {
+			framework.Failf("Terminal test requires KC_E2E_SSH_USER and KC_E2E_SSH_PASSWORD")
+		}
+		u, err := certs.RsaEncrypt([]byte(user), pubkey)
 		framework.ExpectNoError(err)
 		p, err := certs.RsaEncrypt([]byte(password), pubkey)
 		framework.ExpectNoError(err)
@@ -109,36 +112,31 @@ var _ = SIGDescribe("[Serial]", func() {
 		framework.ExpectNoError(err)
 
 		ginkgo.By("connect node")
-		query := url.Values{}
-		query.Set("token", f.Client.Token())
-		query.Set("msg", msg)
-		scheme := "ws"
+		endpoint := url.URL{Scheme: "ws", Host: f.Client.Host(), Path: fmt.Sprintf("%s/%s/terminal", kc.ListNodesPath, nodeID)}
+		values := endpoint.Query()
+		values.Set("name", nodeID)
+		values.Set("msg", msg)
+		endpoint.RawQuery = values.Encode()
 		dialer := *websocket.DefaultDialer
 		if f.Client.Scheme() == "https" {
-			scheme = "wss"
-			dialer.TLSClientConfig = f.Client.HTTPClient().Transport.(*http.Transport).TLSClientConfig.Clone()
-			dialer.TLSClientConfig.NextProtos = []string{"http/1.1"}
-		}
-		endpoint := fmt.Sprintf("%s://%s%s/%s/terminal?%s", scheme, f.Client.Host(), kc.ListNodesPath, nodeID, query.Encode())
-		ws, _, err := dialer.Dial(endpoint, nil)
-		framework.ExpectNoError(err)
-
-		ginkgo.By("check the node is connected")
-		for {
-			_, data, err := ws.ReadMessage()
-			if err != nil {
-				framework.Failf("Fail to connect node: %v", err)
-			}
-			if string(data) == "" {
-				framework.Failf("Fail to connect node")
-			} else {
-				break
+			endpoint.Scheme = "wss"
+			if transport, ok := f.Client.HTTPClient().Transport.(*http.Transport); ok && transport.TLSClientConfig != nil {
+				dialer.TLSClientConfig = transport.TLSClientConfig.Clone()
+				dialer.TLSClientConfig.NextProtos = []string{"http/1.1"}
 			}
 		}
-
-		ginkgo.By("close the connection")
-		err = ws.Close()
+		headers := http.Header{}
+		headers.Set("Authorization", "Bearer "+f.Client.Token())
+		ws, _, err := dialer.Dial(endpoint.String(), headers)
 		framework.ExpectNoError(err)
+		defer ws.Close()
+		const terminalReadTimeout = 30 * time.Second
+		framework.ExpectNoError(ws.SetReadDeadline(time.Now().Add(terminalReadTimeout)))
+		_, data, err := ws.ReadMessage()
+		framework.ExpectNoError(err)
+		if len(data) == 0 {
+			framework.Failf("empty terminal response")
+		}
 	})
 	ginkgo.It("[Fast] [new-node] [Detail] [Info] should get info and detail of node", func() {
 		ginkgo.By("show node info")

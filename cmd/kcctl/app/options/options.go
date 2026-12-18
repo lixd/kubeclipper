@@ -23,31 +23,28 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
 
+	"github.com/spf13/pflag"
+	"gopkg.in/yaml.v2"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/homedir"
 
 	"github.com/kubeclipper/kubeclipper/pkg/auditing/option"
 	_ "github.com/kubeclipper/kubeclipper/pkg/authentication/identityprovider/oidc"
 	"github.com/kubeclipper/kubeclipper/pkg/authentication/options"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/config"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
 	"github.com/kubeclipper/kubeclipper/pkg/constatns"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/autodetection"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/sliceutil"
-
-	"gopkg.in/yaml.v2"
-	"k8s.io/client-go/util/homedir"
-
-	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
-
 	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
-
-	"github.com/spf13/pflag"
-
-	"github.com/kubeclipper/kubeclipper/pkg/cli/config"
 )
 
 var (
@@ -70,7 +67,6 @@ const (
 const (
 	DefaultPath                = ".kc"
 	DefaultDeployConfig        = "deploy-config.yaml"
-	configDirMode              = 0700
 	DefaultConfig              = "config"
 	DefaultCaPath              = "pki"
 	DefaultKcctlPKIPath        = "pki/kcctl"
@@ -80,6 +76,7 @@ const (
 	DefaultKcServerConfigPath  = "/etc/kubeclipper-server"
 	DefaultKcAgentConfigPath   = "/etc/kubeclipper-agent"
 	DefaultKcConsoleConfigPath = "/etc/kc-console"
+	configDirMode              = 0700
 
 	DefaultRegion = "default"
 
@@ -286,6 +283,7 @@ type DeployConfig struct {
 	AuditOpts                  *option.AuditOptions           `json:"audit" yaml:"audit,omitempty"`
 	OpLog                      *OpLog                         `json:"opLog" yaml:"opLog,omitempty"`
 	AuthenticationOpts         *options.AuthenticationOptions `json:"authentication" yaml:"authentication,omitempty"`
+	EtcdHealthCheckTimeout     time.Duration                  `json:"etcdHealthCheckTimeout" yaml:"etcdHealthCheckTimeout,omitempty"`
 	KCServerHealthCheckTimeout time.Duration                  `json:"kcServerHealthCheckTimeout" yaml:"kcServerHealthCheckTimeout,omitempty"`
 }
 
@@ -350,6 +348,7 @@ func NewDeployOptions() *DeployConfig {
 		},
 		AuthenticationOpts:         options.NewAuthenticateOptions(),
 		Agents:                     make(Agents),
+		EtcdHealthCheckTimeout:     2 * time.Minute,
 		KCServerHealthCheckTimeout: time.Second * 30,
 	}
 }
@@ -480,6 +479,8 @@ func (c *DeployConfig) AddFlags(flags *pflag.FlagSet) {
 	flags.IntVar(&c.ConsolePort, "console-port", c.ConsolePort, "kc console port")
 	flags.StringVar(&c.OpLog.Dir, "oplog-dir", c.OpLog.Dir, "kc agent operation log dir")
 	flags.IntVar(&c.OpLog.Threshold, "oplog-threshold", c.OpLog.Threshold, "kc agent operation log single threshold")
+	flags.DurationVar(&c.EtcdHealthCheckTimeout, "etcd-health-check-timeout", c.EtcdHealthCheckTimeout,
+		"timeout for all KC etcd members to become ready")
 	flags.DurationVar(&c.KCServerHealthCheckTimeout, "kc-server-health-check-timeout", c.KCServerHealthCheckTimeout, "kc server health check timeout, default is 30s")
 
 	AddFlagsToSSH(c.SSHConfig, flags)
@@ -504,7 +505,13 @@ func (c *DeployConfig) GetKcServerConfigTemplateContent(ip string) (string, erro
 	}
 	oauthOptionsYAML := strings.TrimSuffix(string(oauthOptions), "\n")
 	oauthOptionsYAML = "    " + strings.ReplaceAll(oauthOptionsYAML, "\n", "\n    ")
-	etcdEndpoints := []string{fmt.Sprintf("%s:%d", ip, c.EtcdConfig.ClientPort)}
+	// Prefer the local member but allow the server to survive a local etcd outage.
+	etcdEndpoints := []string{net.JoinHostPort(ip, strconv.Itoa(c.EtcdConfig.ClientPort))}
+	for _, host := range c.ServerIPs {
+		if host != ip {
+			etcdEndpoints = append(etcdEndpoints, net.JoinHostPort(host, strconv.Itoa(c.EtcdConfig.ClientPort)))
+		}
+	}
 	var data = make(map[string]interface{})
 	data["ServerAddress"] = ip
 	data["ServerPort"] = c.ServerPort

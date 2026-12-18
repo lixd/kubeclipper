@@ -34,7 +34,7 @@ func checkOCIPackageCache(ctx context.Context, client *kc.Client, kube *kubernet
 	plan, err := delivery.DecodeResolvedArtifactPlan(target.Status.PackagePlan)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(plan).NotTo(BeNil())
-	pinned, err := componentcommon.RequireResolvedComponent(plan, "k8s-extension", "k8s-extension", "v1")
+	pinned, err := componentcommon.RequireResolvedComponent(plan, "k8s-extension", "k8s-extension", "v2")
 	Expect(err).NotTo(HaveOccurred())
 	Expect(pinned.Transport.Type).To(Equal(delivery.TransportOCI))
 	Expect(pinned.Transport.Digest).To(MatchRegexp(`^sha256:[a-f0-9]{64}$`))

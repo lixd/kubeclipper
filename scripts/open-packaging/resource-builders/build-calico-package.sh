@@ -7,12 +7,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 arch="amd64"
-version="v3.31.5"
+version="v3.33.1"
 chart_version=""
 chart_name="tigera-operator"
 output="./resource"
 images_file=""
 chart_file=""
+crds_file=""
 helm_repo="https://docs.tigera.io/calico/charts"
 helm_version="3.18.6"
 
@@ -22,12 +23,13 @@ Usage:
   build-calico-package.sh [flags]
 
 Flags:
-  --version <vX.Y.Z>          Calico version. Default: v3.31.5.
+  --version <vX.Y.Z>          Calico version. Default: v3.33.1.
   --chart-name <name>         Helm chart name. Default: tigera-operator.
   --chart-version <version>   Tigera operator chart version. Default: Calico version.
   --arch <amd64|arm64|all>    Target architecture. Default: amd64.
   --output <dir>              Resource output root. Default: ./resource.
   --images-file <file>        Image list file. Defaults to images/calico-<version>.txt when present.
+  --crds-file <file>          Local Calico CRD chart for v3.33.1.
   --chart-file <file>         Use an existing tigera-operator chart archive.
   -h, --help                  Show this help.
 
@@ -50,6 +52,7 @@ while [[ $# -gt 0 ]]; do
   --arch) need_value "$@"; arch="$2"; shift 2 ;;
   --output) need_value "$@"; output="$2"; shift 2 ;;
   --images-file) need_value "$@"; images_file="$2"; shift 2 ;;
+  --crds-file) need_value "$@"; crds_file="$2"; shift 2 ;;
   --chart-file) need_value "$@"; chart_file="$2"; shift 2 ;;
   --helm-version) need_value "$@"; helm_version="$2"; shift 2 ;;
   -h | --help) usage; exit 0 ;;
@@ -72,7 +75,7 @@ fi
 build_chart() {
   local dst=$1
 
-  if [[ -n "$chart_file" ]]; then
+  if [[ -n "$chart_file" && "$version" != v3.33.1 ]]; then
     cp -f "$chart_file" "$dst"
     return
   fi
@@ -84,6 +87,22 @@ build_chart() {
     download "https://get.helm.sh/helm-v$helm_version-linux-$(host_arch).tar.gz" "$work/helm.tar.gz"
     tar -xzf "$work/helm.tar.gz" -C "$work"
     helm_bin="$work/linux-$(host_arch)/helm"
+  fi
+  # Calico 3.33 distributes the operator and CRDs separately. Helm loads
+  # crds/ before the Installation and APIServer custom resources on install.
+  if [[ "$version" == v3.33.1 ]]; then
+    local release="https://github.com/projectcalico/calico/releases/download/$version"
+    local operator="${chart_file:-$work/operator.tgz}" crds="${crds_file:-$work/crds.tgz}"
+    [[ -n "$chart_file" ]] || download "$release/tigera-operator-$version.tgz" "$operator"
+    [[ -n "$crds_file" ]] || download "$release/crd.projectcalico.org.v1-$version.tgz" "$crds"
+    echo "cf1f816efc484fbe0a21a54718e92f0375dd8593ae97567a51730ac759f90828  $operator" | sha256sum -c -
+    echo "47dc536203e6b68e011bdc46a518bd5c7d8b5fb0a6b97cb84734162d86230db1  $crds" | sha256sum -c -
+    tar -xzf "$operator" -C "$work"
+    mkdir -p "$work/tigera-operator/crds"
+    "$helm_bin" template calico-crds "$crds" > "$work/tigera-operator/crds/calico.yaml"
+    tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "$dst" -C "$work" tigera-operator
+    rm -rf "$work"
+    return
   fi
   run_with_retries "${KC_HELM_RETRIES:-3}" "${KC_HELM_RETRY_DELAY:-5}" \
     run_with_optional_timeout "${KC_HELM_TIMEOUT:-900}" \
