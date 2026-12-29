@@ -57,9 +57,8 @@ type Config struct {
 }
 
 // DefaultPackageRegistry is the official OCI registry that KubeClipper
-// publishes release materials to. kcctl deploy falls back to it when neither
-// --package-registry nor a deploy-config packageRegistry is provided.
-const DefaultPackageRegistry = "ghcr.io/kubeclipper/kubeclipper"
+// publishes release materials to. kcctl deploy falls back to it unless overridden.
+const DefaultPackageRegistry = "ghcr.io/kubeclipper"
 
 func SplitPrefix(registry string) (host, repositoryPrefix string) {
 	normalized := strings.Trim(strings.TrimSpace(registry), "/")
@@ -337,4 +336,13 @@ func rootCause(err error) error {
 		}
 		err = unwrapped.Unwrap()
 	}
+}
+
+// LoadServer avoids accidentally selecting the agent credentials on AIO hosts.
+func LoadServer() (*Config, error) {
+	p := strings.TrimSpace(os.Getenv(ConfigPathEnv))
+	if p == "" {
+		p = ServerConfigPath
+	}
+	return Load(p)
 }

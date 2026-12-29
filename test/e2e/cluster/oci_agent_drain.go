@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -19,18 +18,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"sigs.k8s.io/yaml"
 
 	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/deploy"
-	"github.com/kubeclipper/kubeclipper/pkg/cli/join"
 	"github.com/kubeclipper/kubeclipper/pkg/clusteroperation"
 	apierror "github.com/kubeclipper/kubeclipper/pkg/errors"
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	operations "github.com/kubeclipper/kubeclipper/pkg/scheme/operations/v1alpha1"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/kc"
-	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
 	"github.com/kubeclipper/kubeclipper/test/framework"
 )
 
@@ -40,8 +36,8 @@ func checkOCIAgentDrain(ctx context.Context, client *kc.Client, kube *kubernetes
 	address := os.Getenv("KC_E2E_DRAIN_AGENT_IP")
 	host := os.Getenv("KC_E2E_DRAIN_AGENT_SSH")
 	Expect(net.ParseIP(address).To4()).NotTo(BeNil())
-	readDeploy := func(call context.Context) *options.DeployConfig {
-		deployment, err := deploy.GetDeployConfig(call, client, false)
+	readDeploy := func(call context.Context) *options.Deployment {
+		deployment, err := deploy.LoadInventory(call, client)
 		Expect(err).NotTo(HaveOccurred())
 		return deployment
 	}
@@ -57,15 +53,15 @@ func checkOCIAgentDrain(ctx context.Context, client *kc.Client, kube *kubernetes
 	Expect(runOCIHostCommand(ctx, host, "hostname")).To(Equal(old.Status.NodeInfo.Hostname))
 	Expect(baseline.ServerIPs).NotTo(BeEmpty())
 	Expect(baseline.PackageRegistry).NotTo(BeEmpty())
-	Expect(baseline.SSHConfig).NotTo(BeNil())
-	Expect(baseline.SSHConfig.User).To(Equal("root"), "the drain CLI removes service and files as the deployment SSH user")
-	Expect(baseline.SSHConfig.PkFile).To(BeAnExistingFile())
-	Expect(baseline.SSHConfig.PkPassword == "").To(BeTrue(), "use the test deployment's unencrypted SSH fixture key")
+	Expect(baseline.SSHConfig.HasCredentials()).To(BeFalse(), "platform inventory must not contain SSH credentials")
+	access, err := (options.SSHFlags{}).Targets([]string{address}, nil, false)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(access[address].ValidateTarget(address)).To(Succeed())
 	Expect(baseline.OpLog).NotTo(BeNil())
 	Expect(baseline.OpLog.Dir).To(Equal("/var/log/kc-agent"), "use the dedicated Agent's standard log path")
 	expectedOthers := maps.Clone(baseline.Agents)
 	delete(expectedOthers, address)
-	stillOtherAgents := func(deployment *options.DeployConfig) {
+	stillOtherAgents := func(deployment *options.Deployment) {
 		current := maps.Clone(deployment.Agents)
 		delete(current, address)
 		Expect(current).To(Equal(expectedOthers))
@@ -86,23 +82,17 @@ func checkOCIAgentDrain(ctx context.Context, client *kc.Client, kube *kubernetes
 	defer runOCIHostCommand(context.Background(), host, "sudo -n rm -rf -- "+saved)
 	runOCIHostCommand(ctx, host, "sudo -n install -m 0600 "+identity.pki+"/ca.crt "+identity.pki+"/agent.crt "+identity.pki+"/agent.key "+saved)
 
-	joinDir, err := os.MkdirTemp("", "kc-e2e-join-")
-	Expect(err).NotTo(HaveOccurred())
-	defer os.RemoveAll(joinDir)
-	joinPath := filepath.Join(joinDir, "join.yaml")
-	metadata := baseline.Agents[address]
-	metadata.AgentID = ""
-	joinConfig, err := yaml.Marshal(join.JoinConfig{
-		Agents:       options.Agents{address: metadata},
-		IPDetect:     baseline.IPDetect,
-		NodeIPDetect: baseline.NodeIPDetect,
-		SSHConfig:    &sshutils.SSH{User: "root", PkFile: baseline.SSHConfig.PkFile, Port: baseline.SSHConfig.Port},
-	})
-	Expect(err).NotTo(HaveOccurred())
-	Expect(os.WriteFile(joinPath, joinConfig, 0600)).To(Succeed())
+	args := append([]string{"join", platformYes}, platformAgentArgs(address, baseline.Agents[address])...)
+	if scheme := os.Getenv("KC_E2E_DRAIN_PACKAGE_REGISTRY_SCHEME"); scheme != "" {
+		args = append(args, "--package-registry-scheme", scheme)
+	}
+	if key := access[address].PkFile; key != "" {
+		args = append(args, "--ssh-key-file", key)
+	}
 	rejoin := func(call context.Context) {
-		output, err := runOCIDrainCLI(call, "", 5*time.Minute, "join", "--join-config", joinPath, "-y")
-		Expect(err).NotTo(HaveOccurred())
+		const rejoinTimeout = 5 * time.Minute
+		output, stepErr := runOCIDrainCLI(call, "", rejoinTimeout, args...)
+		Expect(stepErr).NotTo(HaveOccurred())
 		Expect(output).To(ContainSubstring("agent node join completed"))
 	}
 	selector := kc.OperationListOptions{FieldSelector: "spec.targetRef.uid=" + string(target.UID)}
@@ -173,10 +163,11 @@ func checkOCIAgentDrain(ctx context.Context, client *kc.Client, kube *kubernetes
 	add(old)
 	output, err := runOCIDrainCLI(ctx, "", time.Minute, "drain", "--agent", id)
 	Expect(err).To(BeAssignableToTypeOf(&exec.ExitError{}))
-	Expect(output).To(ContainSubstring("used by the cluster " + target.Name))
+	Expect(output).To(ContainSubstring("used by cluster " + target.Name))
 	output, err = runOCIDrainCLI(ctx, "no\n", time.Minute, "drain", "--agent", id, "--force")
-	Expect(err).NotTo(HaveOccurred())
-	Expect(output).To(ContainSubstring("Please input (yes/no)"))
+	Expect(err).To(BeAssignableToTypeOf(&exec.ExitError{}))
+	Expect(output).To(ContainSubstring("drain canceled"))
+	Expect(output).To(ContainSubstring("[y/N]"))
 	current := waitForOCIDrainAgent(ctx, client, id)
 	Expect(current.UID).To(Equal(old.UID))
 	Expect(current.Labels[common.LabelClusterName]).To(Equal(target.Name))

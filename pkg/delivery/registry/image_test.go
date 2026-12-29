@@ -31,30 +31,34 @@ func TestRuntimeImageRepositoriesMatchPackaging(t *testing.T) {
 		{"registry.k8s.io/pause:3.10.2", "pause"},
 		{"docker.io/calico/node:v3.31.5", "calico-node"},
 		{"quay.io/tigera/operator:v1.40.8", "tigera-operator"},
+		{"quay.io/calico/calico:v3.33.1", "calico-calico"},
 		{"docker.io/caas4/nfsplugin:v4.1.0", "nfs-plugin"},
 		{"docker.io/caas4/csi-attacher:v3.2.1", "nfs-csi-attacher"},
 		{"fanux/lvscare:v1.1.1", "lvscare"},
-		{"kubeclipper/kubectl:latest", "kubectl"},
+		{"ghcr.io/kubeclipper/kubectl:latest", "kubectl"},
 		{"nicolaka/netshoot:v0.13", "netshoot"},
 		{"docker.io/library/busybox:1.36", "library-busybox"},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
-			mirror := "registry.cn-hangzhou.aliyuncs.com/kubeclipper-release"
-			got, err := RuntimeImageRepository(tc.source, mirror)
-			if err != nil || got != mirror+"/"+tc.want {
-				t.Fatalf("RuntimeImageRepository() = %q, %v", got, err)
-			}
-			python, err := exec.LookPath("python3")
-			if err != nil {
-				t.Skip("python3 unavailable for packaging contract check")
-			}
-			out, err := exec.Command(python, "../../../scripts/open-packaging/image_repository.py", tc.source, mirror).CombinedOutput()
-			if err != nil {
-				t.Fatalf("packaging mapper: %v: %s", err, out)
-			}
-			suffix := tc.source[strings.LastIndex(tc.source, ":"):]
-			if strings.TrimSpace(string(out)) != got+suffix {
-				t.Fatalf("packaging maps %q differently: %s != %s", tc.source, out, got+suffix)
+			for _, mirror := range []string{"registry.example.com:5000", "registry.cn-hangzhou.aliyuncs.com/kubeclipper-release"} {
+				t.Run(mirror, func(t *testing.T) {
+					got, err := RuntimeImageRepository(tc.source, mirror)
+					if err != nil || got != mirror+"/"+tc.want {
+						t.Fatalf("RuntimeImageRepository() = %q, %v", got, err)
+					}
+					python, err := exec.LookPath("python3")
+					if err != nil {
+						t.Skip("python3 unavailable for packaging contract check")
+					}
+					out, err := exec.CommandContext(t.Context(), python, "../../../scripts/release/image_repository.py", tc.source, mirror).CombinedOutput()
+					if err != nil {
+						t.Fatalf("packaging mapper: %v: %s", err, out)
+					}
+					suffix := tc.source[strings.LastIndex(tc.source, ":"):]
+					if strings.TrimSpace(string(out)) != got+suffix {
+						t.Fatalf("packaging maps %q differently: %s != %s", tc.source, out, got+suffix)
+					}
+				})
 			}
 		})
 	}

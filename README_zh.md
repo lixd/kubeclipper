@@ -146,7 +146,7 @@ KubeClipper 本身并不会占用太多资源，但是为了后续更好的运�
 
 #### 节点要求
 
-- 节点必须能够通过 `SSH` 连接。
+- 默认 AIO 部署在本机执行，无需开启 SSH。添加远程节点时，运行 kcctl 的机器需要能通过 SSH 连接新节点。
 - 节点上可以使用 `sudo` / `curl` / `wget` / `tar` 命令。
 
 > 建议您的操作系统处于干净状态（不安装任何其他软件），否则可能会发生冲突。
@@ -193,30 +193,58 @@ kcctl version
 
 #### 开始安装
 
-在本快速入门教程中，您只需执行一个命令即可安装 KubeClipper：
-
-如果想运行 AIO 模式
+单机以 root 执行 `kcctl deploy` 即可在本机安装 Server 和 Agent，无需配置本机 SSH。
+多网卡机器建议先预览，确认地址可供后续加入的节点访问。
 
 ```bash
-# 安装默认版本
+kcctl deploy --dry-run
 kcctl deploy
+kcctl get servers
+kcctl get nodes
+kcctl doctor
 ```
 
-如果想安装多节点环境，可以使用 `kcctl deploy -h` 获取更多帮助信息。
+如需自定义初始管理员密码，请在首次部署时使用以下命令。
 
-执行该命令后，`kcctl` 将检查您的安装环境，若满足条件将会进入安装流程。在打印出如下的 KubeClipper
-banner 后即表示安装完成。
-
-```console
-_   __      _          _____ _ _
-| | / /     | |        /  __ \ (_)
-| |/ / _   _| |__   ___| /  \/ |_ _ __  _ __   ___ _ __
-|    \| | | | '_ \ / _ \ |   | | | '_ \| '_ \ / _ \ '__|
-| |\  \ |_| | |_) |  __/ \__/\ | | |_) | |_) |  __/ |
-\_| \_/\__,_|_.__/ \___|\____/_|_| .__/| .__/ \___|_|
-                                 | |   | |
-                                 |_|   |_|
+```bash
+kcctl deploy --initial-password-file ./admin.secret
 ```
+
+请限制密码文件的读取权限。文件只写一行，密码长度为 8 到 16 个字符，须包含大写字母、小写字母和数字。
+
+多机部署时分别列出 Server 和 Agent。同一地址出现在两组参数里表示混部。
+以下命令只在管理机校验参数。确认角色、网卡规则和端口后，去掉 `--dry-run` 执行安装。
+
+```bash
+kcctl deploy --server 192.0.2.1,192.0.2.2,192.0.2.3 \
+  --agent east:192.0.2.1,192.0.2.4 \
+  --ssh-user ops --ssh-key-file ~/.ssh/id_ed25519 --dry-run
+```
+
+安装成功时会显示平台 API 地址。
+使用 `kcctl get servers` 查看所有 Server，包括没有安装 Agent 的主机。
+使用 `kcctl get nodes` 查看已注册的 Agent。
+
+详见[常用命令与预览范围](docs/kcctl-operations.md)。
+
+#### 从 AIO 扩容（可选）
+
+在原 AIO 主机上使用部署时的用户执行以下命令，将示例地址和密钥路径替换为实际值。
+
+```bash
+kcctl join --agent 192.168.1.11,192.168.1.12 --ssh-key-file ~/.ssh/id_ed25519
+kcctl get node
+```
+
+kcctl 只对新增节点执行 SSH 预检和安装。远程账户默认为 root，其他账户可通过 `--ssh-user` 指定并需要 sudo 权限。
+原 AIO 主机继续本地执行。kcctl 在运行命令的机器上用 `~/.kc/ssh.yaml` 管理连接信息。
+多个节点使用不同账号、端口、密钥或密码文件时，在其中设置 `defaults` 和 `hosts` 即可一次加入。
+通过权限预检后，kcctl 会将 SSH 密码、私钥口令和 sudo 密码按节点用 Base64 编码，保存在本机 `~/.kc/ssh.yaml`。
+任何能读取该文件的人都能还原密码。请将权限保持为 `0600`，并保留私钥文件。交互式预检发现认证失败时会提示重新输入。
+命令行密码可能出现在进程列表或 shell 历史中。
+
+如需独立 sudo 密码，可指定 `--sudo-password-file`。生产环境建议设置 `KC_SSH_KNOWN_HOSTS` 启用主机密钥校验。
+详见 [SSH 部署与运维指南](docs/kcctl-ssh.md)和[网络选址指南](docs/kcctl-network.md)。
 
 ### 登录控制台
 
@@ -233,18 +261,19 @@ _   __      _          _____ _ _
 部署成功后您可以使用 **kcctl 工具**或者通过**控制台**创建 k8s 集群。在本快速入门教程中使用 kcctl
 工具进行创建。
 
-然后使用以下命令创建 k8s 集群:
+先列出节点 ID 和 IP。单节点 AIO 可直接运行下面的创建命令。
+有多个节点时，请将 `NODE` 设为选中的一个 ID 或 IP。
 
 ```bash
-NODE=$(kcctl get node -o yaml|grep ipv4DefaultIP:|sed 's/ipv4DefaultIP: //')
-
-kcctl create cluster --master $NODE --name demo --untaint-master
+kcctl get node -c id,ip
+NODE=$(kcctl get node --columns id --no-headers)
+kcctl create cluster --master "$NODE" --name demo --untaint-master
 ```
 
 大概 3 分钟左右即可完成集群创建,也可以使用以下命令查看集群状态
 
 ```bash
-kcctl get cluster -o yaml|grep status -A5
+kcctl get cluster demo -w -c name,status
 ```
 
 > 您也可以进入控制台查看实时日志。

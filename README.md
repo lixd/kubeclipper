@@ -152,7 +152,8 @@ and operating system.
 
 #### Node requirements
 
-- Nodes must be able to connect via `SSH`.
+- Default AIO deployment runs locally without SSH. The kcctl host needs SSH
+  access to new remote nodes.
 
 - You can use the `sudo` / `curl` / `wget` / `tar` command on this node.
 
@@ -207,32 +208,70 @@ kcctl version
 
 #### Get Started with Installation
 
-In this quick start tutorial, you only need to run just one command for installation:
-
-If you want to install AIO mode
+Run `kcctl deploy` as root to install both roles locally without SSH.
+The optional preview shows the selected address and ports before installation.
 
 ```bash
-# install default release
+kcctl deploy --dry-run
 kcctl deploy
+kcctl get servers
+kcctl get nodes
+kcctl doctor
 ```
 
-If you want to install a multi-node environment, use `kcctl deploy -h` for more information.
-
-After you run this command, `kcctl` will check your installation environment and enter the
-installation process, if the conditions are met.
-
-After printing the KubeClipper banner, the installation is complete.
+To set the initial administrator password during deployment, run
 
 ```bash
-_   __      _          _____ _ _
-| | / /     | |        /  __ \ (_)
-| |/ / _   _| |__   ___| /  \/ |_ _ __  _ __   ___ _ __
-|    \| | | | '_ \ / _ \ |   | | | '_ \| '_ \ / _ \ '__|
-| |\  \ |_| | |_) |  __/ \__/\ | | |_) | |_) |  __/ |
-\_| \_/\__,_|_.__/ \___|\____/_|_| .__/| .__/ \___|_|
-                                 | |   | |
-                                 |_|   |_|
+kcctl deploy --initial-password-file ./admin.secret
 ```
+
+Restrict access to the password file. Use one line of 8 to 16 characters,
+including uppercase and lowercase letters and a digit.
+
+For multiple hosts, specify the two roles separately. To run both roles on
+one host, include its address in both flags.
+The preview validates local settings only. Remove `--dry-run` to install.
+
+```bash
+kcctl deploy --server 192.0.2.1,192.0.2.2,192.0.2.3 \
+  --agent east:192.0.2.1,192.0.2.4 \
+  --ssh-user ops --ssh-key-file ~/.ssh/id_ed25519 --dry-run
+```
+
+On success, kcctl prints the API address. Use `kcctl get servers` to list
+all servers and `kcctl get nodes` to list registered agents.
+
+#### Expand an AIO deployment (optional)
+
+On the original AIO host, use the account that deployed KubeClipper.
+Substitute your node addresses and key path.
+
+```bash
+kcctl join --agent 192.168.1.11,192.168.1.12 --ssh-key-file ~/.ssh/id_ed25519
+kcctl get node
+```
+
+Only the new nodes need SSH for preflight checks and installation. The
+default remote user is root.
+Use `--ssh-user` for an account with sudo access. The original AIO host
+continues to run commands locally.
+
+kcctl keeps connection settings in `~/.kc/ssh.yaml` on the machine running
+kcctl. Configure `defaults` and `hosts` there to mix users, ports, keys and
+password files in one command. Keep the referenced files available.
+
+After successful preflight, kcctl saves SSH passwords, private key
+passphrases and sudo passwords in `~/.kc/ssh.yaml` using Base64. Anyone who
+can read the file can recover these passwords. Keep its permissions at 0600.
+Interactive preflight prompts for rejected credentials. Keep private key
+files available. Command-line arguments may appear in process listings and
+shell history.
+
+For non-root accounts, use `--ssh-user` and, if needed, `--sudo-password-file`.
+Set `KC_SSH_KNOWN_HOSTS` to a trusted known_hosts file to enable host key
+verification.
+See the [SSH operations guide](docs/kcctl-ssh.md) and [networking guide](docs/kcctl-network.md) (Chinese).
+
 
 ### Login Console
 
@@ -251,19 +290,20 @@ You can log in with the default account and password `admin / Thinkbig1`.
 When `kubeclipper` is deployed successfully, you can use the **kcctl** **tool** or **console** to
 create a k8s cluster. In the quick start tutorial, we use the kcctl tool to create.
 
-Then create a k8s cluster with the following command:
+List node IDs and IPs. For single-node AIO, run the example below.
+With multiple nodes, set `NODE` to one selected ID or IP instead.
 
 ```bash
-NODE=$(kcctl get node -o yaml|grep ipv4DefaultIP:|sed 's/ipv4DefaultIP: //')
-
-kcctl create cluster --master $NODE --name demo --untaint-master
+kcctl get node -c id,ip
+NODE=$(kcctl get node --columns id --no-headers)
+kcctl create cluster --master "$NODE" --name demo --untaint-master
 ```
 
 The cluster creation will be completed in about 3 minutes, or you can use the following command to
 view the cluster status:
 
 ```bash
-kcctl get cluster -o yaml|grep status -A5
+kcctl get cluster demo -w -c name,status
 ```
 
 > You can also enter the console to view real-time logs.

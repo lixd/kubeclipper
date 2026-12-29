@@ -20,6 +20,7 @@ package upgrade
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -37,10 +38,10 @@ import (
 	cmdoptions "github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/deploy"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/logger"
+	"github.com/kubeclipper/kubeclipper/pkg/cli/sudo"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 	deliveryfetcher "github.com/kubeclipper/kubeclipper/pkg/delivery/fetcher"
-	deliveryindexer "github.com/kubeclipper/kubeclipper/pkg/delivery/indexer"
 	deliveryregistry "github.com/kubeclipper/kubeclipper/pkg/delivery/registry"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/client/kc"
@@ -50,48 +51,16 @@ import (
 )
 
 const (
-	longDescription = `
-  Upgrade kubeclipper platform components from a release manifest served by an
-  OCI Package Registry.
-
-  The upgrade consumes the same artifacts the platform is deployed from: a
-  ReleaseManifest plus the bootstrap package images it pins. kcctl resolves the
-  target version from the manifest, downloads and verifies every
-  artifact for every target node architecture BEFORE stopping any service, and
-  then replaces the platform components one node at a time with a health check
-  between nodes. A failed node is restored from its backup and the rollout
-  stops there; already upgraded nodes stay upgraded.
-
-  Components: server and agent replace the kubeclipper-server/kubeclipper-agent
-  binaries and restart the systemd services; console replaces the caddy binary
-  and the kc-console web dist on the server nodes (a console re-install of the
-  same version is allowed — the console carries no source revision); kcctl
-  replaces the /usr/local/bin/kcctl binary (no service restart). The fixed
-  rollout order is server -> agent -> console -> kcctl, and "all" rolls the
-  four of them without ever touching kc-etcd or the Package Registry.
-
-  --version downloads the release manifest of a stable vX.Y.Z release with
-  checksum verification; --manifest reads a local manifest file, which is the
-  supported path for offline environments after the release bundle has been
-  synced into an internal Package Registry. The two flags are mutually
-  exclusive and exactly one of them is required.`
-	upgradeExample = `
-  # Upgrade server and agent of the whole platform to a released version
+	longDescription = `Upgrade one component (server, agent, console or kcctl) or use all for a rolling upgrade.
+Use --version for a published release or --manifest for a local release manifest.
+kcctl verifies downloads before stopping services. If a node fails, the upgrade stops
+and that node is restored. Nodes already upgraded keep their new version.
+The upgrade does not change etcd or the registry.`
+	upgradeExample = `  # Upgrade the platform to a published release
   kcctl upgrade all --version v2.0.4
 
-  # Upgrade from a fork Release with manifest and checksum assets
-  kcctl upgrade all --version v2.0.4 --release-base-url https://github.com/lixd/kubeclipper/releases/download
-
-  # Upgrade only the server from a local release manifest (offline Registry)
-  kcctl upgrade server --manifest release-manifest-v2.0.4.yaml
-
-  # Upgrade the console (caddy + web dist) and the kcctl binary only
-  kcctl upgrade console --manifest release-manifest.yaml
-  kcctl upgrade kcctl --manifest release-manifest.yaml
-
-  # Plain-HTTP internal Registry (or persist the scheme in the package
-  # registry config file / KC_PACKAGE_REGISTRY_CONFIG instead)
-  kcctl upgrade all --manifest release-manifest.yaml --package-registry-scheme http`
+  # Upgrade the server using a local release manifest
+  kcctl upgrade server --manifest release-manifest.yaml`
 )
 
 const (
@@ -109,8 +78,6 @@ const (
 	roleConsole = "console"
 	roleKcctl   = "kcctl"
 
-	upgradeStagingDir = "/tmp/kubeclipper-upgrade"
-
 	nodeHealthzTimeout = 3 * time.Second
 	nodeHealthzWait    = 180 * time.Second
 	nodeHealthzTick    = 3 * time.Second
@@ -118,11 +85,11 @@ const (
 )
 
 type UpgradeOptions struct {
-	lockPath     string
-	deployConfig *cmdoptions.DeployConfig
-	CliOpts      *cmdoptions.CliOptions
-	client       *kc.Client
-	SSHConfig    *sshutils.SSH
+	deployment *cmdoptions.Deployment
+	CliOpts    *cmdoptions.CliOptions
+	client     *kc.Client
+	sshFlags   cmdoptions.SSHFlags
+	targets    map[string]*sshutils.SSH
 	cmdoptions.IOStreams
 
 	component       string
@@ -137,56 +104,53 @@ type UpgradeOptions struct {
 	registry          string
 	registryConfig    *deliveryregistry.Config
 
+	stagingDir      string
 	platformVersion string
 	targetVersion   string
 }
 
 func NewUpgradeOptions(stream cmdoptions.IOStreams) *UpgradeOptions {
 	return &UpgradeOptions{
-		CliOpts:      cmdoptions.NewCliOptions(),
-		client:       nil,
-		SSHConfig:    sshutils.NewSSH(),
-		IOStreams:    stream,
-		deployConfig: cmdoptions.NewDeployOptions(),
+		stagingDir: "/var/lib/kubeclipper-upgrade/" + rand.Text(),
+		CliOpts:    cmdoptions.NewCliOptions(),
+		client:     nil,
+
+		IOStreams:  stream,
+		deployment: cmdoptions.NewDeployOptions(),
 	}
 }
 
 func NewCmdUpgrade(stream cmdoptions.IOStreams) *cobra.Command {
 	o := NewUpgradeOptions(stream)
 	cmd := &cobra.Command{
-		Use:                   "upgrade ( component ) ( --version vX.Y.Z | --manifest <file> ) [flags]",
+		Use:                   "upgrade COMPONENT (--version VERSION | --manifest FILE) [flags]",
 		DisableFlagsInUseLine: true,
-		Short:                 "upgrade kubeclipper platform or components from a release manifest",
+		Short:                 "Upgrade KubeClipper or one component",
 		Long:                  longDescription,
 		Example:               upgradeExample,
 		Args:                  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			utils.CheckErr(o.Complete())
-			utils.CheckErr(o.Validate(cmd, args))
-			utils.CheckErr(o.RunUpgrade())
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := o.Complete(args[0]); err != nil {
+				return err
+			}
+			if err := o.Validate(cmd, args); err != nil {
+				return err
+			}
+			return o.RunUpgrade()
 		},
 	}
-	cmd.Flags().StringVar(&o.version, "version", o.version, "Stable release version to upgrade to, e.g. v2.0.4; the release manifest is downloaded and checksum-verified")
+	o.sshFlags.AddFlags(cmd.Flags())
+	cmd.Flags().StringVar(&o.version, "version", o.version, "Target release version, e.g. v2.0.4")
 	cmd.Flags().StringVar(&o.releaseBaseURL, "release-base-url", o.releaseBaseURL,
 		"Release download base URL overriding KC_DOWNLOAD_URL and KCZONE")
-	cmd.Flags().StringVar(&o.packageRegistry, "package-registry", "", "package registry prefix overriding saved configuration and KCZONE")
-	cmd.Flags().StringVar(&o.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
-	cmd.Flags().StringVar(&o.manifestPath, "manifest", o.manifestPath, "Path to a local release manifest file; the supported path for offline Package Registries")
-	cmd.Flags().StringVar(&o.registryOpts.Scheme, "package-registry-scheme", o.registryOpts.Scheme,
-		"Package Registry transport scheme: https or http (default https)")
-	cmd.Flags().StringVar(&o.registryOpts.Username, "package-registry-username", o.registryOpts.Username,
-		"Package Registry username or robot account")
-	cmd.Flags().StringVar(&o.registryOpts.PasswordFile, "package-registry-password-file", o.registryOpts.PasswordFile,
-		"File containing the Package Registry password or token")
-	cmd.Flags().StringVar(&o.registryOpts.CAFile, "package-registry-ca-file", o.registryOpts.CAFile,
-		"PEM CA file used to verify the Package Registry")
-	cmd.Flags().BoolVar(&o.registryOpts.SkipTLSVerify, "package-registry-skip-tls-verify", o.registryOpts.SkipTLSVerify,
-		"Skip Package Registry TLS verification (not recommended)")
-
+	cmd.Flags().StringVar(&o.packageRegistry, "package-registry", "", "Package registry prefix overriding saved settings and KCZONE")
+	cmd.Flags().StringVar(&o.manifestPath, "manifest", o.manifestPath, "Path to a local release manifest")
+	cmdoptions.AddPackageRegistryFlags(cmd.Flags(), &o.registryOpts)
+	o.CliOpts.AddFlags(cmd.Flags())
 	return cmd
 }
 
-func (o *UpgradeOptions) Complete() error {
+func (o *UpgradeOptions) Complete(component string) error {
 	var err error
 	if err = o.CliOpts.Complete(); err != nil {
 		return err
@@ -196,21 +160,22 @@ func (o *UpgradeOptions) Complete() error {
 		return err
 	}
 
-	o.deployConfig, err = deploy.GetDeployConfig(context.Background(), o.client, true)
-	if err != nil {
-		return errors.WithMessage(err, "get online deploy-config failed")
+	if component == cmdoptions.UpgradeAll || component == cmdoptions.UpgradeAgent {
+		o.deployment, err = deploy.LoadInventory(context.Background(), o.client)
+	} else {
+		o.deployment, err = deploy.LoadStableServers(context.Background(), o.client)
 	}
-	// All node operations go through o.SSHConfig; without this wiring the
-	// empty default config makes sshutils fall back to running every command
-	// locally on the kcctl host while logging the target host names.
-	o.SSHConfig = o.deployConfig.SSHConfig
+	if err != nil {
+		return errors.WithMessage(err, "read platform inventory")
+	}
 	return nil
 }
 
+func (o *UpgradeOptions) access(host string) *sshutils.SSH {
+	return o.targets[host]
+}
+
 func (o *UpgradeOptions) Validate(cmd *cobra.Command, args []string) error {
-	if o.deployConfig.SSHConfig.PkFile == "" && o.deployConfig.SSHConfig.Password == "" {
-		return utils.UsageErrorf(cmd, "one of pkfile or password must be specified, please config it in %s", o.deployConfig.Config)
-	}
 	o.component = args[0]
 	switch o.component {
 	case cmdoptions.UpgradeServer, cmdoptions.UpgradeAgent, cmdoptions.UpgradeAll, cmdoptions.UpgradeConsole, cmdoptions.UpgradeKcctl:
@@ -225,6 +190,15 @@ func (o *UpgradeOptions) Validate(cmd *cobra.Command, args []string) error {
 		return utils.UsageErrorf(cmd, "exactly one of --version or --manifest must be specified")
 	}
 
+	if len(o.deployment.ServerIPs) == 0 {
+		return fmt.Errorf("no registered servers")
+	}
+	hosts := o.targetHosts()
+	targets, err := o.sshFlags.ValidatedTargets(hosts, nil, false)
+	if err != nil {
+		return err
+	}
+	o.targets = targets
 	if err := o.loadManifest(); err != nil {
 		return err
 	}
@@ -233,7 +207,7 @@ func (o *UpgradeOptions) Validate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	o.requiredArtifacts = required
-	o.registry = strings.TrimRight(o.manifest.Registries.Package, "/")
+	o.registry = strings.TrimRight(o.manifest.Registry, "/")
 	// The primary artifact decides the reported target version: the console
 	// version for a console-only upgrade, the platform version otherwise.
 	o.targetVersion = required[0].Component.Version
@@ -249,15 +223,12 @@ func (o *UpgradeOptions) Validate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	registryConfig, err := o.resolveRegistryConfig()
+	registryConfig, err := cmdoptions.ResolvePackageRegistry(o.registry, &o.registryOpts)
 	if err != nil {
 		return err
 	}
 	o.registryConfig = registryConfig
 
-	if len(o.deployConfig.ServerIPs)%2 == 0 {
-		return fmt.Errorf("server node must be odd number")
-	}
 	return nil
 }
 
@@ -287,12 +258,9 @@ func (o *UpgradeOptions) loadManifest() error {
 	if o.version != "" && manifest.Metadata.Version != o.version {
 		return fmt.Errorf("release version expected=%s actual=%s", o.version, manifest.Metadata.Version)
 	}
-	if err = manifest.LoadLock(context.Background(), o.lockPath, releasemanifest.Downloader{BaseURL: o.releaseBaseURL}, o.manifestPath == ""); err != nil {
-		return err
-	}
 	registry := o.packageRegistry
-	if registry == "" && o.deployConfig != nil {
-		registry = o.deployConfig.PackageRegistry
+	if registry == "" && o.deployment != nil {
+		registry = o.deployment.PackageRegistry
 	}
 	o.manifest, err = manifest.WithRegistry(registry)
 	return err
@@ -302,28 +270,22 @@ func (o *UpgradeOptions) loadManifest() error {
 // upgrade needs; "all" needs both packages. Missing artifacts fail here, in
 // Validate, before anything is fetched or stopped.
 func requiredArtifactsFor(component string, manifest *releasemanifest.Manifest) ([]*releasemanifest.Artifact, error) {
-	kcArtifact := manifest.BootstrapKubeClipperArtifact()
-	consoleArtifact := manifest.BootstrapConsoleArtifact()
+	names := []string{bootstrapPackageName}
 	switch component {
 	case cmdoptions.UpgradeConsole:
-		if consoleArtifact == nil {
-			return nil, fmt.Errorf("release manifest contains no bootstrap/console package artifact (console upgrade requires it)")
-		}
-		return []*releasemanifest.Artifact{consoleArtifact}, nil
+		names = []string{consolePackageName}
 	case cmdoptions.UpgradeAll:
-		if kcArtifact == nil {
-			return nil, fmt.Errorf("release manifest contains no bootstrap/kubeclipper package artifact")
-		}
-		if consoleArtifact == nil {
-			return nil, fmt.Errorf("release manifest contains no bootstrap/console package artifact (upgrade all requires it)")
-		}
-		return []*releasemanifest.Artifact{kcArtifact, consoleArtifact}, nil
-	default:
-		if kcArtifact == nil {
-			return nil, fmt.Errorf("release manifest contains no bootstrap/kubeclipper package artifact")
-		}
-		return []*releasemanifest.Artifact{kcArtifact}, nil
+		names = append(names, consolePackageName)
 	}
+	required := make([]*releasemanifest.Artifact, 0, len(names))
+	for _, name := range names {
+		artifact := manifest.BootstrapArtifact(name)
+		if artifact == nil {
+			return nil, fmt.Errorf("release manifest contains no bootstrap/%s package artifact", name)
+		}
+		required = append(required, artifact)
+	}
+	return required, nil
 }
 
 func (o *UpgradeOptions) checkVersionPolicy() error {
@@ -346,13 +308,6 @@ func evaluateVersionPolicy(platformVersion, targetVersion string) error {
 		logger.Warnf("cannot compare platform version %q with target %q; proceeding with upgrade", platformVersion, targetVersion)
 	}
 	return nil
-}
-
-func (o *UpgradeOptions) resolveRegistryConfig() (*deliveryregistry.Config, error) {
-	if o.registryOpts.Specified() {
-		return o.registryOpts.Resolve(o.registry)
-	}
-	return deliveryregistry.Resolve(o.registry)
 }
 
 type nodePlan struct {
@@ -409,7 +364,18 @@ func (o *UpgradeOptions) needsRole(role string) bool {
 // entrypoint, then the CLI the operator runs from these very nodes.
 var roleOrder = []string{roleServer, roleAgent, roleConsole, roleKcctl}
 
+func (o *UpgradeOptions) targetHosts() []string {
+	hosts := sets.NewString()
+	for _, role := range o.targetRoles() {
+		hosts.Insert(o.hostsForRole(role)...)
+	}
+	return hosts.List()
+}
 func (o *UpgradeOptions) RunUpgrade() error {
+	if err := sudo.CheckHosts(o.targetHosts(), o.targets, o.IOStreams, sshutils.SSHCmdWithSudo); err != nil {
+		return err
+	}
+
 	plan, err := o.buildRolloutPlan()
 	if err != nil {
 		return err
@@ -452,9 +418,9 @@ func (o *UpgradeOptions) buildRolloutPlan() (*rolloutPlan, error) {
 // console and the kcctl binary live on the server nodes.
 func (o *UpgradeOptions) hostsForRole(role string) []string {
 	if role == roleAgent {
-		return o.deployConfig.Agents.ListIP()
+		return o.deployment.Agents.ListIP()
 	}
-	return o.deployConfig.ServerIPs
+	return o.deployment.ServerIPs
 }
 
 // dedupNodes drops (role, host) duplicates from the rollout plan. A node may
@@ -491,7 +457,7 @@ func (o *UpgradeOptions) appendNode(plan *rolloutPlan, role, host string) error 
 }
 
 func (o *UpgradeOptions) probeNodeArch(host string) (string, error) {
-	result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, host, "uname -m")
+	result, err := sshutils.SSHCmdWithSudo(o.access(host), host, "uname -m")
 	if err != nil {
 		return "", fmt.Errorf("probe architecture on %s: %w", host, err)
 	}
@@ -513,7 +479,7 @@ func normalizeUnameArch(arch string) (string, error) {
 }
 
 func (o *UpgradeOptions) probeNodeVersion(host, role string) string {
-	result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, host, fmt.Sprintf("/usr/local/bin/%s version -o json", binaryForRole(role)))
+	result, err := sshutils.SSHCmdWithSudo(o.access(host), host, fmt.Sprintf("/usr/local/bin/%s version -o json", binaryForRole(role)))
 	if err != nil || result.ExitCode != 0 {
 		return ""
 	}
@@ -694,27 +660,9 @@ func (o *UpgradeOptions) fetchPlatformPackage(ctx context.Context, arch string) 
 // fetchPackageFiles downloads one bootstrap package for the given architecture
 // and returns its contents as a file-name -> local-path map.
 func (o *UpgradeOptions) fetchPackageFiles(ctx context.Context, artifact *releasemanifest.Artifact, arch string) (*deliveryfetcher.FetchResult, error) {
-	repository, tag, ok := strings.Cut(artifact.Target, ":")
-	if !ok || tag == "" {
-		return nil, fmt.Errorf("release manifest artifact target %q carries no tag", artifact.Target)
-	}
-	if tag != artifact.Component.Version {
-		return nil, fmt.Errorf("release manifest artifact tag %q does not match component version %q", tag, artifact.Component.Version)
-	}
-	indexer := deliveryindexer.NewRegistryPackageInventoryIndexerWithConfig(o.registryConfig)
-	var inventory *deliveryapis.PackageInventory
-	var err error
-	if o.manifest.Locked() {
-		inventory, err = o.manifest.LockedInventory(ctx, o.registryConfig, arch, []string{repository})
-	} else {
-		inventory, err = indexer.IndexPackageRepositories(ctx, o.registry, []string{repository})
-	}
+	entry, err := artifact.ResolvePackage(ctx, o.registryConfig, arch)
 	if err != nil {
-		return nil, fmt.Errorf("index package repository %s/%s: %w", o.registry, repository, err)
-	}
-	entry := selectPackageEntry(inventory, artifact.Component.Kind, artifact.Component.Name, artifact.Component.Version, arch)
-	if entry == nil {
-		return nil, fmt.Errorf("registry %s has no %s/%s package version %s for arch %s; sync the release bundle first", o.registry, artifact.Component.Kind, artifact.Component.Name, artifact.Component.Version, arch)
+		return nil, err
 	}
 	component := deliveryapis.ResolvedComponent{
 		Slot:      "upgrade-" + artifact.Component.Name,
@@ -742,21 +690,11 @@ func (o *UpgradeOptions) fetchPackageFiles(ctx context.Context, artifact *releas
 	return result, nil
 }
 
-func selectPackageEntry(inventory *deliveryapis.PackageInventory, kind, name, version, arch string) *deliveryapis.PackageEntry {
-	if inventory == nil {
-		return nil
-	}
-	for i := range inventory.Spec.Packages {
-		pkg := &inventory.Spec.Packages[i]
-		if pkg.Kind == kind && pkg.Name == name && pkg.Version == version && pkg.Arch == arch {
-			return pkg
-		}
-	}
-	return nil
-}
-
 func (o *UpgradeOptions) checkNodeReadiness(node *nodePlan) error {
-	result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, node.host, "df -Pm /usr/local | awk 'NR==2 {print $4}'")
+	if err := deploy.VerifyHost(o.deployment, node.host, o.access(node.host), sshutils.SSHCmdWithSudo); err != nil {
+		return err
+	}
+	result, err := sshutils.SSHCmdWithSudo(o.access(node.host), node.host, "df -Pm /usr/local | awk 'NR==2 {print $4}'")
 	if err != nil {
 		return fmt.Errorf("check disk space on %s: %w", node.host, err)
 	}
@@ -771,7 +709,12 @@ func (o *UpgradeOptions) checkNodeReadiness(node *nodePlan) error {
 		return fmt.Errorf("node %s has only %dMB free under /usr/local, at least %dMB is required", node.host, freeMB, minFreeDiskMB)
 	}
 	if node.role == roleServer && !o.nodeHealthzOK(node.host) {
-		return fmt.Errorf("healthz endpoint of server node %s is unreachable; fix connectivity to %s:%v/healthz before upgrading", node.host, node.host, o.deployConfig.ServerPort)
+		return fmt.Errorf(
+			"healthz endpoint of server node %s is unreachable; fix connectivity to %s:%v/healthz before upgrading",
+			node.host,
+			node.host,
+			o.deployment.ServerPort,
+		)
 	}
 	return nil
 }
@@ -825,11 +768,20 @@ func (o *UpgradeOptions) runRollout(plan *rolloutPlan, fetched map[string]archAr
 			err = fmt.Errorf("unsupported role %q", node.role)
 		}
 		if err != nil {
-			logger.Errorf("upgrade %s on %s failed: %v", node.role, node.host, err)
-			o.restoreNode(node.host, node.role)
+			logger.Errorf("upgrade %s on %s failed: %v (staging directory %s)", node.role, node.host, err, o.stagingDir)
+			var prep *prepareError
+			if errors.As(err, &prep) {
+				return fmt.Errorf("upgrade stopped before replacing %s on %s: %w", node.role, node.host, err)
+			}
+			if rollbackErr := o.restoreNode(node.host, node.role); rollbackErr != nil {
+				return fmt.Errorf("upgrade stopped at %s %s: %w; rollback failed: %w; inspect %s/backup before retrying",
+					node.role, node.host, err, rollbackErr, o.stagingDir)
+			}
 			// Keep the staging dir (and the backup inside it) so the failure
-			// scene stays inspectable; /tmp is cleared on reboot.
-			return fmt.Errorf("upgrade stopped at %s %s: %w; the node was restored to the previous binary, already upgraded nodes were not rolled back", node.role, node.host, err)
+			// scene stays inspectable.
+			return fmt.Errorf("upgrade stopped at %s %s: %w; the node was restored to the previous binary, "+
+				"already upgraded nodes were not rolled back",
+				node.role, node.host, err)
 		}
 		upgraded = append(upgraded, node)
 		logger.Infof("upgraded %s %s to %s", node.role, node.host, o.targetVersion)
@@ -845,31 +797,22 @@ func (o *UpgradeOptions) verifiesPlatform() bool {
 }
 
 func (o *UpgradeOptions) upgradeNodeBinary(host, role, localPath string) error {
-	if role == roleServer && o.manifest.Locked() {
-		if err := o.manifest.StageLock(func(local, remote string) error {
-			return o.SSHConfig.CopySudoWithTempDir(host, local, remote, upgradeStagingDir)
-		}); err != nil {
-			return err
-		}
-	}
 	binaryName := binaryForRole(role)
 	remoteBin := path.Join("/usr/local/bin", binaryName)
-	backupPath := path.Join(upgradeStagingDir, "backup", binaryName)
-	remotePath := path.Join(upgradeStagingDir, binaryName)
+	backupPath := path.Join(o.stagingDir, "backup", binaryName)
+	remotePath := path.Join(o.stagingDir, binaryName)
 	service := "kc-" + role
 
-	// Keep the first backup taken on this node: a repeated pass (a second
-	// invocation that raced past the skip check) must not replace the
-	// pre-upgrade binary with the already-upgraded one, or restore would
-	// roll forward instead of back.
+	prepare := []string{
+		fmt.Sprintf("mkdir -p %s", path.Join(o.stagingDir, "backup")),
+		fmt.Sprintf("cp -a %s %s", remoteBin, backupPath),
+	}
 	steps := []string{
-		fmt.Sprintf("mkdir -p %s", path.Join(upgradeStagingDir, "backup")),
 		fmt.Sprintf("systemctl stop %s", service),
-		fmt.Sprintf("[ -f %s ] || cp -a %s %s", backupPath, remoteBin, backupPath),
 		fmt.Sprintf("install -m 0755 %s %s", remotePath, remoteBin),
 		fmt.Sprintf("systemctl start %s", service),
 	}
-	return o.uploadAndRun(host, []string{localPath}, steps)
+	return o.uploadAndRun(host, []string{localPath}, prepare, steps)
 }
 
 // upgradeConsoleNode replaces the caddy binary and the kc-console web dist on
@@ -877,132 +820,95 @@ func (o *UpgradeOptions) upgradeNodeBinary(host, role, localPath string) error {
 // whose top-level directory is named kc-console; it is extracted under
 // dist-extract/ to avoid the archive/extracted-dir name clash in staging.
 func (o *UpgradeOptions) upgradeConsoleNode(host string, artifacts archArtifacts) error {
-	backupDir := path.Join(upgradeStagingDir, "backup")
+	backupDir := path.Join(o.stagingDir, "backup")
 	backupCaddy := path.Join(backupDir, consoleBinaryName)
 	backupDist := path.Join(backupDir, "dist.tar")
 	remoteCaddy := path.Join("/usr/local/bin", consoleBinaryName)
-	extractDir := path.Join(upgradeStagingDir, "dist-extract")
-	steps := []string{
+	extractDir := path.Join(o.stagingDir, "dist-extract")
+	prepare := []string{
 		fmt.Sprintf("mkdir -p %s", backupDir),
+		fmt.Sprintf("cp -a %s %s", remoteCaddy, backupCaddy),
+		fmt.Sprintf("tar -cf %s -C /etc/kc-console dist", backupDist),
+	}
+	steps := []string{
 		"systemctl stop kc-console",
-		fmt.Sprintf("[ -f %s ] || cp -a %s %s", backupCaddy, remoteCaddy, backupCaddy),
-		fmt.Sprintf("[ -f %s ] || tar -cf %s -C /etc/kc-console dist", backupDist, backupDist),
-		fmt.Sprintf("install -m 0755 %s %s", path.Join(upgradeStagingDir, consoleBinaryName), remoteCaddy),
-		fmt.Sprintf("rm -rf %s && mkdir -p %s && tar -xf %s -C %s", extractDir, extractDir, path.Join(upgradeStagingDir, consoleDistName), extractDir),
+		fmt.Sprintf("install -m 0755 %s %s", path.Join(o.stagingDir, consoleBinaryName), remoteCaddy),
+		fmt.Sprintf("rm -rf %s && mkdir -p %s && tar -xf %s -C %s", extractDir, extractDir, path.Join(o.stagingDir, consoleDistName), extractDir),
 		fmt.Sprintf("rm -rf /etc/kc-console/dist && cp -a %s/%s /etc/kc-console/dist", extractDir, consoleDistName),
 		"systemctl start kc-console",
 	}
-	return o.uploadAndRun(host, []string{artifacts.caddyPath, artifacts.distPath}, steps)
+	return o.uploadAndRun(host, []string{artifacts.caddyPath, artifacts.distPath}, prepare, steps)
 }
 
 // upgradeKcctlNode swaps /usr/local/bin/kcctl in place; there is no service to
 // restart — the next kcctl invocation picks the binary up.
 func (o *UpgradeOptions) upgradeKcctlNode(host string, artifacts archArtifacts) error {
-	backupPath := path.Join(upgradeStagingDir, "backup", kcctlBinaryName)
+	backupPath := path.Join(o.stagingDir, "backup", kcctlBinaryName)
 	remoteBin := path.Join("/usr/local/bin", kcctlBinaryName)
-	steps := []string{
-		fmt.Sprintf("mkdir -p %s", path.Join(upgradeStagingDir, "backup")),
-		fmt.Sprintf("[ -f %s ] || cp -a %s %s", backupPath, remoteBin, backupPath),
-		fmt.Sprintf("install -m 0755 %s %s", path.Join(upgradeStagingDir, kcctlBinaryName), remoteBin),
+	prepare := []string{
+		fmt.Sprintf("mkdir -p %s", path.Join(o.stagingDir, "backup")),
+		fmt.Sprintf("cp -a %s %s", remoteBin, backupPath),
 	}
-	return o.uploadAndRun(host, []string{artifacts.kcctlPath}, steps)
+	steps := []string{
+		fmt.Sprintf("install -m 0755 %s %s", path.Join(o.stagingDir, kcctlBinaryName), remoteBin),
+	}
+	return o.uploadAndRun(host, []string{artifacts.kcctlPath}, prepare, steps)
 }
 
-// uploadAndRun uploads the fetched files into the staging dir and runs the
-// remote steps, reporting the failing step with its command on error.
-func (o *UpgradeOptions) uploadAndRun(host string, localPaths []string, steps []string) error {
+// Preparation failures leave the running service untouched. In particular,
+// an upload failure must never restore a backup from an earlier invocation.
+type prepareError struct{ error }
+
+func (e *prepareError) Unwrap() error { return e.error }
+
+func (o *UpgradeOptions) uploadAndRun(host string, localPaths, prepare, steps []string) error {
 	for _, localPath := range localPaths {
-		if err := utils.SendPackageV2(o.SSHConfig, localPath, []string{host}, upgradeStagingDir, nil, nil); err != nil {
-			return fmt.Errorf("upload %s to %s: %w", path.Base(localPath), host, err)
+		if err := utils.SendPackageV2(o.access(host), localPath, []string{host}, o.stagingDir, nil, nil); err != nil {
+			return &prepareError{fmt.Errorf("upload %s to %s: %w", path.Base(localPath), host, err)}
 		}
 	}
+	if err := o.runSteps(host, prepare); err != nil {
+		return &prepareError{err}
+	}
+	return o.runSteps(host, steps)
+}
+
+func (o *UpgradeOptions) runSteps(host string, steps []string) error {
 	for i, cmd := range steps {
-		result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, host, cmd)
-		if err == nil && result.ExitCode != 0 {
-			err = fmt.Errorf("exit %d: %s", result.ExitCode, strings.TrimSpace(result.Stderr))
-		}
-		if err != nil {
-			return fmt.Errorf("step %d/%d (%s): %w", i+1, len(steps), cmd, err)
+		if _, err := sshutils.SSHCmdWithSudo(o.access(host), host, cmd); err != nil {
+			return fmt.Errorf("step %d/%d: %w", i+1, len(steps), err)
 		}
 	}
 	return nil
 }
 
-func (o *UpgradeOptions) restoreNode(host, role string) {
-	switch role {
-	case roleConsole:
-		o.restoreConsole(host)
-	case roleKcctl:
-		o.restoreKcctl(host)
-	default:
-		o.restoreNodeBinary(host, role)
+func (o *UpgradeOptions) restoreNode(host, role string) error {
+	binary := binaryForRole(role)
+	backupDir := path.Join(o.stagingDir, "backup")
+	steps := []string{fmt.Sprintf("install -m 0755 %s /usr/local/bin/%s", path.Join(backupDir, binary), binary)}
+	if role == roleConsole {
+		dist := path.Join(backupDir, "dist.tar")
+		steps = append(steps, fmt.Sprintf("tar -tf %s >/dev/null && rm -rf /etc/kc-console/dist && tar -xf %s -C /etc/kc-console", dist, dist))
 	}
-}
-
-func (o *UpgradeOptions) restoreNodeBinary(host, role string) {
-	binaryName := binaryForRole(role)
-	backupPath := path.Join(upgradeStagingDir, "backup", binaryName)
-	remoteBin := path.Join("/usr/local/bin", binaryName)
-	service := "kc-" + role
-	for _, cmd := range []string{
-		fmt.Sprintf("install -m 0755 %s %s", backupPath, remoteBin),
-		fmt.Sprintf("systemctl restart %s", service),
-	} {
-		result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, host, cmd)
-		if err == nil && result.ExitCode != 0 {
-			err = fmt.Errorf("exit %d: %s", result.ExitCode, strings.TrimSpace(result.Stderr))
-		}
-		if err != nil {
-			logger.Errorf("restore %s on %s failed: %v (backup kept at %s, restore manually)", binaryName, host, err, backupPath)
-			return
-		}
+	if role != roleKcctl {
+		steps = append(steps, "systemctl restart kc-"+role)
 	}
-	logger.Infof("restored previous %s on %s", binaryName, host)
-}
-
-func (o *UpgradeOptions) restoreConsole(host string) {
-	backupCaddy := path.Join(upgradeStagingDir, "backup", consoleBinaryName)
-	backupDist := path.Join(upgradeStagingDir, "backup", "dist.tar")
-	for _, cmd := range []string{
-		// guarded: a failure before the backup steps left nothing to restore
-		fmt.Sprintf("if [ -f %s ]; then install -m 0755 %s /usr/local/bin/%s; fi", backupCaddy, backupCaddy, consoleBinaryName),
-		fmt.Sprintf("if [ -f %s ]; then rm -rf /etc/kc-console/dist && tar -xf %s -C /etc/kc-console; fi", backupDist, backupDist),
-		"systemctl restart kc-console",
-	} {
-		result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, host, cmd)
-		if err == nil && result.ExitCode != 0 {
-			err = fmt.Errorf("exit %d: %s", result.ExitCode, strings.TrimSpace(result.Stderr))
-		}
-		if err != nil {
-			logger.Errorf("restore kc-console on %s failed: %v (backups kept at %s and %s, restore manually)", host, err, backupCaddy, backupDist)
-			return
-		}
-	}
-	logger.Infof("restored previous caddy and web dist on %s", host)
-}
-
-func (o *UpgradeOptions) restoreKcctl(host string) {
-	backupPath := path.Join(upgradeStagingDir, "backup", kcctlBinaryName)
-	cmd := fmt.Sprintf("if [ -f %s ]; then install -m 0755 %s /usr/local/bin/%s; fi", backupPath, backupPath, kcctlBinaryName)
-	result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, host, cmd)
-	if err == nil && result.ExitCode != 0 {
-		err = fmt.Errorf("exit %d: %s", result.ExitCode, strings.TrimSpace(result.Stderr))
-	}
-	if err != nil {
-		logger.Errorf("restore %s on %s failed: %v (backup kept at %s, restore manually)", kcctlBinaryName, host, err, backupPath)
-		return
-	}
-	logger.Infof("restored previous %s on %s", kcctlBinaryName, host)
+	return o.runSteps(host, steps)
 }
 
 func (o *UpgradeOptions) nodeHealthzOK(host string) bool {
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // health probe mirrors kcctl deploy behavior for self-signed platform certs
 	client := &http.Client{Transport: tr, Timeout: nodeHealthzTimeout}
-	scheme := "https"
-	if !o.deployConfig.TLS {
-		scheme = "http"
+	req, err := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		fmt.Sprintf("https://%s:%v/healthz", host, o.deployment.ServerPort),
+		http.NoBody,
+	)
+	if err != nil {
+		return false
 	}
-	resp, err := client.Get(fmt.Sprintf("%s://%s:%v/healthz", scheme, host, o.deployConfig.ServerPort))
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -1031,7 +937,7 @@ func (o *UpgradeOptions) waitAgentActive(host string) error {
 	ticker := time.NewTicker(nodeHealthzTick)
 	defer ticker.Stop()
 	for {
-		result, err := sshutils.SSHCmdWithSudo(o.SSHConfig, host, "systemctl is-active kc-agent")
+		result, err := sshutils.SSHCmdWithSudo(o.access(host), host, "systemctl is-active kc-agent")
 		if err == nil && result.ExitCode == 0 && strings.TrimSpace(result.Stdout) == "active" {
 			return nil
 		}
@@ -1047,7 +953,16 @@ func (o *UpgradeOptions) waitAgentActive(host string) error {
 // serving the frontend.
 func (o *UpgradeOptions) consoleOK(host string) bool {
 	client := &http.Client{Timeout: nodeHealthzTimeout}
-	resp, err := client.Get(fmt.Sprintf("http://%s:%v/", host, o.deployConfig.ConsolePort))
+	req, err := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		fmt.Sprintf("http://%s:%v/", host, o.deployment.ConsolePort),
+		http.NoBody,
+	)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -1065,7 +980,12 @@ func (o *UpgradeOptions) waitConsoleHealthy(host string) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("console on %s did not become healthy within %s (probing http port %v)", host, nodeHealthzWait, o.deployConfig.ConsolePort)
+			return fmt.Errorf(
+				"console on %s did not become healthy within %s (probing http port %v)",
+				host,
+				nodeHealthzWait,
+				o.deployment.ConsolePort,
+			)
 		}
 		<-ticker.C
 	}
@@ -1094,16 +1014,11 @@ func (o *UpgradeOptions) cleanup(plan *rolloutPlan) error {
 }
 
 func (o *UpgradeOptions) cleanupNodes(nodes []nodePlan) error {
-	hosts := make([]string, 0, len(nodes))
+	hosts := sets.NewString()
 	for _, node := range nodes {
-		hosts = append(hosts, node.host)
+		hosts.Insert(node.host)
 	}
-	if len(hosts) == 0 {
-		return nil
-	}
-	cmd := fmt.Sprintf("rm -rf %s", upgradeStagingDir)
-	if err := sshutils.CmdBatchWithSudo(o.SSHConfig, hosts, cmd, sshutils.DefaultWalk); err != nil {
-		return fmt.Errorf("clean staging dir on upgraded nodes: %w", err)
-	}
-	return nil
+	return sshutils.RunOnHosts("clean upgrade staging", hosts.List(), func(host string) error {
+		return sshutils.DefaultWalk(sshutils.SSHCmdWithSudo(o.access(host), host, "rm -rf "+o.stagingDir))
+	})
 }

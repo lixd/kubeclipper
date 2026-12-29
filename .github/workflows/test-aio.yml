@@ -25,7 +25,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
-      KC_CONSOLE_RELEASE_REPOSITORY: ${{ vars.KC_CONSOLE_RELEASE_REPOSITORY || format('{0}/console', github.repository_owner) }}
       KC_E2E_DEPENDENCY_URL: ${{ inputs.dependency_manifest_url || vars.KC_E2E_DEPENDENCY_MANIFEST_URL }}
       KC_E2E_DEPENDENCY_SHA256: ${{ inputs.dependency_manifest_sha256 || vars.KC_E2E_DEPENDENCY_MANIFEST_SHA256 }}
 
@@ -48,7 +47,7 @@ jobs:
           path = pathlib.Path("pkg/delivery/releasemanifest/embedded/release-manifest.yaml").resolve()
           inventory = yaml.safe_load(path.read_text())
           registry = "127.0.0.1:5000"
-          inventory["registries"] = {"package": registry, "image": registry}
+          inventory["registry"] = registry
           dependencies = set()
           if os.environ.get("KC_E2E_DEPENDENCY_URL"):
               dependencies = {("k8s", "v1.37.4"), ("k8s", "v1.38.0"), ("containerd", "2.3.8"),
@@ -58,11 +57,14 @@ jobs:
               c = artifact["component"]
               if artifact["type"] != "package-image" or (c["kind"] != "bootstrap" and (c["name"], c["version"]) not in dependencies):
                   continue
+              if c["name"] == "console":
+                  fixture = yaml.safe_load(pathlib.Path("test/e2e/oci/bootstrap-fixtures.yaml").read_text())
+                  c["version"] = fixture["console"]["version"]
+                  artifact["target"] = "package-console:" + c["version"]
               artifact["platforms"] = ["linux/amd64"]
-              artifact["source"] = registry + "/" + artifact["target"]
               selected.append(artifact)
           inventory["artifacts"] = selected
-          # Build the CLI, Server and lock tool with the same test inventory, without
+          # Build the CLI and Server with the same test inventory, without
           # dirtying the checkout used for bootstrap binary provenance checks.
           tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
           fixture = tmp / "aio-manifest.yaml"
@@ -89,39 +91,20 @@ jobs:
           import re
           import yaml
 
-          with open('packaging/resources.yaml', encoding='utf-8') as stream:
-              revision = yaml.safe_load(stream)['bootstrap']['consoleSourceRevision']
+          with open('test/e2e/oci/bootstrap-fixtures.yaml', encoding='utf-8') as stream:
+              bootstrap = yaml.safe_load(stream)['console']
+          revision = bootstrap['revision']
+          repo = bootstrap['repository']
+          if not re.fullmatch(r'[a-z0-9-]+/console', repo):
+              raise SystemExit('invalid Console repository')
           if not re.fullmatch(r'[0-9a-f]{40}', revision):
-              raise SystemExit('consoleSourceRevision must be a full Git commit')
+              raise SystemExit('revision must be a full Git commit')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
+              stream.write(f'repository={repo}\n')
               stream.write(f'revision={revision}\n')
           PY
 
-      - name: Checkout pinned Console source
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ env.KC_CONSOLE_RELEASE_REPOSITORY }}
-          ref: ${{ steps.console.outputs.revision }}
-          path: dist/.console-source
-          fetch-depth: 1
-
-      - name: Set up Node for Console
-        uses: actions/setup-node@v4
-        with:
-          node-version: '18.20.8'
-
-      - name: Build pinned Console archive
-        env:
-          EXPECTED_REVISION: ${{ steps.console.outputs.revision }}
-        run: |
-          set -euo pipefail
-          cd dist/.console-source
-          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
-          corepack enable
-          yarn install --frozen-lockfile
-          bash -e build.sh true
-          tar -czf "$RUNNER_TEMP/kc-console.tar.gz" -C dist .
-          echo "KC_CONSOLE_ARCHIVE=$RUNNER_TEMP/kc-console.tar.gz" >> "$GITHUB_ENV"
+      - uses: imjasonh/setup-crane@v0.7
 
       - name: Start local OCI Registry
         run: |
@@ -153,7 +136,7 @@ jobs:
           printf '%s\n' '{"registry":"127.0.0.1:5000","scheme":"http"}' > "$RUNNER_TEMP/package-registry.json"
           echo "KC_PACKAGE_REGISTRY_CONFIG=$RUNNER_TEMP/package-registry.json" >> "$GITHUB_ENV"
 
-      - name: Publish bootstrap package images
+      - name: Publish KC core and import pinned bootstrap packages
         env:
           KC_SOURCE_REVISION: ${{ github.sha }}
           KC_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -162,17 +145,9 @@ jobs:
           mkdir -p "$tools_dir"
           go build -o "$tools_dir/oci-publish" ./tools/oci-publish
           export KC_OCI_PUBLISH_BIN="$tools_dir/oci-publish"
-          scripts/open-packaging/publish-bootstrap-kubeclipper.sh \
+          scripts/release/publish-core.sh \
             --registry-prefix 127.0.0.1:5000 --version "$KUBE_GIT_VERSION" --arch amd64
-          bootstrap_version() {
-            python3 -c 'import sys, yaml; print(yaml.safe_load(open("packaging/resources.yaml"))["bootstrap"][sys.argv[1]])' "$1"
-          }
-          scripts/open-packaging/publish-bootstrap-etcd.sh \
-            --registry-prefix 127.0.0.1:5000 --version "$(bootstrap_version etcdVersion)" --arch amd64
-          scripts/open-packaging/publish-bootstrap-console.sh \
-            --registry-prefix 127.0.0.1:5000 --version "$(bootstrap_version consoleVersion)" --arch amd64
-          scripts/open-packaging/publish-bootstrap-registry.sh \
-            --registry-prefix 127.0.0.1:5000 --version "$(bootstrap_version registryVersion)" --arch amd64
+          python3 test/e2e/oci/import-bootstrap.py "$RUNNER_TEMP/aio-manifest.yaml"
 
       - name: Import AIO runtime dependencies
         if: env.KC_E2E_DEPENDENCY_URL != '' || env.KC_E2E_DEPENDENCY_SHA256 != ''
@@ -192,11 +167,6 @@ jobs:
           bash test/e2e/oci/registry-contracts.sh ./dist/kcctl 127.0.0.1:5000 v1.37.4 \
             | tee dist/oci-evidence/registry-contracts.log
 
-      - name: Lock local AIO package digests
-        run: |
-          go run ./tools/release-lock --manifest "$RUNNER_TEMP/aio-manifest.yaml" \
-            > "$RUNNER_TEMP/aio-lock.yaml"
-
       - name: Deploy KubeClipper from OCI
         run: |
           set -euo pipefail
@@ -215,7 +185,6 @@ jobs:
           )"
           sudo cp ./dist/kcctl /usr/local/bin/kcctl
           sudo kcctl deploy \
-            --release-lock "$RUNNER_TEMP/aio-lock.yaml" \
             --package-registry 127.0.0.1:5000 \
             --package-registry-scheme http \
             --ip-detect "interface=$interface_pattern" \
@@ -295,6 +264,19 @@ jobs:
             | tee dist/oci-evidence/ginkgo.log
           grep -Eq '1 Passed.*0 Failed' dist/oci-evidence/ginkgo.log
 
+      - name: Enable DNS management for OCI DNS tests
+        if: ${{ steps.lifecycle.outcome == 'success' && inputs.extended_ginkgo }}
+        run: |
+          config=/etc/kubeclipper-server/kubeclipper-server.yaml
+          sudo sed -i '/^dnsManagement:/d' "$config"
+          printf '\ndnsManagement: true\n' | sudo tee -a "$config" >/dev/null
+          sudo systemctl restart kc-server
+          for _ in $(seq 1 30); do
+            if kcctl get node >/dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          kcctl get node
+
       - name: Run extended OCI AIO Ginkgo cases
         if: ${{ steps.lifecycle.outcome == 'success' && inputs.extended_ginkgo }}
         env:
@@ -308,6 +290,21 @@ jobs:
           KC_E2E_SERVER_CA_FILE: /etc/kc-console/pki/ca.crt
         run: bash test/e2e/oci/run-aio-ginkgo.sh ./dist/e2e.test dist/oci-evidence
 
+      - name: Checkout Console browser tests
+        if: steps.lifecycle.outcome == 'success' || steps.lifecycle.outcome == 'failure'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.console.outputs.repository }}
+          ref: ${{ steps.console.outputs.revision }}
+          path: dist/.console-source
+          persist-credentials: false
+
+      - name: Set up Node for Console tests
+        if: steps.lifecycle.outcome == 'success' || steps.lifecycle.outcome == 'failure'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '18.20.8'
+
       - name: Run the pinned Console against the same platform
         if: ${{ !cancelled() && env.CYPRESS_ociNodeID != '' && (steps.lifecycle.outcome == 'success' || steps.lifecycle.outcome == 'failure') }}
         working-directory: dist/.console-source
@@ -320,11 +317,14 @@ jobs:
           CYPRESS_ociKubernetesVersion: v1.37.4
           CYPRESS_ociUpgradeVersion: v1.38.0
           CYPRESS_ociImageRegistry: kc-package-registry
-        run: npm run test:e2e:oci
+        run: |
+          corepack enable
+          yarn install --frozen-lockfile
+          npm run test:e2e:oci
 
       - name: Upload OCI lifecycle evidence
         if: always() && env.KC_E2E_DEPENDENCY_URL != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: oci-aio-evidence
           path: |
@@ -335,8 +335,8 @@ jobs:
       - name: Clean test environment
         if: always()
         run: |
-          if sudo test -f /root/.kc/deploy-config.yaml; then
-            sudo kcctl clean --all --force --assumeyes
+          if sudo test -f /root/.kc/config; then
+            sudo kcctl clean --all -y
           fi
 
       - name: Remove local OCI Registry

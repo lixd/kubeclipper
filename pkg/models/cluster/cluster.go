@@ -20,6 +20,7 @@ package cluster
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -177,6 +178,20 @@ func (c *clusterOperator) GetNodeEx(ctx context.Context, name string, resourceVe
 		return nil, err
 	}
 	return node.(*v1.Node), nil
+}
+
+func (c *clusterOperator) DeleteNodeBound(ctx context.Context, name, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("empty node UID")
+	}
+	id := types.UID(uid)
+	_, _, err := c.nodeStorage.Delete(
+		ctx,
+		name,
+		rest.ValidateAllObjectFunc,
+		&metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &id}},
+	)
+	return err
 }
 
 func (c *clusterOperator) DeleteNode(ctx context.Context, name string) error {
@@ -929,16 +944,16 @@ func RegistryFuzzyFilter(obj runtime.Object, q *query.Query) []runtime.Object {
 		return nil
 	}
 	objs := make([]runtime.Object, 0, len(registries.Items))
-	for index, template := range registries.Items {
-		template = strutil.HiddenPassword(template)
+	for i := range registries.Items {
 		selected := true
 		for k, v := range q.FuzzySearch {
-			if !models.ObjectMetaFilter(template.ObjectMeta, k, v) {
+			if !models.ObjectMetaFilter(registries.Items[i].ObjectMeta, k, v) {
 				selected = false
 			}
 		}
 		if selected {
-			objs = append(objs, &registries.Items[index])
+			visible := strutil.HiddenPassword(registries.Items[i])
+			objs = append(objs, &visible)
 		}
 	}
 	return objs

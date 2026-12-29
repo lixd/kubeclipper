@@ -81,18 +81,18 @@ func TestReleaseVerifierPlatforms(t *testing.T) {
 					prefix := strings.TrimPrefix(server.URL, "http://") + "/release"
 					bootstrap := Artifact{Type: ArtifactTypePackage,
 						Component: Component{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.11"},
-						Target:    "package-v2-bootstrap-kubeclipper:v2.0.11", Platforms: []string{PlatformAMD64, PlatformARM64}}
-					bootstrap.Source = prefix + "/" + bootstrap.Target
+						Target:    "package-kubeclipper:v2.0.11", Platforms: []string{PlatformAMD64, PlatformARM64}}
+
 					manifest := &Manifest{APIVersion: APIVersion, Kind: Kind,
-						Metadata:   Metadata{Name: "verifier", Version: "v2.0.11"},
-						Registries: Registries{Package: prefix, Image: prefix}, Artifacts: []Artifact{bootstrap}}
+						Metadata: Metadata{Name: "verifier", Version: "v2.0.11"},
+						Registry: prefix, Artifacts: []Artifact{bootstrap}}
 					target := bootstrap.Target
 					if test.kind == ArtifactTypeRuntime {
 						require.NoError(t, writeContent(prefix+"/"+bootstrap.Target, packages, []crane.Option{crane.Insecure}))
 						target = "pause:3.10"
 						manifest.Artifacts = append(manifest.Artifacts, Artifact{Type: ArtifactTypeRuntime,
 							Component: Component{Kind: "k8s", Name: "k8s", Version: "v1.37.0"},
-							Source:    prefix + "/" + target, Target: target, Platforms: test.platforms})
+							Target:    target, Platforms: test.platforms})
 					} else {
 						manifest.Artifacts[0].Platforms = test.platforms
 					}
@@ -102,7 +102,7 @@ func TestReleaseVerifierPlatforms(t *testing.T) {
 					require.NoError(t, err)
 					file := filepath.Join(t.TempDir(), "release.yaml")
 					require.NoError(t, os.WriteFile(file, data, 0600))
-					args := []string{"../../../scripts/open-packaging/verify-release-manifest.sh",
+					args := []string{"../../../scripts/release/verify-release-manifest.sh",
 						"--manifest", file, "--registry", prefix, "--tool", tool, "--insecure"}
 					if test.arch != "" {
 						args = append(args, "--arch", test.arch)

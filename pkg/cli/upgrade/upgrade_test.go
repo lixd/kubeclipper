@@ -20,6 +20,7 @@ package upgrade
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -46,33 +47,27 @@ metadata:
   name: kubeclipper
   version: v2.0.3
   sourceRevision: b23a9ab2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-registries:
-  package: registry.internal:5000
-  image: registry.internal:5000
+registry: registry.internal:5000
 artifacts:
   - type: package-image
     component:
       kind: bootstrap
       name: kubeclipper
       version: v2.0.3-rc.4
-    source: registry.internal:5000/package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
-    target: package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
+    target: package-kubeclipper:v2.0.3-rc.4
     platforms:
       - linux/amd64
       - linux/arm64
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
     sourceRevision: b23a9ab2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   - type: package-image
     component:
       kind: bootstrap
       name: console
       version: v2.0.3-rc.4
-    source: registry.internal:5000/package-v2-bootstrap-console:v2.0.3-rc.4
-    target: package-v2-bootstrap-console:v2.0.3-rc.4
+    target: package-console:v2.0.3-rc.4
     platforms:
       - linux/amd64
       - linux/arm64
-    digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
     sourceRevision: b23a9ab2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 `
 
@@ -92,21 +87,17 @@ metadata:
   name: kubeclipper
   version: v2.0.3
   sourceRevision: b23a9ab2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-registries:
-  package: registry.internal:5000
-  image: registry.internal:5000
+registry: registry.internal:5000
 artifacts:
   - type: package-image
     component:
       kind: bootstrap
       name: kubeclipper
       version: v2.0.3-rc.4
-    source: registry.internal:5000/package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
-    target: package-v2-bootstrap-kubeclipper:v2.0.3-rc.4
+    target: package-kubeclipper:v2.0.3-rc.4
     platforms:
       - linux/amd64
       - linux/arm64
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
     sourceRevision: b23a9ab2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 `
 
@@ -147,38 +138,16 @@ func TestNormalizeUnameArch(t *testing.T) {
 	}
 }
 
-func TestSelectPackageEntry(t *testing.T) {
-	inventory := &deliveryapis.PackageInventory{}
-	inventory.Spec.Packages = append(inventory.Spec.Packages,
-		deliveryapis.PackageEntry{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.3-rc.4", Arch: "amd64"},
-		deliveryapis.PackageEntry{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.3-rc.4", Arch: "arm64"},
-		deliveryapis.PackageEntry{Kind: "bootstrap", Name: "etcd", Version: "v2.0.3-rc.4", Arch: "amd64"},
-		deliveryapis.PackageEntry{Kind: "bootstrap", Name: "kubeclipper", Version: "v2.0.2", Arch: "amd64"},
-	)
-	if entry := selectPackageEntry(inventory, "bootstrap", "kubeclipper", "v2.0.3-rc.4", "arm64"); entry == nil || entry.Arch != "arm64" {
-		t.Fatalf("expected arm64 entry, got %+v", entry)
-	}
-	if entry := selectPackageEntry(inventory, "bootstrap", "kubeclipper", "v9.9.9", "amd64"); entry != nil {
-		t.Fatalf("missing version must not resolve, got %+v", entry)
-	}
-	if entry := selectPackageEntry(inventory, "bootstrap", "console", "v2.0.3-rc.4", "amd64"); entry != nil {
-		t.Fatalf("different package name must not resolve, got %+v", entry)
-	}
-	if entry := selectPackageEntry(nil, "bootstrap", "kubeclipper", "v2.0.3-rc.4", "amd64"); entry != nil {
-		t.Fatalf("nil inventory must not resolve, got %+v", entry)
-	}
-}
-
 func TestBootstrapConsoleArtifact(t *testing.T) {
 	manifest := parseTestManifest(t)
-	artifact := manifest.BootstrapConsoleArtifact()
+	artifact := manifest.BootstrapArtifact("console")
 	if artifact == nil {
 		t.Fatal("bootstrap/console artifact not found")
 	}
 	if artifact.Component.Name != "console" || artifact.Component.Version != "v2.0.3-rc.4" {
 		t.Fatalf("unexpected console artifact component %+v", artifact.Component)
 	}
-	if artifact.Target != "package-v2-bootstrap-console:v2.0.3-rc.4" {
+	if artifact.Target != "package-console:v2.0.3-rc.4" {
 		t.Fatalf("unexpected artifact target %q", artifact.Target)
 	}
 }
@@ -255,26 +224,26 @@ func parseBareManifest(t *testing.T) *releasemanifest.Manifest {
 
 func TestBootstrapKubeClipperArtifact(t *testing.T) {
 	manifest := parseTestManifest(t)
-	artifact := manifest.BootstrapKubeClipperArtifact()
+	artifact := manifest.BootstrapArtifact("kubeclipper")
 	if artifact == nil {
 		t.Fatal("bootstrap/kubeclipper artifact not found")
 	}
 	if artifact.Component.Version != "v2.0.3-rc.4" {
 		t.Fatalf("unexpected component version %q", artifact.Component.Version)
 	}
-	if artifact.Target != "package-v2-bootstrap-kubeclipper:v2.0.3-rc.4" {
+	if artifact.Target != "package-kubeclipper:v2.0.3-rc.4" {
 		t.Fatalf("unexpected artifact target %q", artifact.Target)
 	}
 }
 
 func TestManifestArtifactKeepsTargetPathAndTag(t *testing.T) {
-	// The upgrade consumes registries.package + artifact.target verbatim so a
+	// The upgrade consumes registry + artifact.target verbatim so a
 	// synced bundle keeps its repository path and pinned tag: the registry
 	// prefix is only mapped, never re-resolved to a different tag.
 	manifest := parseTestManifest(t)
-	artifact := manifest.BootstrapKubeClipperArtifact()
-	wantRef := manifest.Registries.Package + "/" + artifact.Target
-	if wantRef != "registry.internal:5000/package-v2-bootstrap-kubeclipper:v2.0.3-rc.4" {
+	artifact := manifest.BootstrapArtifact("kubeclipper")
+	wantRef := manifest.Registry + "/" + artifact.Target
+	if wantRef != "registry.internal:5000/package-kubeclipper:v2.0.3-rc.4" {
 		t.Fatalf("target reference %q does not keep the manifest repository path and tag", wantRef)
 	}
 	if !strings.Contains(artifact.Target, ":") {
@@ -370,12 +339,12 @@ func TestLoadManifestUsesDomesticRegistryAndExplicitOverride(t *testing.T) {
 		{"docker.io/kubeclipper", "harbor.example.com/saved", "docker.io/kubeclipper"},
 	} {
 		o := &UpgradeOptions{version: "v2.0.3", packageRegistry: test.explicit,
-			deployConfig: &cmdoptions.DeployConfig{PackageRegistry: test.saved}}
+			deployment: &cmdoptions.Deployment{PackageRegistry: test.saved}}
 		if err := o.loadManifest(); err != nil {
 			t.Fatal(err)
 		}
-		if o.manifest.Registries.Package != test.want {
-			t.Fatalf("manifest registry = %s, want %s", o.manifest.Registries.Package, test.want)
+		if o.manifest.Registry != test.want {
+			t.Fatalf("manifest registry = %s, want %s", o.manifest.Registry, test.want)
 		}
 	}
 }
@@ -389,7 +358,7 @@ func TestLocalManifestUsesSavedOfflineRegistry(t *testing.T) {
 	for _, explicit := range []string{"", "docker.io/kubeclipper"} {
 		saved := "offline.local:5000/kubeclipper"
 		o := &UpgradeOptions{manifestPath: file, packageRegistry: explicit,
-			deployConfig: &cmdoptions.DeployConfig{PackageRegistry: saved}}
+			deployment: &cmdoptions.Deployment{PackageRegistry: saved}}
 		if err := o.loadManifest(); err != nil {
 			t.Fatal(err)
 		}
@@ -397,14 +366,20 @@ func TestLocalManifestUsesSavedOfflineRegistry(t *testing.T) {
 		if explicit != "" {
 			want = explicit
 		}
-		if got := o.manifest.Registries.Package; got != want {
+		if got := o.manifest.Registry; got != want {
 			t.Fatalf("local manifest registry = %s, want %s", got, want)
 		}
 	}
 }
 
 func TestFetchConsoleFromSingleArchitectureMirrorUsesTag(t *testing.T) {
-	server := httptest.NewServer(registryserver.New())
+	reg := registryserver.New()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/tags/list") {
+			t.Errorf("unexpected tag discovery: %s", r.URL.Path)
+		}
+		reg.ServeHTTP(w, r)
+	}))
 	defer server.Close()
 	registry := strings.TrimPrefix(server.URL, "http://") + "/mirror"
 	version := "v1.6.1"
@@ -417,13 +392,25 @@ func TestFetchConsoleFromSingleArchitectureMirrorUsesTag(t *testing.T) {
 			Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(payload))}},
 	}
 	image := imagetest.Build(t, manifest, map[string][]byte{"caddy": payload})
-	target := "package-v2-bootstrap-console:" + version
+	target := "package-console:" + version
 	require.NoError(t, crane.Push(image, registry+"/"+target, crane.Insecure))
 	o := &UpgradeOptions{registry: registry, targetVersion: "v2.0.11",
 		registryConfig: &deliveryregistry.Config{Registry: registry, Scheme: deliveryregistry.SchemeHTTP}}
 	artifact := &releasemanifest.Artifact{Type: releasemanifest.ArtifactTypePackage,
 		Component: releasemanifest.Component{Kind: "bootstrap", Name: "console", Version: version},
-		Source:    registry + "/" + target, Target: target, Platforms: []string{"linux/amd64", "linux/arm64"}}
+		Target:    target, Platforms: []string{"linux/amd64", "linux/arm64"}}
+	for _, tc := range []struct{ platform, revision, want string }{
+		{"linux/arm64", "", "does not declare linux/amd64"},
+		{"linux/amd64", strings.Repeat("b", 40), "sourceRevision mismatch"},
+	} {
+		invalid := *artifact
+		invalid.Platforms = []string{tc.platform}
+		invalid.SourceRevision = tc.revision
+		_, err := o.fetchPackageFiles(t.Context(), &invalid, "amd64")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), tc.want)
+	}
+	artifact.SourceRevision = manifest.SourceRevision
 	result, err := o.fetchPackageFiles(t.Context(), artifact, "amd64")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, result.Release()) })
@@ -445,13 +432,45 @@ func TestPlatformVersionVerificationMatchesUpgradeComponent(t *testing.T) {
 	}
 }
 
-func TestUpgradeLockedManifestCannotDownloadMissingLocalLock(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "manifest.yaml")
-	data := strings.Replace(testReleaseManifest, "metadata:", "metadata:\n  lockRequired: true", 1)
-	require.NoError(t, os.WriteFile(path, []byte(data), 0600))
-	o := UpgradeOptions{manifestPath: path, releaseBaseURL: "invalid"}
-	err := o.loadManifest()
+func TestUpgradeChecksOnlySelectedHostsBeforeFetching(t *testing.T) {
+	dir := t.TempDir()
+	old := cmdoptions.DefaultSSHPath
+	cmdoptions.DefaultSSHPath = filepath.Join(dir, "ssh.yaml")
+	t.Cleanup(func() { cmdoptions.DefaultSSHPath = old })
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ssh.yaml"), []byte("hosts: {127.0.0.1: {connection: local}}"), 0600))
+
+	o := NewUpgradeOptions(cmdoptions.IOStreams{})
+	o.deployment = &cmdoptions.Deployment{ServerIPs: []string{"127.0.0.1"}, Agents: cmdoptions.Agents{"127.0.0.1": {}, "192.0.2.20": {}}}
+	o.manifestPath = filepath.Join(t.TempDir(), "missing.yaml")
+	cmd := NewCmdUpgrade(cmdoptions.IOStreams{})
+	check := func(role, want string) {
+		t.Helper()
+		err := o.Validate(cmd, []string{role})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), want)
+	}
+	check("server", "missing.yaml")
+	check("all", "192.0.2.20 requires SSH credentials")
+	o.sshFlags.AddFlags(cmd.PersistentFlags())
+	require.NoError(t, cmd.PersistentFlags().Set("passwd", "temporary"))
+	check("all", "missing.yaml")
+	require.False(t, o.access("127.0.0.1").HasCredentials())
+	require.Equal(t, "temporary", o.access("192.0.2.20").Password)
+	o.deployment.ServerIPs = nil
+	check("all", "servers")
+}
+
+func TestUpgradePreparationFailureDoesNotRunReplacement(t *testing.T) {
+	o := NewUpgradeOptions(cmdoptions.IOStreams{})
+	require.NotEqual(t, o.stagingDir, NewUpgradeOptions(cmdoptions.IOStreams{}).stagingDir)
+	marker := filepath.Join(t.TempDir(), "started")
+	err := o.uploadAndRun("127.0.0.1", nil, []string{"exit 19"}, []string{"touch " + marker})
+	var prep *prepareError
+	require.ErrorAs(t, err, &prep)
+	require.NoFileExists(t, marker)
+	err = o.uploadAndRun("127.0.0.1", nil, nil, []string{"exit 19"})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "requires release-lock.yaml")
-	require.Nil(t, o.manifest)
+	if errors.As(err, &prep) {
+		t.Fatal("execution error classified as preparation failure")
+	}
 }

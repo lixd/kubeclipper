@@ -23,27 +23,28 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
 	"time"
 
+	"github.com/kubeclipper/kubeclipper/pkg/membership"
+
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v2"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/homedir"
 
 	"github.com/kubeclipper/kubeclipper/pkg/auditing/option"
 	_ "github.com/kubeclipper/kubeclipper/pkg/authentication/identityprovider/oidc"
 	"github.com/kubeclipper/kubeclipper/pkg/authentication/options"
 	"github.com/kubeclipper/kubeclipper/pkg/cli/config"
-	"github.com/kubeclipper/kubeclipper/pkg/cli/utils"
 	"github.com/kubeclipper/kubeclipper/pkg/constatns"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/autodetection"
-	"github.com/kubeclipper/kubeclipper/pkg/utils/sliceutil"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
 )
 
@@ -52,21 +53,7 @@ var (
 )
 
 const (
-	Contact = `
- _   __      _          _____ _ _
-| | / /     | |        /  __ \ (_)
-| |/ / _   _| |__   ___| /  \/ |_ _ __  _ __   ___ _ __
-|    \| | | | '_ \ / _ \ |   | | | '_ \| '_ \ / _ \ '__|
-| |\  \ |_| | |_) |  __/ \__/\ | | |_) | |_) |  __/ |
-\_| \_/\__,_|_.__/ \___|\____/_|_| .__/| .__/ \___|_|
-                                 | |   | |
-                                 |_|   |_|
-        repository: github.com/kubeclipper`
-)
-
-const (
 	DefaultPath                = ".kc"
-	DefaultDeployConfig        = "deploy-config.yaml"
 	DefaultConfig              = "config"
 	DefaultCaPath              = "pki"
 	DefaultKcctlPKIPath        = "pki/kcctl"
@@ -92,45 +79,11 @@ const (
 	AdminKcctlCert = "admin"
 )
 
-const IPDetectDescription = `
-To eliminate node specific IP address configuration,the KubeClipper can be configuredto autodetect these IP addresses.
-In many systems, there might be multiple physical interfaces on a host, or possibly multiple IP addresses configured 
-on a physical interface.In these cases, there are multiple addresses to choose from and soautodetection of the correct 
-address can be tricky.
-
-The IP autodetection methods are provided to improve the selection of thecorrect address, by limiting the selection 
-based on suitable criteria for your deployment.
-
-The following sections describe the available IP autodetection methods.
-
-1. first-found
-The first-found option enumerates all interface IP addresses and returns the first valid IP address (based on IP version
-and type of address) on the first valid interface. 
-Certain known “local” interfaces are omitted, such as the docker bridge.The order that both the interfaces and the IP 
-addresses are listed is system dependent.
-
-This is the default detection method. 
-However, since this method only makes a very simplified guess,it is recommended to either configure the node with a 
-specific IP address,or to use one of the other detection methods.
-
-2. interface=INTERFACE-REGEX
-The interface method uses the supplied interface regular expression to enumerate matching interfaces and to return the 
-first IP address on the first matching interface. 
-The order that both the interfaces and the IP addresses are listed is system dependent.
-
-Example with valid IP address on interface eth0, eth1, eth2 etc.:
-interface=eth.*
-
-3. cidr=CIDR
-The cidr method will select any IP address from the node that falls within the given CIDRs.
-Example:
-cidr=10.0.1.0/24,10.0.2.0/24`
-
 var AssumeYes bool
 
 var (
-	DefaultDeployConfigPath = filepath.Join(HomeDIR, DefaultPath, DefaultDeployConfig)
-	DefaultConfigPath       = filepath.Join(HomeDIR, DefaultPath, DefaultConfig)
+	DefaultSSHPath    = filepath.Join(HomeDIR, DefaultPath, "ssh.yaml")
+	DefaultConfigPath = filepath.Join(HomeDIR, DefaultPath, DefaultConfig)
 )
 
 const (
@@ -170,7 +123,7 @@ func NewCliOptions() *CliOptions {
 }
 
 func (c *CliOptions) AddFlags(flags *pflag.FlagSet) {
-	flags.StringVar(&c.Config, "config", c.Config, "Path to the config file to use for CLI requests.")
+	flags.StringVar(&c.Config, "config", c.Config, "Path to the kcctl client configuration")
 }
 
 func (c *CliOptions) ToRawConfig() config.Config {
@@ -184,31 +137,18 @@ func (c *CliOptions) Complete() error {
 	var err error
 	c.cfg, err = config.TryLoadFromFile(c.Config)
 	if os.IsNotExist(err) {
-		return fmt.Errorf("auth config %s not exist,please use kcctl login cmd to login first", c.Config)
+		return fmt.Errorf("API configuration %s not found. Run kcctl login or specify --config", c.Config)
 	}
 	return err
 }
 
-type Etcd struct {
-	ClientPort  int    `json:"clientPort" yaml:"clientPort,omitempty"`
-	PeerPort    int    `json:"peerPort" yaml:"peerPort,omitempty"`
-	MetricsPort int    `json:"metricsPort" yaml:"metricsPort,omitempty"`
-	DataDir     string `json:"dataDir" yaml:"dataDir,omitempty"`
-}
-
-type OpLog struct {
-	Dir       string `json:"dir" yaml:"dir,omitempty"`
-	Threshold int    `json:"threshold" yaml:"threshold,omitempty"`
-}
+type Etcd = membership.Etcd
+type OpLog = membership.OpLog
 
 type Agents map[string]Metadata // key:ip
 
 func (a Agents) ListIP() []string {
-	list := make([]string, 0, len(a))
-	for ip := range a {
-		list = append(list, ip)
-	}
-	return list
+	return slices.Sorted(maps.Keys(a))
 }
 
 func (a Agents) Exists(ip string) bool {
@@ -216,37 +156,6 @@ func (a Agents) Exists(ip string) bool {
 	return ok
 }
 
-func (a Agents) ExistsByID(id string) bool {
-	return a.idToIP(id) != ""
-}
-
-func (a Agents) Delete(id string) {
-	ip := a.idToIP(id)
-	delete(a, ip)
-}
-
-// DeleteByIP removes the entry keyed by the agent host IP. Delete resolves an
-// agent ID to its IP instead; deploy-config maintenance paths key entries by
-// IP and may hold legacy entries without an AgentID.
-func (a Agents) DeleteByIP(ip string) {
-	delete(a, ip)
-}
-
-func (a Agents) idToIP(id string) string {
-	var ip string
-	for k, v := range a {
-		if v.AgentID == id {
-			ip = k
-		}
-	}
-	return ip
-}
-
-func (a Agents) Add(ip string, metadata Metadata) {
-	a[ip] = metadata
-}
-
-// Metadata user custom node info,region will use by filter,use label,others use annotation.
 type Metadata struct {
 	AgentID      string `json:"agentID" yaml:"agentID,omitempty"`
 	Region       string `json:"region" yaml:"region,omitempty"`
@@ -264,10 +173,11 @@ func (m Metadata) LogPort() (int, error) {
 	return m.AgentLogPort, nil
 }
 
-type DeployConfig struct {
-	DefaultImageRegistry       string                         `json:"defaultImageRegistry" yaml:"defaultImageRegistry"`
-	Config                     string                         `json:"-" yaml:"-"`
-	SSHConfig                  *sshutils.SSH                  `json:"ssh" yaml:"ssh,omitempty"`
+type Deployment struct {
+	ServerIDs                  map[string]string              `json:"-" yaml:"serverIDs,omitempty"`
+	APIEndpoints               []string                       `json:"-" yaml:"-"`
+	CalicoIPDetect             string                         `json:"calicoIPDetect,omitempty" yaml:"calicoIPDetect,omitempty"`
+	SSHConfig                  *sshutils.SSH                  `json:"-" yaml:"ssh,omitempty"`
 	EtcdConfig                 *Etcd                          `json:"etcd" yaml:"etcd,omitempty"`
 	ServerIPs                  []string                       `json:"serverIPs" yaml:"serverIPs,omitempty"`
 	Agents                     Agents                         `json:"agents" yaml:"agents,omitempty"`
@@ -277,7 +187,6 @@ type DeployConfig struct {
 	DefaultRegion              string                         `json:"defaultRegion" yaml:"defaultRegion,omitempty"`
 	PackageRegistry            string                         `json:"packageRegistry" yaml:"packageRegistry,omitempty"`
 	ServerPort                 int                            `json:"serverPort" yaml:"serverPort,omitempty"`
-	TLS                        bool                           `json:"tls" yaml:"tls,omitempty"`
 	TempDir                    string                         `json:"tempDir" yaml:"tempDir,omitempty"`
 	ConsolePort                int                            `json:"consolePort" yaml:"consolePort,omitempty"`
 	AuditOpts                  *option.AuditOptions           `json:"audit" yaml:"audit,omitempty"`
@@ -287,46 +196,8 @@ type DeployConfig struct {
 	KCServerHealthCheckTimeout time.Duration                  `json:"kcServerHealthCheckTimeout" yaml:"kcServerHealthCheckTimeout,omitempty"`
 }
 
-type AgentRegions map[string][]string // key: region, value: ips
-type FIPs map[string]string           // key: ip, value: fip
-
-func (a AgentRegions) ListIP() []string {
-	set := sets.NewString()
-	for _, v := range a {
-		set.Insert(v...)
-	}
-	return set.List()
-}
-
-func (a AgentRegions) Add(region, ip string) {
-	if a.Exists(ip) {
-		return
-	}
-	a[region] = append(a[region], ip)
-}
-
-func (a AgentRegions) Delete(ip string) {
-	for region := range a {
-		a[region] = sliceutil.RemoveString(a[region], func(item string) bool {
-			return item == ip
-		})
-		if len(a[region]) == 0 {
-			delete(a, region)
-		}
-	}
-}
-
-func (a AgentRegions) Exists(ip string) bool {
-	for _, agents := range a {
-		if sliceutil.HasString(agents, ip) {
-			return true
-		}
-	}
-	return false
-}
-
-func NewDeployOptions() *DeployConfig {
-	return &DeployConfig{
+func NewDeployOptions() *Deployment {
+	return &Deployment{
 		IPDetect:  autodetection.MethodFirst,
 		SSHConfig: sshutils.NewSSH(),
 		EtcdConfig: &Etcd{
@@ -338,7 +209,6 @@ func NewDeployOptions() *DeployConfig {
 		Debug:         false,
 		DefaultRegion: "default",
 		ServerPort:    8080,
-		TLS:           true,
 		TempDir:       config.DefaultPkgPath,
 		AuditOpts:     option.NewAuditOptions(),
 		ConsolePort:   80,
@@ -353,148 +223,71 @@ func NewDeployOptions() *DeployConfig {
 	}
 }
 
-/*
-NOTE: deploy cmd use local deploy-config,others cmd use online deploy-config.
-and clean cmd use online deploy-config first,if can't get online deploy-config,
-then use local deploy-config as a downgrade.
-*/
-
-func (c *DeployConfig) Complete() error {
-	if c.Config == "" {
-		return nil
-	}
-
-	if !utils.FileExist(c.Config) {
-		return fmt.Errorf("%s is not exist", c.Config)
-	}
-	data, err := os.ReadFile(c.Config)
-	if err != nil {
-		return err
-	}
-	// A top-level initialPassword key is silently dropped by the decode (the
-	// real field lives under authentication) and deploys then fall back to the
-	// built-in default password — reject the mistake instead (R22). Probe the
-	// raw bytes before Omitempty, which strips unknown keys.
-	var probe map[string]any
-	if err := yaml.Unmarshal(data, &probe); err != nil {
-		return err
-	}
-	if _, exists := probe["initialPassword"]; exists {
-		return fmt.Errorf("top-level initialPassword in the deploy config is ignored; " +
-			"put it under authentication.initialPassword or pass --initial-password")
-	}
-	bytes, err := Omitempty(data)
-	err = yaml.Unmarshal(bytes, c)
-	if err != nil {
-		return err
-	}
-	// The file's authentication section replaces the decoded options struct;
-	// restore defaults when it was absent or partial so downstream Validate
-	// never sees nil nested options (R21 deploy panic).
-	if c.AuthenticationOpts == nil {
-		c.AuthenticationOpts = options.NewAuthenticateOptions()
-	}
-	// The Omitempty round-trip above marshals the authentication section
-	// field by field with no omitempty tags, so a section that spells only
-	// some keys comes back with explicit zeros for the rest — and a deployed
-	// server with authenticateRateLimiterMaxTries=0 blocks every login after
-	// the first failure with a counter token that never expires (R24). Treat
-	// zero as "not set" for the operational knobs and restore the built-in
-	// defaults. Credentials (initialPassword, jwtSecret) stay untouched: a
-	// missing password must still be a loud Validate error, never a silent
-	// fallback to the built-in default.
-	c.AuthenticationOpts.RestoreZeroDefaults()
-	// fill default region
-	for ip := range c.Agents {
-		metadata := c.Agents[ip]
-		if metadata.Region == "" {
-			if c.DefaultRegion == "" {
-				return fmt.Errorf("one of region or defaultRegion must specify")
-			}
-			metadata.Region = c.DefaultRegion
-			c.Agents[ip] = metadata
-		}
-	}
-
-	return nil
-}
-
-// Omitempty use unmarshal+marshal to omit empty field.
-func Omitempty(data []byte) ([]byte, error) {
-	d := new(DeployConfig)
-	err := yaml.Unmarshal(data, d)
-	if err != nil {
-		return nil, err
-	}
-	marshal, err := yaml.Marshal(d)
-	if err != nil {
-		return nil, err
-	}
-	return marshal, nil
-}
-
-func (c *DeployConfig) Write() error {
-	path := c.Config
-	if c.Config == "" {
-		path = DefaultDeployConfigPath
-	}
-	b, err := yaml.Marshal(c)
+func writePrivateYAML(path string, value any) error {
+	b, err := yaml.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("dump config failed due to %s", err.Error())
 	}
 	dir := filepath.Dir(path)
 	if err = os.MkdirAll(dir, configDirMode); err != nil {
-		return fmt.Errorf("create deploy config directory %s: %w", dir, err)
+		return fmt.Errorf("create config directory %s: %w", dir, err)
 	}
-	file, err := os.CreateTemp(dir, ".deploy-config-*")
+	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
 	if err != nil {
-		return fmt.Errorf("create temporary deploy config for %s: %w", path, err)
+		return fmt.Errorf("create temporary file for %s: %w", path, err)
 	}
 	defer os.Remove(file.Name())
 
 	_, writeErr := file.Write(b)
 	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return fmt.Errorf("write deploy config %s: %w", path, err)
+		return fmt.Errorf("write config %s: %w", path, err)
 	}
 	if err := os.Rename(file.Name(), path); err != nil {
-		return fmt.Errorf("replace deploy config %s: %w", path, err)
+		return fmt.Errorf("replace config %s: %w", path, err)
 	}
 	return nil
 }
 
-func (c *DeployConfig) AddFlags(flags *pflag.FlagSet) {
-	flags.StringVarP(&c.Config, "deploy-config", "c", c.Config, "Path to the config file to use for Deploy.")
-	flags.StringVar(&c.IPDetect, "ip-detect", c.IPDetect, fmt.Sprintf("Kc agent node ip detect method. Used to route between nodes. \n%s", IPDetectDescription))
-	flags.StringVar(&c.NodeIPDetect, "node-ip-detect", c.NodeIPDetect, fmt.Sprintf("Kc agent node ip detect method. Used for routing between nodes in the kubernetes cluster. If not specified, ip-detect is inherited. \n%s", IPDetectDescription))
-	flags.BoolVar(&c.Debug, "debug", c.Debug, "Deploy kc use debug mode")
-	flags.StringVarP(&c.DefaultRegion, "region", "r", c.DefaultRegion, "Kc agent default region")
-	flags.BoolVar(&c.TLS, "tls", c.TLS, "Kc api server  use tls mode")
-	flags.IntVar(&c.ServerPort, "server-port", c.ServerPort, "Kc server port")
+func (c *Deployment) AddFlags(flags *pflag.FlagSet) {
+	flags.BoolVar(&c.Debug, "debug", c.Debug, "Enable debug logging for KubeClipper services")
+	flags.StringVarP(&c.DefaultRegion, "region", "r", c.DefaultRegion, "Default region for agents without a REGION: prefix")
+	flags.IntVar(&c.ServerPort, "server-port", c.ServerPort, "KubeClipper API port")
 	flags.StringVar(&c.TempDir, "temp-dir", c.TempDir, "Temporary directory used for deployment files (absolute path)")
-	flags.StringSliceVar(&c.ServerIPs, "server", c.ServerIPs, "Kc server ips")
-	flags.IntVar(&c.EtcdConfig.ClientPort, "etcd-port", c.EtcdConfig.ClientPort, "Etcd port")
-	flags.IntVar(&c.EtcdConfig.PeerPort, "etcd-peer-port", c.EtcdConfig.PeerPort, "Etcd peer port")
-	flags.IntVar(&c.EtcdConfig.MetricsPort, "etcd-metric-port", c.EtcdConfig.MetricsPort, "Etcd metric port")
-	flags.StringVar(&c.EtcdConfig.DataDir, "etcd-data-dir", c.EtcdConfig.DataDir, "Etcd data dir(absolute path)")
-	flags.IntVar(&c.ConsolePort, "console-port", c.ConsolePort, "kc console port")
-	flags.StringVar(&c.OpLog.Dir, "oplog-dir", c.OpLog.Dir, "kc agent operation log dir")
-	flags.IntVar(&c.OpLog.Threshold, "oplog-threshold", c.OpLog.Threshold, "kc agent operation log single threshold")
+	flags.StringSliceVar(&c.ServerIPs, "server", c.ServerIPs, "Server IPv4 addresses, comma-separated. Use 1, 3 or 5 for most deployments")
+	flags.IntVar(&c.EtcdConfig.ClientPort, "etcd-port", c.EtcdConfig.ClientPort, "etcd client port")
+	flags.IntVar(&c.EtcdConfig.PeerPort, "etcd-peer-port", c.EtcdConfig.PeerPort, "etcd peer port")
+	flags.IntVar(&c.EtcdConfig.MetricsPort, "etcd-metric-port", c.EtcdConfig.MetricsPort, "etcd metrics port")
+	flags.StringVar(&c.EtcdConfig.DataDir, "etcd-data-dir", c.EtcdConfig.DataDir, "Absolute path to the etcd data directory")
+	flags.IntVar(&c.ConsolePort, "console-port", c.ConsolePort, "Web console port")
+	flags.StringVar(&c.OpLog.Dir, "oplog-dir", c.OpLog.Dir, "Agent operation log directory")
+	flags.IntVar(&c.OpLog.Threshold, "oplog-threshold", c.OpLog.Threshold, "Maximum bytes returned per operation log read")
 	flags.DurationVar(&c.EtcdHealthCheckTimeout, "etcd-health-check-timeout", c.EtcdHealthCheckTimeout,
-		"timeout for all KC etcd members to become ready")
-	flags.DurationVar(&c.KCServerHealthCheckTimeout, "kc-server-health-check-timeout", c.KCServerHealthCheckTimeout, "kc server health check timeout, default is 30s")
-
-	AddFlagsToSSH(c.SSHConfig, flags)
+		"Time to wait for all etcd members to become ready")
+	flags.DurationVar(&c.KCServerHealthCheckTimeout, "kc-server-health-check-timeout", c.KCServerHealthCheckTimeout,
+		"Time to wait for the KubeClipper API to become ready")
 }
+
+const (
+	sshUserFlag      = "ssh-user"
+	sshPasswordFlag  = "ssh-password"
+	sshKeyFileFlag   = "ssh-key-file"
+	sshKeyUnlockFlag = "ssh-key-passphrase"
+)
 
 func AddFlagsToSSH(ssh *sshutils.SSH, flags *pflag.FlagSet) {
-	flags.StringVarP(&ssh.User, "user", "u", ssh.User, "Deploy ssh user")
-	flags.StringVar(&ssh.Password, "passwd", ssh.Password, "Deploy ssh password")
-	flags.IntVar(&ssh.Port, "ssh-port", 22, "ssh connection port of agent nodes")
-	flags.StringVar(&ssh.PkFile, "pk-file", ssh.PkFile, "ssh pk file which used to remote access other agent nodes")
-	flags.StringVar(&ssh.PkPassword, "pk-passwd", ssh.PkPassword, "the password of the ssh pk file which used to remote access other agent nodes")
+	FlagAliases(flags, map[string]string{
+		"user": sshUserFlag, "passwd": sshPasswordFlag, "pk-file": sshKeyFileFlag, "pk-passwd": sshKeyUnlockFlag,
+	})
+	flags.StringVarP(&ssh.User, sshUserFlag, "u", ssh.User, "SSH login username")
+	flags.StringVar(&ssh.SudoPasswordFile, "sudo-password-file", "",
+		"File containing the sudo password (defaults to the SSH password)")
+	flags.StringVar(&ssh.Password, sshPasswordFlag, ssh.Password, "SSH login password")
+	flags.IntVar(&ssh.Port, "ssh-port", defaultSSHPort, "SSH port")
+	flags.StringVar(&ssh.PkFile, sshKeyFileFlag, ssh.PkFile, "Path to the SSH private key")
+	flags.StringVar(&ssh.PkPassword, sshKeyUnlockFlag, ssh.PkPassword, "Passphrase for the SSH private key")
 }
 
-func (c *DeployConfig) GetKcServerConfigTemplateContent(ip string) (string, error) {
+func (c *Deployment) GetKcServerConfigTemplateContent(ip string) (string, error) {
 	tmpl, err := template.New("text").Parse(config.KcServerConfigTmpl)
 	if err != nil {
 		return "", fmt.Errorf("template parse failed: %s", err.Error())
@@ -513,14 +306,12 @@ func (c *DeployConfig) GetKcServerConfigTemplateContent(ip string) (string, erro
 		}
 	}
 	var data = make(map[string]interface{})
+	data["ServerID"] = c.ServerIDs[ip]
 	data["ServerAddress"] = ip
 	data["ServerPort"] = c.ServerPort
-	if c.TLS {
-		data["TLS"] = true
-		data["TLSCertFile"] = filepath.Join(DefaultKcServerConfigPath, DefaultKCPKIPath, fmt.Sprintf("%s.crt", KCServer))
-		data["TLSPrivateKey"] = filepath.Join(DefaultKcServerConfigPath, DefaultKCPKIPath, fmt.Sprintf("%s.key", KCServer))
-		data["CACertFile"] = filepath.Join(DefaultKcServerConfigPath, DefaultCaPath, "ca.crt")
-	}
+	data["TLSCertFile"] = filepath.Join(DefaultKcServerConfigPath, DefaultKCPKIPath, fmt.Sprintf("%s.crt", KCServer))
+	data["TLSPrivateKey"] = filepath.Join(DefaultKcServerConfigPath, DefaultKCPKIPath, fmt.Sprintf("%s.key", KCServer))
+	data["CACertFile"] = filepath.Join(DefaultKcServerConfigPath, DefaultCaPath, "ca.crt")
 	data["JwtSecret"] = c.AuthenticationOpts.JwtSecret
 	data["InitialPassword"] = c.AuthenticationOpts.InitialPassword
 	data["OAuthOptions"] = oauthOptionsYAML
@@ -548,7 +339,7 @@ func (c *DeployConfig) GetKcServerConfigTemplateContent(ip string) (string, erro
 	return buffer.String(), nil
 }
 
-func (c *DeployConfig) GetKcAgentConfigTemplateContent(metadata Metadata) (string, error) {
+func (c *Deployment) GetKcAgentConfigTemplateContent(metadata Metadata) (string, error) {
 	tmpl, err := template.New("text").Parse(config.KcAgentConfigTmpl)
 	if err != nil {
 		return "", fmt.Errorf("template parse failed: %s", err.Error())
@@ -564,7 +355,20 @@ func (c *DeployConfig) GetKcAgentConfigTemplateContent(metadata Metadata) (strin
 	data["AgentLogPort"] = logPort
 	data["IPDetect"] = c.IPDetect
 	data["NodeIPDetect"] = c.NodeIPDetect
-	data["APIServerEndpoint"] = fmt.Sprintf("https://%s:%d", c.ServerIPs[0], c.ServerPort)
+	if c.NodeIPDetect == "" {
+		data["NodeIPDetect"] = c.IPDetect
+	}
+	endpoints := c.APIEndpoints
+	if len(endpoints) == 0 {
+		for _, ip := range c.ServerIPs {
+			endpoints = append(endpoints, fmt.Sprintf("https://%s:%d", ip, c.ServerPort))
+		}
+	}
+	if len(endpoints) == 0 {
+		return "", fmt.Errorf("no server endpoint available")
+	}
+	data["APIServerEndpoint"] = endpoints[0]
+	data["APIServerEndpoints"] = endpoints
 	data["APIServerCAFile"] = filepath.Join(DefaultKcAgentConfigPath, DefaultAgentPKIPath, "ca.crt")
 	data["AgentCertFile"] = filepath.Join(DefaultKcAgentConfigPath, DefaultAgentPKIPath, "agent.crt")
 	data["AgentKeyFile"] = filepath.Join(DefaultKcAgentConfigPath, DefaultAgentPKIPath, "agent.key")

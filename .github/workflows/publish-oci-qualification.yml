@@ -13,40 +13,36 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      version: ${{ steps.core.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Build qualification publish matrix
-        id: matrix
+      - uses: imjasonh/setup-crane@v0.7
+      - name: Check anonymous access to existing dependencies
+        env:
+          OWNER: ${{ github.repository_owner }}
         run: |
-          set -euo pipefail
-          matrix="$(go run ./tools/release-policy-verify --manifest packaging/resources.yaml --publish-matrix)"
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          sudo apt-get update && sudo apt-get install -y python3-yaml
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          mkdir -p "$DOCKER_CONFIG"
+          python3 scripts/release/qualification-inventory.py "ghcr.io/${OWNER,,}" "$RUNNER_TEMP/preflight.yaml" --preflight
+      - id: core
+        run: |
+          version=$(awk '$1 == "kubeclipperVersion:" {print $2}' packaging/resources.yaml)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     uses: ./.github/workflows/_publish-oci-component.yml
     with:
-      component: ${{ matrix.component }}
-      version: ${{ matrix.version }}
-      architecture: all
-      registry_prefix: ghcr.io/${{ github.repository_owner }}/kubeclipper/qualification-${{ github.sha }}
-      upload_release_input: true
-    secrets: inherit
+      version: ${{ needs.prepare.outputs.version }}
+      registry_prefix: ghcr.io/${{ github.repository_owner }}
 
   manifest:
     needs: publish
     runs-on: ubuntu-24.04
     env:
-      REGISTRY_PREFIX: ghcr.io/${{ github.repository_owner }}/kubeclipper/qualification-${{ github.sha }}
+      REGISTRY_PREFIX: ghcr.io/${{ github.repository_owner }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -59,42 +55,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: imjasonh/setup-crane@v0.4
+      - uses: imjasonh/setup-crane@v0.7
 
       - name: Install manifest dependency
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-yaml
 
-      - name: Download release assembly inputs
-        uses: actions/download-artifact@v7
-        with:
-          pattern: oci-release-input-${{ github.run_id }}-*
-          path: ${{ runner.temp }}/kc-release
-          merge-multiple: true
-
-      - name: Rebuild merged release metadata
+      - name: Select existing dependencies and qualify the core candidate
         run: |
-          scripts/open-packaging/generate-resource-metadata.sh \
-            --resource-dir "$RUNNER_TEMP/kc-release" \
-            --image-registry "$REGISTRY_PREFIX"
-          echo "RESOURCE_DIR=$RUNNER_TEMP/kc-release" >> "$GITHUB_ENV"
-
-      - name: Generate release tag inventory
-        run: |
-          scripts/open-packaging/generate-release-manifest.sh \
-            --build-manifest packaging/resources.yaml \
-            --resource-dir "$RESOURCE_DIR" \
-            --output "$RESOURCE_DIR/release-manifest.yaml" \
-            --package-registry "$REGISTRY_PREFIX" \
-            --image-registry "$REGISTRY_PREFIX" \
-            --include-bootstrap \
-            --arch all
+          set -euo pipefail
+          RESOURCE_DIR="$RUNNER_TEMP/kc-release"
+          mkdir -p "$RESOURCE_DIR"
+          echo "RESOURCE_DIR=$RESOURCE_DIR" >> "$GITHUB_ENV"
+          python3 scripts/release/qualification-inventory.py "$REGISTRY_PREFIX" "$RESOURCE_DIR/release-manifest.yaml"
           go run ./tools/release-policy-verify --manifest packaging/resources.yaml --release-manifest "$RESOURCE_DIR/release-manifest.yaml"
-          go run ./tools/release-lock --manifest "$RESOURCE_DIR/release-manifest.yaml" > "$RESOURCE_DIR/qualification-lock.yaml"
-          scripts/open-packaging/verify-release-manifest.sh \
+          KC_CANDIDATE_SHA="$GITHUB_SHA" scripts/release/verify-release-manifest.sh \
             --manifest "$RESOURCE_DIR/release-manifest.yaml" \
-            --release-lock "$RESOURCE_DIR/qualification-lock.yaml" \
             --registry "$REGISTRY_PREFIX"
           sha256sum "$RESOURCE_DIR/release-manifest.yaml" | tee "$RESOURCE_DIR/release-manifest.yaml.sha256"
           cat "$RESOURCE_DIR/release-manifest.yaml"
@@ -103,11 +80,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: oci-release-manifest-${{ github.run_id }}
-          path: |
-            ${{ env.RESOURCE_DIR }}/release-manifest.yaml
-            ${{ env.RESOURCE_DIR }}/qualification-lock.yaml
+          path: ${{ env.RESOURCE_DIR }}/release-manifest.yaml
 
-  # Check direct export and export from the mirror against the same lock.
+  # Check direct export and export from the mirror using the same manifest.
   sync-roundtrip:
     needs: manifest
     runs-on: ubuntu-24.04
@@ -115,7 +90,7 @@ jobs:
       contents: read
       packages: read
     env:
-      REGISTRY_PREFIX: ghcr.io/${{ github.repository_owner }}/kubeclipper/qualification-${{ github.sha }}
+      REGISTRY_PREFIX: ghcr.io/${{ github.repository_owner }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7
@@ -126,14 +101,14 @@ jobs:
           cache: true
 
       - name: Download release manifest
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: oci-release-manifest-${{ github.run_id }}
           path: ${{ runner.temp }}/kc-manifest
 
       - name: Build kcctl
         run: |
-          go build -ldflags "-X github.com/kubeclipper/kubeclipper/pkg/delivery/source.GlobalPackageRegistry=$REGISTRY_PREFIX" \
+          go build -ldflags "-X github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest.candidateCoreRef=$REGISTRY_PREFIX/package-kubeclipper:candidate-$GITHUB_SHA -X github.com/kubeclipper/kubeclipper/pkg/delivery/source.GlobalPackageRegistry=$REGISTRY_PREFIX" \
             -o "$RUNNER_TEMP/kcctl" ./cmd/kcctl
 
       - name: Verify embedded export inventory
@@ -141,7 +116,7 @@ jobs:
           set -euo pipefail
           output="$RUNNER_TEMP/export-not-a-directory"
           touch "$output"
-          if "$RUNNER_TEMP/kcctl" registry export --release-lock "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" --output "$output" > "$RUNNER_TEMP/export-default.log" 2>&1; then
+          if "$RUNNER_TEMP/kcctl" registry export --output "$output" > "$RUNNER_TEMP/export-default.log" 2>&1; then
             echo "export accepted a regular file as its output directory" >&2
             exit 1
           fi
@@ -151,7 +126,6 @@ jobs:
         run: |
           "$RUNNER_TEMP/kcctl" registry export \
             --manifest "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
-            --release-lock "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
             --source-username "$GITHUB_ACTOR" --source-password "$GITHUB_TOKEN" \
             --output "$RUNNER_TEMP/direct"
 
@@ -169,7 +143,6 @@ jobs:
         run: |
           "$RUNNER_TEMP/kcctl" registry sync \
             --manifest "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
-            --release-lock "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
             --source-username "$GITHUB_ACTOR" \
             --source-password "$GITHUB_TOKEN" \
             --target 127.0.0.1:5000 \
@@ -182,7 +155,6 @@ jobs:
         run: |
           "$RUNNER_TEMP/kcctl" registry sync \
             --manifest "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
-            --release-lock "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
             --source-username "$GITHUB_ACTOR" \
             --source-password "$GITHUB_TOKEN" \
             --target 127.0.0.1:5000 \
@@ -195,7 +167,6 @@ jobs:
         run: |
           bash test/e2e/oci/registry-roundtrip.sh "$RUNNER_TEMP/kcctl" \
             "$RUNNER_TEMP/kc-manifest/release-manifest.yaml" \
-            "$RUNNER_TEMP/kc-manifest/qualification-lock.yaml" \
             kc-sync-target 127.0.0.1:5000 "$RUNNER_TEMP/direct"
 
   sync-acr:

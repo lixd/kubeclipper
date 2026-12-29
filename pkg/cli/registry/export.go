@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/kubeclipper/kubeclipper/cmd/kcctl/app/options"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 )
 
@@ -24,19 +25,16 @@ func NewCmdRegistryExport(o *RegistryOptions) *cobra.Command {
 	var output string
 	opts := &ImportOptions{}
 	cmd := &cobra.Command{
-		Use:   "export [--manifest <release-manifest.yaml>] [--output <directory>]",
-		Short: "export a complete multi-platform release and a separate Registry bootstrap bundle",
-		Long: `Export directly from a remote or local registry. No prior sync is required.
-Include all artifacts and every platform referenced by their original image indexes.
-Release binaries use their embedded release manifest unless --manifest is provided.
-The output directory receives kubeclipper-offline-<version>.tar.gz and
-registry-<version>.tar.gz for bootstrapping
-the offline Registry. Neither export nor import requires a container runtime.`,
-		Args: cobra.NoArgs,
+		Use:   "export [flags]",
+		Short: "Export a release and its registry bootstrap bundle",
+		Long: `Export the release and the registry installer as separate offline archives.
+Use --manifest to select a release instead of the one bundled with kcctl.`,
+		Example: "  kcctl registry export --output-dir ./offline",
+		Args:    cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
-			manifest, err := opts.loadSource(ctx)
+			manifest, err := opts.loadSource()
 			if err != nil {
 				return err
 			}
@@ -45,7 +43,7 @@ the offline Registry. Neither export nor import requires a container runtime.`,
 				return err
 			}
 			result, err := releasemanifest.Export(ctx, manifest, releasemanifest.ExportOptions{
-				Output: output, SourceOptions: source, Out: o.Out,
+				Output: output, ImageRegistry: opts.ImageRegistry, SourceOptions: source, Out: o.Out,
 			})
 			if err != nil {
 				return err
@@ -55,7 +53,7 @@ the offline Registry. Neither export nor import requires a container runtime.`,
 		},
 	}
 	opts.addSourceFlags(cmd)
-	cmd.Flags().StringVar(&opts.lockPath, "release-lock", "", "Trusted local release-lock.yaml (required for locked offline releases)")
-	cmd.Flags().StringVar(&output, "output", "./offline", "output directory for the release and Registry bootstrap archives")
+	options.FlagAliases(cmd.Flags(), map[string]string{"output": "output-dir"})
+	cmd.Flags().StringVar(&output, "output-dir", "./offline", "Directory for both offline archives")
 	return cmd
 }

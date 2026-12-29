@@ -38,6 +38,7 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/packageimage/imagetest"
 	"github.com/kubeclipper/kubeclipper/pkg/delivery/releasemanifest"
 	"github.com/kubeclipper/kubeclipper/pkg/simple/downloader"
+	"github.com/kubeclipper/kubeclipper/pkg/utils/sshutils"
 )
 
 func TestRegistryCommandsUseUnifiedDelivery(t *testing.T) {
@@ -121,18 +122,18 @@ func TestRegistryBinaryColdStartFromBundle(t *testing.T) {
 	prefix := strings.TrimPrefix(source.URL, "http://") + "/kc"
 	manifest := &releasemanifest.Manifest{
 		APIVersion: releasemanifest.APIVersion, Kind: releasemanifest.Kind,
-		Metadata:   releasemanifest.Metadata{Name: "offline", Version: "v2.0.11"},
-		Registries: releasemanifest.Registries{Package: prefix, Image: prefix},
+		Metadata: releasemanifest.Metadata{Name: "offline", Version: "v2.0.11"},
+		Registry: prefix,
 	}
 	for _, component := range []releasemanifest.Component{
 		{Kind: "bootstrap", Name: "kubeclipper", Version: manifest.Metadata.Version},
 		{Kind: "bootstrap", Name: "registry", Version: "3.1.1"},
 	} {
-		target := "package-v2-bootstrap-" + component.Name + ":" + component.Version
+		target := "package-" + component.Name + ":" + component.Version
 		image := imagetest.Bootstrap(t, component.Name, component.Version, "amd64", "", []byte("binary"))
 		require.NoError(t, crane.Push(image, prefix+"/"+target, crane.Insecure))
 		manifest.Artifacts = append(manifest.Artifacts, releasemanifest.Artifact{
-			Type: releasemanifest.ArtifactTypePackage, Component: component, Source: prefix + "/" + target,
+			Type: releasemanifest.ArtifactTypePackage, Component: component,
 			Target: target, Platforms: []string{releasemanifest.PlatformAMD64},
 		})
 	}
@@ -172,6 +173,41 @@ func TestRegistryPackageChecksPlatformAndBinaryDigest(t *testing.T) {
 			if (err == nil) != test.valid {
 				t.Fatalf("extract package error=%v, valid=%v", err, test.valid)
 			}
+		})
+	}
+}
+
+func TestRegistryCleanupReadsDataRootBeforeStopping(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		ok           bool
+	}{
+		{"unreachable", "", false},
+		{"invalid", "storage: [", false},
+		{"missing", "storage: {}", false},
+		{"unsafe", "storage: {filesystem: {rootdirectory: /}}", false},
+		{"valid", "storage: {filesystem: {rootdirectory: /srv/registry}}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &RegistryOptions{DataRoot: "/var/lib/registry"}
+			var commands []string
+			err := o.cleanRegistry(func(_ *sshutils.SSH, _, cmd string) (sshutils.Result, error) {
+				commands = append(commands, cmd)
+				if tc.config == "" {
+					return sshutils.Result{}, fmt.Errorf("unreachable")
+				}
+				return sshutils.Result{Stdout: tc.config}, nil
+			})
+			require.NotEmpty(t, commands)
+			require.True(t, strings.HasPrefix(commands[0], "cat "))
+			if !tc.ok {
+				require.Error(t, err)
+				require.Len(t, commands, 1)
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, commands, "rm -rf -- "+sshutils.ShellArg("/srv/registry"))
+			require.NotContains(t, strings.Join(commands, " "), o.DataRoot)
 		})
 	}
 }

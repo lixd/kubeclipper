@@ -20,11 +20,9 @@ package utils
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
-
-	"github.com/pkg/errors"
-	"golang.org/x/term"
 )
 
 func AskForConfirmation() bool {
@@ -33,8 +31,8 @@ func AskForConfirmation() bool {
 	if _, err := fmt.Scanln(&response); err != nil {
 		// Scanning fails when stdin is closed (no TTY): report it as a normal
 		// refusal instead of dumping a fatal goroutine stack. Non-interactive
-		// callers are expected to pass --assumeyes (R25).
-		fmt.Fprintln(os.Stderr, "no interactive input available; pass --assumeyes (-y) to confirm non-interactively")
+		// callers are expected to pass --yes (R25).
+		fmt.Fprintln(os.Stderr, "no interactive input available; pass --yes (-y) to confirm non-interactively")
 		return false
 	}
 
@@ -49,14 +47,15 @@ func AskForConfirmation() bool {
 	}
 }
 
-func WaitInputPasswd() (string, error) {
-	terminal := term.IsTerminal(int(os.Stdin.Fd()))
-	if !terminal {
-		return "", errors.New("operation not supported by device")
+// Confirm accepts only an explicit yes. Empty or closed input cancels the operation.
+func Confirm(in io.Reader, out io.Writer, prompt string) bool {
+	if out != nil {
+		fmt.Fprint(out, prompt, " [y/N] ")
 	}
-	pBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-	if err != nil {
-		return "", err
+	if in == nil {
+		return false
 	}
-	return string(pBytes), nil
+	var answer string
+	_, err := fmt.Fscanln(in, &answer)
+	return err == nil && (strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes"))
 }

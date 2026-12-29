@@ -30,9 +30,14 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	platformyaml "sigs.k8s.io/yaml"
+
+	"github.com/kubeclipper/kubeclipper/pkg/membership"
 
 	"github.com/kubeclipper/kubeclipper/pkg/authorization/authorizer"
 	"github.com/kubeclipper/kubeclipper/pkg/component/utils"
@@ -230,7 +235,7 @@ func (h *handler) ListClusters(request *restful.Request, response *restful.Respo
 
 func (h *handler) DescribeCluster(request *restful.Request, response *restful.Response) {
 	name := request.PathParameter(query.ParameterName)
-	resourceVersion := strutil.StringDefaultIfEmpty("0", request.QueryParameter(query.ParameterResourceVersion))
+	resourceVersion := request.QueryParameter(query.ParameterResourceVersion)
 	c, err := h.clusterOperator.GetClusterEx(request.Request.Context(), name, resourceVersion)
 	if err != nil {
 		if apimachineryErrors.IsNotFound(err) {
@@ -700,7 +705,22 @@ func (h *handler) CreateClusters(request *restful.Request, response *restful.Res
 		timeoutSecs = v
 	}
 	c.Status = v1.ClusterStatus{}
-	if err := utils.CompleteClusterImageRegistry(request.Request.Context(), &c, h.coreOperator, h.clusterOperator); err != nil {
+	if c.CNI.Calico != nil && c.CNI.Calico.IPv4AutoDetection == "" {
+		cm, e := h.coreOperator.GetConfigMap(request.Request.Context(), membership.DefaultsName)
+		if e != nil && !apimachineryErrors.IsNotFound(e) {
+			restplus.HandleInternalError(response, request, e)
+			return
+		}
+		if e == nil && cm != nil {
+			var defaults membership.Defaults
+			if err := platformyaml.Unmarshal([]byte(cm.Data[membership.DefaultsKey]), &defaults); err != nil {
+				restplus.HandleInternalError(response, request, err)
+				return
+			}
+			c.CNI.Calico.IPv4AutoDetection = defaults.Networking.CalicoIPDetect
+		}
+	}
+	if err := utils.CompleteClusterImageRegistry(request.Request.Context(), &c, h.clusterOperator); err != nil {
 		restplus.HandleBadRequest(response, request, err)
 		return
 	}
@@ -869,6 +889,14 @@ func (h *handler) UpdateClusters(request *restful.Request, response *restful.Res
 		restplus.HandleInternalError(response, request, err)
 		return
 	}
+	if c.UID != "" && c.UID != clu.UID {
+		restplus.HandleConflict(response, request, fmt.Errorf("cluster identity changed"))
+		return
+	}
+	if c.ResourceVersion != "" && c.ResourceVersion != clu.ResourceVersion {
+		restplus.HandleConflict(response, request, fmt.Errorf("cluster resourceVersion changed"))
+		return
+	}
 	if clu.Status.Upgrade != nil {
 		restplus.HandleConflict(response, request, fmt.Errorf("cluster has an unresolved upgrade %s; recover the original operation", clu.Status.Upgrade.OperationName))
 		return
@@ -887,7 +915,11 @@ func (h *handler) UpdateClusters(request *restful.Request, response *restful.Res
 			restplus.HandleBadRequest(response, request, err)
 			return
 		}
-		_, err = h.clusterOperator.UpdateCluster(context.TODO(), clu)
+		_, err = h.clusterOperator.UpdateCluster(request.Request.Context(), clu)
+		if apimachineryErrors.IsConflict(err) {
+			restplus.HandleConflict(response, request, err)
+			return
+		}
 		if err != nil {
 			restplus.HandleInternalError(response, request, err)
 			return
@@ -1191,6 +1223,20 @@ func (h *handler) CreateNode(request *restful.Request, response *restful.Respons
 			return
 		}
 	}
+	// Bind the SSH address to the installer-signed identity. Do not trust
+	// an agent-supplied annotation or substitute a detected Kubernetes IP.
+	if u, ok := apirequest.UserFrom(request.Request.Context()); ok && strings.HasPrefix(u.GetName(), "system:kc-agent:") {
+		delete(node.Annotations, membership.Management)
+		if tls := request.Request.TLS; tls != nil && len(tls.PeerCertificates) > 0 {
+			cert := tls.PeerCertificates[0]
+			if cert.Subject.CommonName == u.GetName() && len(cert.IPAddresses) == 1 {
+				if node.Annotations == nil {
+					node.Annotations = map[string]string{}
+				}
+				node.Annotations[membership.Management] = cert.IPAddresses[0].String()
+			}
+		}
+	}
 	created, err := h.clusterOperator.CreateNode(request.Request.Context(), node)
 	if err != nil {
 		restplus.HandleInternalError(response, request, err)
@@ -1362,7 +1408,18 @@ func (h *handler) DeleteNode(request *restful.Request, response *restful.Respons
 		return
 	}
 
-	err = h.clusterOperator.DeleteNode(ctx, name)
+	if uid := request.QueryParameter("uid"); uid != "" {
+		op, ok := h.clusterOperator.(interface {
+			DeleteNodeBound(context.Context, string, string) error
+		})
+		if !ok {
+			restplus.HandleInternalError(response, request, fmt.Errorf("conditional node deletion unavailable"))
+			return
+		}
+		err = op.DeleteNodeBound(ctx, name, uid)
+	} else {
+		err = h.clusterOperator.DeleteNode(ctx, name)
+	}
 	if err != nil {
 		if apimachineryErrors.IsNotFound(err) {
 			restplus.HandleNotFound(response, request, err)
@@ -2371,6 +2428,10 @@ func (h *handler) CreateLease(request *restful.Request, response *restful.Respon
 		restplus.HandleBadRequest(response, request, err)
 		return
 	}
+	if !allowLease(request.Request.Context(), leaseObj.Namespace, leaseObj.Name) {
+		restplus.HandleForbidden(response, request, fmt.Errorf("lease access denied"))
+		return
+	}
 	created, err := h.leaseOperator.CreateLease(request.Request.Context(), leaseObj)
 	if err != nil {
 		if apimachineryErrors.IsAlreadyExists(err) {
@@ -2392,6 +2453,10 @@ func (h *handler) UpdateLease(request *restful.Request, response *restful.Respon
 		return
 	}
 	leaseObj.Name = request.PathParameter(query.ParameterName)
+	if !allowLease(request.Request.Context(), leaseObj.Namespace, leaseObj.Name) {
+		restplus.HandleForbidden(response, request, fmt.Errorf("lease access denied"))
+		return
+	}
 	updated, err := h.leaseOperator.UpdateLease(request.Request.Context(), leaseObj)
 	if err != nil {
 		if apimachineryErrors.IsConflict(err) {
@@ -2425,6 +2490,10 @@ func (h *handler) DescribeLease(request *restful.Request, response *restful.Resp
 	name := request.PathParameter(query.ParameterName)
 	resourceVersion := request.QueryParameter(query.ParameterResourceVersion)
 	namespace := request.QueryParameter("namespace")
+	if !allowLease(request.Request.Context(), namespace, name) {
+		restplus.HandleForbidden(response, request, fmt.Errorf("lease access denied"))
+		return
+	}
 	var (
 		c   *coordinationv1.Lease
 		err error
@@ -2536,15 +2605,22 @@ func (h *handler) SSHToPod(request *restful.Request, response *restful.Response)
 		restplus.HandleInternalError(response, request, err)
 		return
 	}
-	if len(list.Items) == 0 {
-		restplus.HandleInternalError(response, request, errors.New("kubectl pod not exists"))
-		logger.Errorf("kubectl console, kubectl pod not exists: %v", err)
-		return
+	const terminalContainer = "kc-kubectl"
+	for i := range list.Items {
+		pod := &list.Items[i]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		if slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+			return status.Name == terminalContainer && status.Ready
+		}) {
+			h.execPod(request, response, clientcfg, pod.Namespace, pod.Name, terminalContainer, []string{"sh", "-c", sshutils.MagicExecShell})
+			return
+		}
 	}
-	podName := list.Items[rand.Intn(len(list.Items))].GetName()
 
-	h.execPod(request, response, clientcfg,
-		"kube-system", podName, "kc-kubectl", []string{"sh", "-c", sshutils.MagicExecShell})
+	restplus.HandlerErrorWithCustomCode(response, request, http.StatusServiceUnavailable, http.StatusServiceUnavailable,
+		http.StatusText(http.StatusServiceUnavailable), errors.New("cluster terminal pod is not ready"))
 }
 
 func parseCommand(c string) []string {
@@ -3717,13 +3793,12 @@ func (h *handler) UpdateRegistry(req *restful.Request, resp *restful.Response) {
 		restplus.HandleInternalError(resp, req, err)
 		return
 	}
-	// check is need update password
-	if reg.RegistryAuth != nil { // if auth is nil,mean use disable auth
-		// if password is default value(****) means not update password
-		if reg.RegistryAuth.Password == strutil.SensitiveData {
-			reg.RegistryAuth.Password = oldReg.RegistryAuth.Password
+	if reg.RegistryAuth != nil && reg.RegistryAuth.Password == strutil.SensitiveData {
+		if oldReg.RegistryAuth == nil || oldReg.RegistryAuth.Password == "" {
+			restplus.HandleBadRequest(resp, req, errors.New("registry has no existing password to preserve"))
+			return
 		}
-		// if not,use new password in request
+		reg.RegistryAuth.Password = oldReg.RegistryAuth.Password
 	}
 
 	// A changed spec invalidates the deploy digest, including password-only edits
@@ -3739,7 +3814,10 @@ func (h *handler) UpdateRegistry(req *restful.Request, resp *restful.Response) {
 			return
 		}
 	}
-	_ = resp.WriteHeaderAndEntity(http.StatusOK, reg)
+	visible := strutil.HiddenPassword(*reg)
+	if writeErr := resp.WriteHeaderAndEntity(http.StatusOK, &visible); writeErr != nil {
+		logger.Errorf("write registry update response: %v", writeErr)
+	}
 }
 
 func (h *handler) DescribeRegistry(req *restful.Request, resp *restful.Response) {
@@ -3772,7 +3850,14 @@ func (h *handler) ListRegistry(req *restful.Request, resp *restful.Response) {
 			restplus.HandleInternalError(resp, req, err)
 			return
 		}
-		_ = resp.WriteHeaderAndEntity(http.StatusOK, result)
+		visible := *result
+		visible.Items = slices.Clone(result.Items)
+		for i := range visible.Items {
+			visible.Items[i] = strutil.HiddenPassword(visible.Items[i])
+		}
+		if writeErr := resp.WriteHeaderAndEntity(http.StatusOK, &visible); writeErr != nil {
+			logger.Errorf("write registry list response: %v", writeErr)
+		}
 	} else {
 		result, err := h.clusterOperator.ListRegistriesEx(ctx, q)
 		if err != nil {
@@ -3791,7 +3876,17 @@ func (h *handler) watchRegistries(req *restful.Request, resp *restful.Response, 
 		restplus.HandleInternalError(resp, req, err)
 		return
 	}
-	restplus.ServeWatch(watcher, v1.SchemeGroupVersion.WithKind("Registry"), req, resp, timeout)
+	filtered := watch.Filter(watcher, func(event watch.Event) (watch.Event, bool) {
+		if cached, ok := event.Object.(runtime.CacheableObject); ok {
+			event.Object = cached.GetObject()
+		}
+		if registry, ok := event.Object.(*v1.Registry); ok {
+			visible := strutil.HiddenPassword(*registry)
+			event.Object = &visible
+		}
+		return event, true
+	})
+	restplus.ServeWatch(filtered, v1.SchemeGroupVersion.WithKind("Registry"), req, resp, timeout)
 }
 
 func (h *handler) DeleteRegistry(req *restful.Request, resp *restful.Response) {

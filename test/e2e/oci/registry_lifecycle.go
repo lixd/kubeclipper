@@ -24,9 +24,10 @@ import (
 	"github.com/onsi/ginkgo"
 	. "github.com/onsi/gomega"
 
+	"sigs.k8s.io/yaml"
+
 	cliconfig "github.com/kubeclipper/kubeclipper/pkg/cli/config"
 	registrycli "github.com/kubeclipper/kubeclipper/pkg/cli/registry"
-	"sigs.k8s.io/yaml"
 )
 
 var _ = ginkgo.Describe("[OCI-RegistryLifecycle] [Serial]", func() {
@@ -82,7 +83,7 @@ var _ = ginkgo.Describe("[OCI-RegistryLifecycle] [Serial]", func() {
 		ginkgo.By("Bootstrapping the candidate Registry onto the empty node")
 		output := run(ctx, "deploy", "--node", host, "--user", "root", "--pk-file", sshKey,
 			"--package-registry", source, "--data-root", data, "--registry-port", port)
-		Expect(string(output)).To(ContainSubstring("deploy registry successfully"))
+		Expect(string(output)).To(ContainSubstring("Registry deployed at "))
 		hostRun(ctx, "systemctl is-active --quiet kc-registry")
 		servicePID := hostRun(ctx, registryPID)
 		Expect(servicePID).To(MatchRegexp(`^[1-9][0-9]*$`))

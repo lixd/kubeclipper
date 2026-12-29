@@ -37,7 +37,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/compression"
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -51,6 +51,8 @@ import (
 )
 
 type PublishRequest struct {
+	// StagingTag changes only the registry reference, preserving package metadata.
+	StagingTag       string
 	PackagePath      string
 	Kind             string
 	Name             string
@@ -132,7 +134,11 @@ func (p *OCIArtifactPublisher) Publish(req PublishRequest) (*PublishResult, erro
 	if _, err = packageimage.Read(img); err != nil {
 		return nil, err
 	}
-	target := repositoryRef(req.Registry, req.Kind, req.Name, req.Version)
+	tag := req.Version
+	if req.StagingTag != "" {
+		tag = req.StagingTag
+	}
+	target := repositoryRef(req.Registry, req.Kind, req.Name, tag)
 	digest, err := img.Digest()
 	if err != nil {
 		return nil, err

@@ -21,8 +21,7 @@ func supportedManifest() buildManifest {
 		}
 	}
 	manifest.Architectures = []string{"amd64", "arm64"}
-	manifest.Registries.Package = officialRegistryPrefix
-	manifest.Registries.Image = officialRegistryPrefix
+	manifest.Registry = officialRegistryPrefix
 	manifest.Bootstrap.KubeClipperVersion = manifest.Release
 	manifest.Bootstrap.ConsoleVersion = "v1.6.0"
 	manifest.Bootstrap.RegistryVersion = "3.1.1"
@@ -73,9 +72,10 @@ func TestVerifyPolicyCoverageAcceptsReleaseManifest(t *testing.T) {
 
 func TestVerifyPolicyCoverageRejectsMismatchedReleaseAndBootstrapVersions(t *testing.T) {
 	manifest := supportedManifest()
-	manifest.Bootstrap.KubeClipperVersion = "v2.0.0"
+	mismatchedVersion := manifest.Release + "-test"
+	manifest.Bootstrap.KubeClipperVersion = mismatchedVersion
 	err := verifyPolicyCoverage(&manifest, deliveryapis.DefaultSupportPolicy())
-	if err == nil || !strings.Contains(err.Error(), "release version "+manifest.Release+" does not match bootstrap/kubeclipper version v2.0.0") {
+	if err == nil || !strings.Contains(err.Error(), "release version "+manifest.Release+" does not match bootstrap/kubeclipper version "+mismatchedVersion) {
 		t.Fatalf("verifyPolicyCoverage() error = %v", err)
 	}
 }
@@ -118,7 +118,7 @@ func TestVerifyPolicyCoverageRejectsUnsupportedReleaseArchitecture(t *testing.T)
 
 func TestVerifyPolicyCoverageRejectsNonOfficialReleaseRegistry(t *testing.T) {
 	manifest := supportedManifest()
-	manifest.Registries.Package = "ghcr.io/example/kubeclipper"
+	manifest.Registry = "ghcr.io/example/kubeclipper"
 	err := verifyPolicyCoverage(&manifest, deliveryapis.DefaultSupportPolicy())
 	if err == nil || !strings.Contains(err.Error(), officialRegistryPrefix) {
 		t.Fatalf("verifyPolicyCoverage() error = %v", err)

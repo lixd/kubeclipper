@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/apis/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/clusteroperation"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
+	apierror "github.com/kubeclipper/kubeclipper/pkg/errors"
 	"github.com/kubeclipper/kubeclipper/pkg/oplog"
 	"github.com/kubeclipper/kubeclipper/pkg/platformstatus"
 	"github.com/kubeclipper/kubeclipper/pkg/query"
@@ -114,7 +116,14 @@ func (cli *Client) DescribeNode(ctx context.Context, name string) (*NodesList, e
 }
 
 func (cli *Client) DeleteNode(ctx context.Context, name string) error {
-	serverResp, err := cli.delete(ctx, fmt.Sprintf("%s/%s", ListNodesPath, name), nil, nil)
+	return cli.DeleteNodeBound(ctx, name, "")
+}
+func (cli *Client) DeleteNodeBound(ctx context.Context, name, uid string) error {
+	q := url.Values{}
+	if uid != "" {
+		q.Set("uid", uid)
+	}
+	serverResp, err := cli.delete(ctx, fmt.Sprintf("%s/%s", ListNodesPath, name), q, nil)
 	defer ensureReaderClosed(serverResp)
 	return err
 }
@@ -759,12 +768,11 @@ func (cli *Client) DescribeTemplate(ctx context.Context, name string) (*Template
 func (cli *Client) StreamList(ctx context.Context, path string, query Queries) (io.ReadCloser, error) {
 	serverResp, err := cli.get(ctx, path, query.ToRawQuery(), nil)
 	if err != nil {
-		return nil, err
-	}
-	if serverResp.statusCode >= 400 {
-		checkErr := cli.checkResponseErr(serverResp)
 		ensureReaderClosed(serverResp)
-		return nil, checkErr
+		if serverResp.statusCode == http.StatusGone {
+			return nil, &apierror.StatusError{Code: http.StatusGone, Message: err.Error()}
+		}
+		return nil, err
 	}
 	return serverResp.body, nil
 }
