@@ -79,6 +79,7 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 	cluster.ContainerRuntime.DataRootDir = "/srv/containerd"
 	cluster.Workers = v1.WorkerNodeList{{ID: worker.Name}}
 	cluster.Etcd.DataDir = "/srv/etcd"
+	cluster.Kubelet.RootDir = "/srv/kubelet"
 	body, err := json.Marshal(cluster)
 	require.NoError(t, err)
 	ws := new(restful.WebService).Consumes(restful.MIME_JSON).Produces(restful.MIME_JSON)
@@ -96,7 +97,9 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 		status        v1.PreflightStatus
 		http          int
 	}{
+		{"dirty preview", "?dryRun=true", v1.PreflightFailed, 200},
 		{"preview", "?dryRun=true", v1.PreflightWarning, 200},
+		{"dirty accepted warnings", accept, v1.PreflightFailed, 422},
 		{"invalid", accept, v1.PreflightWarning, 400},
 		{"duplicate", accept, v1.PreflightWarning, 400},
 		{"direct", accept, v1.PreflightFailed, 422},
@@ -146,6 +149,21 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 				assert.NotContains(t, input.DataPaths, cluster.Etcd.DataDir)
 			}
 			assert.Contains(t, input.DataPaths, "/srv/containerd")
+			if input.InstallDirectories == nil {
+				return nil, fmt.Errorf("missing installation directories")
+			}
+			assert.Equal(t, []string{"/var/lib/kubelet", "/srv/kubelet"}, input.InstallDirectories.Kubelet)
+			assert.Equal(t, "/etc/kubernetes", input.InstallDirectories.Kubernetes)
+			assert.Equal(t, "/srv/containerd", input.InstallDirectories.Containerd)
+			assert.Contains(t, input.InstallDirectories.RuntimeRoots, "/var/lib/containerd")
+			assert.Contains(t, input.InstallDirectories.CleanupRoots, "/var/lib/cni")
+			assert.Contains(t, input.InstallDirectories.CleanupRoots, "/var/lib/calico")
+			assert.Contains(t, input.InstallDirectories.CleanupRoots, "/var/lib/dockershim")
+			if input.ControlPlane {
+				assert.Equal(t, "/srv/etcd", input.InstallDirectories.Etcd)
+			} else {
+				assert.Empty(t, input.InstallDirectories.Etcd)
+			}
 			checks := []v1.PreflightCheck{
 				{Name: "cpu", Status: v1.PreflightPassed}, {Name: "memory", Status: tc.status},
 				{Name: "ports", Status: v1.PreflightPassed}, {Name: "glibc", Status: v1.PreflightPassed, Reason: "containerd compatibility"},
@@ -161,6 +179,15 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 				checks[1].Actual = "1.9 GiB"
 				checks[1].Reason = "translated reason"
 			}
+			directories := v1.PreflightCheck{Name: "installDirectories", Status: v1.PreflightPassed}
+			if strings.HasPrefix(tc.change, "dirty") {
+				checks[1].Status = v1.PreflightPassed
+				if !input.ControlPlane {
+					directories.Status = v1.PreflightFailed
+					directories.Reason = "/srv/kubelet must be empty"
+				}
+			}
+			checks = append(checks, directories)
 			data, err := json.Marshal(checks)
 			if err != nil {
 				return nil, err
@@ -169,7 +196,7 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 		})}
 
 		creates := 0
-		if tc.http == 200 && tc.change != "preview" {
+		if tc.http == 200 && !strings.Contains(tc.change, "preview") {
 			operator.EXPECT().GetNodeEx(gomock.Any(), node.Name, "").Return(&node, nil)
 			operator.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c *v1.Cluster) (*v1.Cluster, error) {
 				creates++
@@ -181,7 +208,7 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/clusters"+tc.query, bytes.NewReader(body))
 		request.Header.Set("Content-Type", restful.MIME_JSON)
 		switch tc.change {
-		case "preview", "direct":
+		case "preview", "dirty preview", "direct":
 		case "invalid":
 			request.Header.Set(v1.PreflightConfirmationHeader, "v1:zz:zz")
 		case "duplicate":
@@ -218,6 +245,10 @@ func TestClusterCreateRechecksOCIPlanBeforeWriting(t *testing.T) {
 			}
 			require.NotNil(t, preview.Preflight)
 			require.Equal(t, tc.status, preview.Preflight.Status)
+			if strings.HasPrefix(tc.change, "dirty") {
+				require.Contains(t, response.Body.String(), "/srv/kubelet must be empty")
+				require.Zero(t, writes.created-before)
+			}
 			require.Contains(t, response.Body.String(), cri.Transport.Digest)
 		} else {
 			require.Contains(t, response.Body.String(), string(v1.ClusterInstalling))

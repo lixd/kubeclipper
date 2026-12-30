@@ -89,6 +89,17 @@ func serveClusterPreflight(response http.ResponseWriter, request *http.Request) 
 }
 
 func checkNodeEnvironment(ctx context.Context, input agentclient.NodePreflightRequest) []corev1.PreflightCheck {
+	var checks []corev1.PreflightCheck
+	if input.InstallDirectories != nil {
+		check := corev1.PreflightCheck{Name: preflight.InstallDirectoriesCheck, Status: corev1.PreflightPassed}
+		if err := input.InstallDirectories.Check(); err != nil {
+			check.Status, check.Reason = corev1.PreflightFailed, err.Error()
+		}
+		checks = append(checks, check)
+	}
+	if input.DirectoryOnly() {
+		return checks
+	}
 	cpuCount := runtime.NumCPU()
 	cpu := corev1.PreflightCheck{Name: "cpu", Status: corev1.PreflightPassed, Actual: fmt.Sprint(cpuCount)}
 	if input.ControlPlane {
@@ -104,7 +115,7 @@ func checkNodeEnvironment(ctx context.Context, input agentclient.NodePreflightRe
 	if memoryStat != nil {
 		total = memoryStat.Total
 	}
-	checks := []corev1.PreflightCheck{cpu, checkNodeMemory(total, err, input.ControlPlane)}
+	checks = append(checks, cpu, checkNodeMemory(total, err, input.ControlPlane))
 	for _, dataPath := range input.DataPaths {
 		checks = append(checks, checkNodeDisk(ctx, dataPath))
 	}

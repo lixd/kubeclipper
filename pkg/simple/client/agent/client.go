@@ -29,12 +29,18 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/constatns"
 	deliveryapis "github.com/kubeclipper/kubeclipper/pkg/delivery/apis"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
+	"github.com/kubeclipper/kubeclipper/pkg/utils/preflight"
 )
 
 type NodePreflightRequest struct {
-	ControlPlane bool                            `json:"controlPlane"`
-	DataPaths    []string                        `json:"dataPaths"`
-	Containerd   *deliveryapis.ResolvedComponent `json:"containerd"`
+	ControlPlane       bool                            `json:"controlPlane"`
+	DataPaths          []string                        `json:"dataPaths"`
+	Containerd         *deliveryapis.ResolvedComponent `json:"containerd"`
+	InstallDirectories *preflight.InstallDirectories   `json:"installDirectories,omitempty"`
+}
+
+func (r NodePreflightRequest) DirectoryOnly() bool {
+	return r.InstallDirectories != nil && len(r.DataPaths) == 0 && r.Containerd == nil
 }
 
 func NewClient(caFile, certFile, keyFile string, timeout time.Duration) (*http.Client, error) {

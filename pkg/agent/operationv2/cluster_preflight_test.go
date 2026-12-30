@@ -14,6 +14,7 @@ import (
 
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	agentclient "github.com/kubeclipper/kubeclipper/pkg/simple/client/agent"
+	"github.com/kubeclipper/kubeclipper/pkg/utils/preflight"
 )
 
 func TestClusterPreflightOnAgentListener(t *testing.T) {
@@ -50,6 +51,39 @@ func TestClusterPreflightOnAgentListener(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
 		t.Fatalf("preflight changed a target path, stat: %v", err)
 	}
+}
+
+func TestInstallDirectoriesOnAgentListener(t *testing.T) {
+	root := t.TempDir()
+	dirs := preflight.InstallDirectories{Kubernetes: filepath.Join(root, "kubernetes"), Kubelet: []string{filepath.Join(root, "kubelet")}}
+	requestData, err := json.Marshal(agentclient.NodePreflightRequest{InstallDirectories: &dirs})
+	require.NoError(t, err)
+	probe := func() corev1.PreflightCheck {
+		request := verifiedRequest(corev1.AgentClusterPreflightPath, DefaultServerClientIdentity)
+		request.Method = http.MethodPost
+		request.Body = io.NopCloser(bytes.NewReader(requestData))
+		response := httptest.NewRecorder()
+		(&LogHandler{}).ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code)
+		var checks []corev1.PreflightCheck
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &checks))
+		require.Len(t, checks, 1)
+		require.Equal(t, preflight.InstallDirectoriesCheck, checks[0].Name)
+		return checks[0]
+	}
+	require.Equal(t, corev1.PreflightPassed, probe().Status)
+	require.NoDirExists(t, dirs.Kubelet[0])
+
+	require.NoError(t, os.Mkdir(dirs.Kubelet[0], 0700))
+	path := filepath.Join(dirs.Kubelet[0], ".appeared-after-preview")
+	require.NoError(t, os.WriteFile(path, []byte("sentinel"), 0600))
+	check := probe()
+	require.Equal(t, corev1.PreflightFailed, check.Status)
+	require.Contains(t, check.Reason, dirs.Kubelet[0])
+	require.NotContains(t, check.Reason, "sentinel")
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "sentinel", string(got))
 }
 
 func TestNodeMemorySeverity(t *testing.T) {

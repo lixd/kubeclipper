@@ -304,6 +304,9 @@ func (h *handler) AddOrRemoveNodes(request *restful.Request, response *restful.R
 		return
 	}
 
+	if pn.Operation == clusteroperation.NodesOperationAdd {
+		c = c.DeepCopy()
+	}
 	if err = pn.MakeCompare(c); err != nil {
 		if errors.Is(err, clusteroperation.ErrInvalidNodesOperation) || errors.Is(err, clusteroperation.ErrInvalidNodesRole) ||
 			errors.Is(err, clusteroperation.ErrInvalidNodesTopology) {
@@ -391,6 +394,10 @@ func (h *handler) AddOrRemoveNodes(request *restful.Request, response *restful.R
 				))
 				return
 			}
+		}
+		if err := h.checkAddedNodeDirectories(ctx, c, nodes, pn.Role == common.NodeRoleMaster); err != nil {
+			restplus.HandleBadRequest(response, request, err)
+			return
 		}
 	}
 

@@ -39,6 +39,7 @@ import (
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1/k8s"
 	agentclient "github.com/kubeclipper/kubeclipper/pkg/simple/client/agent"
+	"github.com/kubeclipper/kubeclipper/pkg/utils/preflight"
 )
 
 const (
@@ -88,10 +89,12 @@ func (h *handler) runClusterPreflight(
 			defer func() { <-slots }()
 			node := &nodes[i]
 			controlPlane := node.Role == "control-plane"
+			directories := k8s.NodeInstallDirectories(c, controlPlane)
 			nodeInput := agentclient.NodePreflightRequest{
-				ControlPlane: controlPlane,
-				DataPaths:    k8s.NodeReadinessPaths(c, controlPlane),
-				Containerd:   &containerd,
+				ControlPlane:       controlPlane,
+				DataPaths:          k8s.NodeReadinessPaths(c, controlPlane),
+				Containerd:         &containerd,
+				InstallDirectories: &directories,
 			}
 			checks, err := h.probeNode(ctx, node.ID, seen[node.ID], nodeInput)
 			if err != nil {
@@ -113,6 +116,24 @@ func (h *handler) runClusterPreflight(
 		report.Status = report.Status.Combine(node.Status)
 	}
 	return report, nil
+}
+
+func (h *handler) checkAddedNodeDirectories(ctx context.Context, c *corev1.Cluster, nodes []component.Node, controlPlane bool) error {
+	ctx, cancel := context.WithTimeout(ctx, corev1.ClusterPreflightTimeout)
+	defer cancel()
+	directories := k8s.NodeInstallDirectories(c, controlPlane)
+	for _, node := range nodes {
+		checks, err := h.probeNode(ctx, node.ID, node.UID, agentclient.NodePreflightRequest{InstallDirectories: &directories})
+		if err != nil {
+			return fmt.Errorf("node %s installation directory check: %w", node.ID, err)
+		}
+		for _, check := range checks {
+			if check.Status != corev1.PreflightPassed {
+				return fmt.Errorf("node %s installation directory check: %s", node.ID, check.Reason)
+			}
+		}
+	}
+	return nil
 }
 
 func (h *handler) probeNode(ctx context.Context, id, uid string, input agentclient.NodePreflightRequest) ([]corev1.PreflightCheck, error) {
@@ -158,22 +179,25 @@ func (h *handler) probeNode(ctx context.Context, id, uid string, input agentclie
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("agent probe returned %s", response.Status)
 	}
-	return readNodePreflightChecks(response.Body, input.DataPaths)
+	return readNodePreflightChecks(response.Body, input)
 }
 
-func readNodePreflightChecks(body io.Reader, paths []string) ([]corev1.PreflightCheck, error) {
+func readNodePreflightChecks(body io.Reader, input agentclient.NodePreflightRequest) ([]corev1.PreflightCheck, error) {
 	data, err := io.ReadAll(io.LimitReader(body, maxPreflightResponse+1))
 	if err != nil || len(data) > maxPreflightResponse {
 		return nil, fmt.Errorf("could not read agent probe response")
 	}
 	type metric struct{ name, path string }
-	expected := map[metric]bool{
-		{name: "cpu"}:    true,
-		{name: "memory"}: true,
-		{name: "ports"}:  true,
-		{name: "glibc"}:  true,
+	expected := map[metric]bool{}
+	if input.InstallDirectories != nil {
+		expected[metric{name: preflight.InstallDirectoriesCheck}] = true
 	}
-	for _, path := range paths {
+	if !input.DirectoryOnly() {
+		for _, name := range []string{"cpu", "memory", "ports", "glibc"} {
+			expected[metric{name: name}] = true
+		}
+	}
+	for _, path := range input.DataPaths {
 		expected[metric{name: "disk", path: path}] = true
 	}
 	var checks []corev1.PreflightCheck
@@ -186,6 +210,9 @@ func readNodePreflightChecks(body io.Reader, paths []string) ([]corev1.Preflight
 			return nil, fmt.Errorf("unexpected or duplicate check in agent probe response")
 		}
 		delete(expected, key)
+		if check.Name == preflight.InstallDirectoriesCheck && check.Status != corev1.PreflightPassed && check.Status != corev1.PreflightFailed {
+			return nil, fmt.Errorf("invalid installation directory check status in agent probe response")
+		}
 		switch check.Status {
 		case corev1.PreflightPassed, corev1.PreflightWarning, corev1.PreflightFailed, corev1.PreflightUnverified:
 		case corev1.PreflightSkipped:
