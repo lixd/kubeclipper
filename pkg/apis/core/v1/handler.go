@@ -401,8 +401,16 @@ func (h *handler) AddOrRemoveNodes(request *restful.Request, response *restful.R
 		}
 	}
 
+	nodeAddresses := make(map[string]string)
 	if pn.Operation == clusteroperation.NodesOperationRemove {
-		if err := h.checkDrainNodeNames(ctx, c, nodes); err != nil {
+		if err := h.checkDrainNodeNames(ctx, c, nodes, nodeAddresses); err != nil {
+			restplus.HandleError(response, request, err)
+			return
+		}
+	}
+
+	if pn.Role == common.NodeRoleMaster || pn.Operation == clusteroperation.NodesOperationAdd {
+		if err := h.checkWorkerAPIAddresses(ctx, c, nodes, nodeAddresses, pn.Role == common.NodeRoleWorker); err != nil {
 			restplus.HandleError(response, request, err)
 			return
 		}
@@ -511,7 +519,12 @@ func (h *handler) ConvertNodes(request *restful.Request, response *restful.Respo
 			return
 		}
 	}
-	if err := h.checkDrainNodeNames(ctx, c, converted); err != nil {
+	nodeAddresses := make(map[string]string)
+	if err := h.checkDrainNodeNames(ctx, c, converted, nodeAddresses); err != nil {
+		restplus.HandleError(response, request, err)
+		return
+	}
+	if err := h.checkWorkerAPIAddresses(ctx, c, converted, nodeAddresses, pcn.Role == common.NodeRoleWorker); err != nil {
 		restplus.HandleError(response, request, err)
 		return
 	}
@@ -762,8 +775,7 @@ func (h *handler) CreateClusters(request *restful.Request, response *restful.Res
 	op, err := h.parseOperationFromCluster(extraMeta, &c, v1.ActionInstall)
 	if err != nil {
 		var resolverErr *deliveryapis.ResolverError
-		if errors.Is(err, k8s.ErrInstallMetadataTarget) || errors.As(err, &resolverErr) {
-			// Report invalid install metadata targets and delivery choices as bad requests.
+		if errors.Is(err, k8s.ErrInstallMetadataTarget) || errors.Is(err, k8s.ErrWorkerAPIAddress) || errors.As(err, &resolverErr) {
 			restplus.HandleBadRequest(response, request, err)
 			return
 		}

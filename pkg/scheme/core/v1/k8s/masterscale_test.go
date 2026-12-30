@@ -115,7 +115,7 @@ func masterStepFixtureMetadata() *component.ExtraMetadata {
 		KubeVersion: "v1.33.0",
 		Masters: []component.Node{
 			{ID: "joining", IPv4: "127.0.0.1", NodeIPv4: "127.0.0.1", Hostname: "joining"},
-			{ID: "surviving", IPv4: "127.0.0.1", NodeIPv4: "127.0.0.1", Hostname: "surviving"},
+			{ID: "surviving", IPv4: "127.0.0.1", NodeIPv4: "192.0.2.12", Hostname: "surviving"},
 		},
 		Workers: []component.Node{
 			{ID: "worker-1", IPv4: "192.0.2.10", NodeIPv4: "192.0.2.10", Hostname: "worker-1"},

@@ -63,6 +63,18 @@ func TestAddNodesChecksInstallDirectoriesBeforeWriting(t *testing.T) {
 			operator.EXPECT().GetNodeEx(gomock.Any(), node.Name, "0").Return(node, nil).Times(6)
 			h := &handler{clusterOperator: operator, operationV2Store: &backupTestOperations{}, genericConfig: &generic.ServerRunOptions{}}
 			probes, dirty := 0, true
+			masterReads := 0
+			if role == "worker" {
+				master := &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: "target-master"},
+					Status:     corev1.NodeStatus{NodeIpv4DefaultIP: "192.0.2.11"},
+				}
+				operator.EXPECT().GetNodeEx(gomock.Any(), "target-master", "0").DoAndReturn(func(context.Context, string, string) (*corev1.Node, error) {
+					masterReads++
+					require.Equal(t, masterReads+1, probes, "read the master after a successful directory check")
+					return master, nil
+				}).Times(2)
+			}
 			operator.EXPECT().GetNode(gomock.Any(), node.Name).DoAndReturn(func(context.Context, string) (*corev1.Node, error) {
 				require.Equal(t, 3, probes, "admission must finish before marking the node")
 				return node.DeepCopy(), nil
@@ -114,6 +126,9 @@ func TestAddNodesChecksInstallDirectoriesBeforeWriting(t *testing.T) {
 				response := httptest.NewRecorder()
 				container.ServeHTTP(response, request)
 				require.Equal(t, status, response.Code, response.Body.String())
+				if role == "worker" {
+					require.Equal(t, i, masterReads)
+				}
 				if dirty {
 					require.Contains(t, response.Body.String(), node.Name)
 					require.Contains(t, response.Body.String(), "/etc/kubernetes/admin.conf")

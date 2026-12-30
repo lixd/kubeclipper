@@ -610,7 +610,8 @@ func (stepper *ClusterNode) InitStepper(c *v1.Cluster, metadata *component.Extra
 
 	stepper.NodeRole = ""
 	stepper.WorkerNodeVIP = c.Networking.WorkerNodeVip
-	stepper.Masters = metadata.GetMasterNodeIP()
+	stepper.Masters = metadata.GetMasterNodeClusterIP()
+	stepper.workerAPIMasterIDs = WorkerAPIMasterIDs(c, metadata.Masters.GetNodeIDs(), true)
 	stepper.ImageRegistry = c.ResolvedImageRegistry
 	stepper.APIServerDomainName = apiServerDomain
 	// TODO: No vip is currently introduced as controlPlaneEndpoint
@@ -621,6 +622,11 @@ func (stepper *ClusterNode) InitStepper(c *v1.Cluster, metadata *component.Extra
 }
 
 func (stepper *ClusterNode) InstallSteps(role string, nodes []v1.StepNode) ([]v1.Step, error) {
+	if role == NodeRoleWorker && len(nodes) > 0 {
+		if err := ValidateWorkerAPIMasters(stepper.workerAPIMasterIDs, stepper.Masters); err != nil {
+			return nil, err
+		}
+	}
 	stepper.setRole(role)
 	bytes, err := json.Marshal(stepper)
 	if err != nil {

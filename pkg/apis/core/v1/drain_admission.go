@@ -12,7 +12,7 @@ import (
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 )
 
-func (h *handler) checkDrainNodeNames(ctx context.Context, c *corev1.Cluster, targets []component.Node) error {
+func (h *handler) checkDrainNodeNames(ctx context.Context, c *corev1.Cluster, targets []component.Node, nodeAddresses map[string]string) error {
 	if !c.Kubelet.IPAsName {
 		return nil
 	}
@@ -43,6 +43,7 @@ func (h *handler) checkDrainNodeNames(ctx context.Context, c *corev1.Cluster, ta
 			if err != nil {
 				return fmt.Errorf("read retained node %q: %w", ref.ID, err)
 			}
+			nodeAddresses[ref.ID] = node.Status.NodeIpv4DefaultIP
 			ip, err := netip.ParseAddr(node.Status.NodeIpv4DefaultIP)
 			if err != nil || !ip.Is4() {
 				return apierrors.NewBadRequest(fmt.Sprintf("retained node %q requires a valid node IPv4 address for IPAsName", ref.ID))

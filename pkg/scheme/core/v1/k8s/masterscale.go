@@ -21,9 +21,13 @@ package k8s
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +37,7 @@ import (
 
 	"github.com/kubeclipper/kubeclipper/pkg/component"
 	"github.com/kubeclipper/kubeclipper/pkg/logger"
+	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
 	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/cmdutil"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/fileutil"
@@ -269,20 +274,14 @@ func EtcdMemberRemoveSteps(local v1.StepNode, leaving []v1.StepNode) ([]v1.Step,
 // (appended back for IP resolution), so their addresses must be filtered out
 // of the real server list.
 func LvsCareRefreshSteps(cluster *v1.Cluster, metadata *component.ExtraMetadata, nodes, leaving []v1.StepNode) ([]v1.Step, error) {
-	masters := metadata.GetMasterNodeIP()
-	if len(leaving) > 0 {
-		exclude := make(map[string]struct{}, len(leaving))
-		for _, n := range leaving {
-			exclude[n.ID] = struct{}{}
+	masters := metadata.GetMasterNodeClusterIP()
+	for _, node := range leaving {
+		delete(masters, node.ID)
+	}
+	if len(nodes) > 0 && cluster.Networking.WorkerNodeVip != "" {
+		if err := ValidateWorkerAPIMasters(slices.Sorted(maps.Keys(masters)), masters); err != nil {
+			return nil, err
 		}
-		filtered := make(map[string]string, len(masters))
-		for id, ip := range masters {
-			if _, ok := exclude[id]; ok {
-				continue
-			}
-			filtered[id] = ip
-		}
-		masters = filtered
 	}
 	payload := LvsCare{
 		WorkerNodeVIP:       cluster.Networking.WorkerNodeVip,
@@ -314,6 +313,37 @@ func LvsCareRefreshSteps(cluster *v1.Cluster, metadata *component.ExtraMetadata,
 			},
 		},
 	}, nil
+}
+
+var ErrWorkerAPIAddress = errors.New("invalid worker API address")
+
+// WorkerAPIMasterIDs selects the control planes whose node-network addresses
+// the worker join or refresh will use.
+func WorkerAPIMasterIDs(cluster *v1.Cluster, masterIDs []string, joiningWorker bool) []string {
+	if cluster.Networking.WorkerNodeVip != "" {
+		return masterIDs
+	}
+	// An imported cluster uses the first control plane as kubeadm's endpoint.
+	_, imported := cluster.Labels[common.LabelClusterProviderName]
+	if joiningWorker && len(masterIDs) > 0 && (len(masterIDs) == 1 || imported) {
+		return masterIDs[:1]
+	}
+	return nil
+}
+
+func ValidateWorkerAPIMasters(masterIDs []string, addresses map[string]string) error {
+	seen := make(map[netip.Addr]string, len(masterIDs))
+	for _, id := range masterIDs {
+		ip, err := netip.ParseAddr(addresses[id])
+		if err != nil || !ip.Is4() || !(ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() || ip.IsLoopback()) {
+			return fmt.Errorf("%w: control-plane node %q requires a valid node IPv4 address", ErrWorkerAPIAddress, id)
+		}
+		if first, ok := seen[ip]; ok && first != id {
+			return fmt.Errorf("%w: control-plane nodes %q and %q share node IPv4 address %s", ErrWorkerAPIAddress, first, id, ip)
+		}
+		seen[ip] = id
+	}
+	return nil
 }
 
 // nodeCandidateIPs collects the deduplicated candidate addresses of the given

@@ -17,7 +17,7 @@ func TestLvsCareRefreshCarriesAPIServerDomain(t *testing.T) {
 		cluster := &v1.Cluster{}
 		cluster.Networking.WorkerNodeVip = "169.254.169.100"
 		cluster.Networking.DNSDomain = domain
-		steps, err := LvsCareRefreshSteps(cluster, &component.ExtraMetadata{Masters: component.NodeList{{ID: "master", IPv4: "192.0.2.1"}}}, []v1.StepNode{{ID: "worker"}}, nil)
+		steps, err := LvsCareRefreshSteps(cluster, &component.ExtraMetadata{Masters: component.NodeList{{ID: "master", IPv4: "192.0.2.1", NodeIPv4: "192.0.2.1"}}}, []v1.StepNode{{ID: "worker"}}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

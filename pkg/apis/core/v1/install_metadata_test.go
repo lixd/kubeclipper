@@ -25,8 +25,8 @@ import (
 func TestCreateInstallMetadataAdmission(t *testing.T) {
 	const masterIP, workerIP = "192.0.2.41", "192.0.2.42"
 	for _, tc := range []struct {
-		name, master, worker, other, problem string
-		labels, defaultMode                  bool
+		name, master, worker, other, problem                        string
+		labels, defaultMode, workerVIP, duplicateMasters, noWorkers bool
 	}{
 		{name: "missing master", worker: workerIP, problem: "kc-master"},
 		{name: "invalid master", master: "not-an-ip", worker: workerIP, problem: "kc-master"},
@@ -35,7 +35,11 @@ func TestCreateInstallMetadataAdmission(t *testing.T) {
 		{name: "untagged worker shares master name", master: masterIP, worker: masterIP, problem: "kc-master"},
 		{name: "untagged worker shares labelled worker name", master: masterIP, worker: workerIP, other: workerIP, labels: true, problem: "kc-worker"},
 		{name: "untagged worker without node IP", master: masterIP},
-		{name: "hostname mode without node IP", labels: true, defaultMode: true},
+		{name: "hostname mode with unreported worker address", master: masterIP, labels: true, defaultMode: true},
+		{name: "direct worker without master address", defaultMode: true, labels: true, problem: "worker API"},
+		{name: "VIP worker with non IPv4 master address", master: "2001:db8::41", defaultMode: true, workerVIP: true, problem: "worker API"},
+		{name: "duplicate VIP backends in hostname mode", master: masterIP, defaultMode: true, workerVIP: true, duplicateMasters: true, problem: "worker API"},
+		{name: "duplicate addresses without worker consumers", master: masterIP, defaultMode: true, workerVIP: true, duplicateMasters: true, noWorkers: true},
 	} {
 		for _, query := range []string{"?dryRun=true", ""} {
 			t.Run(tc.name+query, func(t *testing.T) {
@@ -45,17 +49,31 @@ func TestCreateInstallMetadataAdmission(t *testing.T) {
 				cluster.Annotations = map[string]string{common.AnnotationOnlyInstallKubernetesComp: "true"}
 				cluster.Kubelet.IPAsName = !tc.defaultMode
 				cluster.Kubelet.NodeIP = "192.0.2.99"
-				cluster.Workers = corev1.WorkerNodeList{{ID: "kc-worker"}}
-				if tc.labels {
-					cluster.Workers[0].Labels = map[string]string{"pool": "blue"}
+				if tc.workerVIP {
+					cluster.Networking.WorkerNodeVip = "169.254.169.100"
 				}
-
 				master := installMetadataNode("kc-master", "10.0.0.1")
-				worker := installMetadataNode("kc-worker", "10.0.0.2")
 				// The existing CIDR check reads ListNodes. The operation plan uses the GetNodeEx snapshot.
-				listed := []corev1.Node{master, worker}
-				master.Status.NodeIpv4DefaultIP, worker.Status.NodeIpv4DefaultIP = tc.master, tc.worker
-				nodes := []corev1.Node{master, worker}
+				listed := []corev1.Node{master}
+				master.Status.NodeIpv4DefaultIP = tc.master
+				nodes := []corev1.Node{master}
+				if !tc.noWorkers {
+					worker := installMetadataNode("kc-worker", "10.0.0.2")
+					listed = append(listed, worker)
+					worker.Status.NodeIpv4DefaultIP = tc.worker
+					nodes = append(nodes, worker)
+					cluster.Workers = corev1.WorkerNodeList{{ID: worker.Name}}
+					if tc.labels {
+						cluster.Workers[0].Labels = map[string]string{"pool": "blue"}
+					}
+				}
+				if tc.duplicateMasters {
+					peer := installMetadataNode("kc-peer", "10.0.0.4")
+					listed = append(listed, peer)
+					peer.Status.NodeIpv4DefaultIP = tc.master
+					nodes = append(nodes, peer)
+					cluster.Masters = append(cluster.Masters, corev1.WorkerNode{ID: peer.Name})
+				}
 				if tc.other != "" {
 					other := installMetadataNode("kc-other", "10.0.0.3")
 					listed = append(listed, other)
@@ -115,6 +133,11 @@ func TestCreateInstallMetadataAdmission(t *testing.T) {
 				if tc.problem != "" {
 					assert.Equal(t, http.StatusBadRequest, res.Code, res.Body.String())
 					assert.Contains(t, res.Body.String(), tc.problem)
+					if tc.duplicateMasters {
+						assert.Contains(t, res.Body.String(), "kc-master")
+						assert.Contains(t, res.Body.String(), "kc-peer")
+						assert.Contains(t, res.Body.String(), masterIP)
+					}
 					assert.Zero(t, probes.Load())
 				} else {
 					require.Equal(t, http.StatusOK, res.Code, res.Body.String())
