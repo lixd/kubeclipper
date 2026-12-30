@@ -129,6 +129,15 @@ func AtomicWriteFile(path string, data []byte, mode os.FileMode) error {
 }
 
 func AtomicWrite(path string, mode os.FileMode, write func(io.Writer) error) error {
+	return AtomicWriteContext(context.Background(), path, mode, write)
+}
+
+// AtomicWriteContext publishes a complete file only if writing succeeds and
+// the context is still active before the rename.
+func AtomicWriteContext(ctx context.Context, path string, mode os.FileMode, write func(io.Writer) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, cacheDirMode); err != nil {
 		return err
@@ -151,6 +160,9 @@ func AtomicWrite(path string, mode os.FileMode, write func(io.Writer) error) err
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return os.Rename(tmpPath, path)
 }

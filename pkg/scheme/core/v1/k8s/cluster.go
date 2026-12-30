@@ -19,11 +19,14 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -753,34 +756,122 @@ func (stepper *Recovery) NewInstance() component.ObjectMeta {
 	return stepper
 }
 
-func (stepper *Recovery) Download(ctx context.Context, opts component.Options) ([]byte, error) {
-	err := os.MkdirAll(stepper.RestoreDir, os.ModePerm)
-	if err != nil {
-		logger.Errorf("mkdir restore dir failed: %s", err.Error())
+func (stepper *Recovery) Download(ctx context.Context, _ component.Options) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	downloadFile := filepath.Join(stepper.RestoreDir, stepper.BackupFileName)
-
-	writer, err := os.OpenFile(downloadFile, os.O_CREATE|os.O_RDWR, 0666)
-	if err != nil {
-		logger.Errorf("create restore file failed: %s", err.Error())
-		return nil, err
+	if stepper.RestoreDir == "" {
+		return nil, fmt.Errorf("restore directory cannot be empty")
 	}
-
-	b, err := stepper.BackupStoreCreate()
-	if err != nil {
-		logger.Errorf("create backup store failed: %s", err.Error())
-		return nil, err
+	key := stepper.BackupFileName
+	base := filepath.Base(key)
+	if base == "." || base == ".." || strings.HasSuffix(key, string(filepath.Separator)) ||
+		strings.ContainsRune(key, 0) || strings.ContainsRune(base, '\\') {
+		return nil, fmt.Errorf("invalid backup filename %q", key)
 	}
-	err = b.Download(ctx, stepper.BackupFileName, writer)
-	if err != nil {
-		logger.Errorf("download backup file failed: %s", err.Error())
-		return nil, err
+	if stepper.BackupFileSize <= 0 {
+		return nil, fmt.Errorf("backup file size must be positive")
+	}
+	wantMD5, err := hex.DecodeString(stepper.BackupFileMD5)
+	if err != nil || len(wantMD5) != md5.Size || hex.EncodeToString(wantMD5) != stepper.BackupFileMD5 {
+		return nil, fmt.Errorf("backup file MD5 must be a 32-character lowercase hex digest")
 	}
 
+	store, err := stepper.BackupStoreCreate()
+	if err != nil {
+		return nil, err
+	}
+	var source os.FileInfo
+	if fs, ok := store.(*bs.FilesystemStore); ok {
+		sourcePath := filepath.Join(fs.RootDir, key)
+		source, err = os.Stat(sourcePath)
+		if err != nil {
+			return nil, err
+		}
+		if !source.Mode().IsRegular() {
+			return nil, fmt.Errorf("backup source %q is not a regular file", sourcePath)
+		}
+	}
+	target := filepath.Join(stepper.RestoreDir, base)
+	sameFile, err := recoveryTargetIsSource(target, source)
+	if err != nil {
+		return nil, err
+	}
+
+	verifyDownload := func(dst io.Writer) error {
+		checksum := md5.New()
+		writer := &recoveryDownloadWriter{
+			ctx:   ctx,
+			dst:   io.MultiWriter(dst, checksum),
+			limit: stepper.BackupFileSize,
+		}
+		if err := store.Download(ctx, key, writer); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if writer.size != stepper.BackupFileSize {
+			return fmt.Errorf("downloaded backup size %d does not match expected size %d", writer.size, stepper.BackupFileSize)
+		}
+		if !bytes.Equal(checksum.Sum(nil), wantMD5) {
+			return fmt.Errorf("downloaded backup MD5 does not match backup metadata")
+		}
+		return nil
+	}
+	if sameFile {
+		err = verifyDownload(io.Discard)
+	} else {
+		err = downloader.AtomicWriteContext(ctx, target, 0600, verifyDownload)
+	}
+	if err != nil {
+		return nil, err
+	}
 	logger.Info("download backup file successfully")
-
 	return nil, nil
+}
+
+func recoveryTargetIsSource(path string, source os.FileInfo) (bool, error) {
+	target, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if target.Mode()&os.ModeSymlink != 0 {
+		referent, err := os.Stat(path)
+		if err != nil {
+			return false, fmt.Errorf("resolve restore target %q: %w", path, err)
+		}
+		if source != nil && os.SameFile(source, referent) {
+			return true, nil
+		}
+		return false, fmt.Errorf("restore target %q is a symbolic link to a different file", path)
+	}
+	if !target.Mode().IsRegular() {
+		return false, fmt.Errorf("restore target %q is not a regular file", path)
+	}
+	return source != nil && os.SameFile(source, target), nil
+}
+
+type recoveryDownloadWriter struct {
+	ctx   context.Context
+	dst   io.Writer
+	limit int64
+	size  int64
+}
+
+func (w *recoveryDownloadWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if int64(len(p)) > w.limit-w.size {
+		return 0, fmt.Errorf("downloaded backup exceeds expected size %d", w.limit)
+	}
+	n, err := w.dst.Write(p)
+	w.size += int64(n)
+	return n, err
 }
 
 func (stepper *Recovery) BeforeRecovery(ctx context.Context, opts component.Options) ([]byte, error) {

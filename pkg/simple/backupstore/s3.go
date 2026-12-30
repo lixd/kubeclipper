@@ -114,6 +114,7 @@ func (receiver *ObjectStore) Download(ctx context.Context, fileName string, w io
 	if err != nil {
 		return err
 	}
+	defer obj.Close()
 
 	_, err = bufio.NewReader(obj).WriteTo(w)
 	return err
