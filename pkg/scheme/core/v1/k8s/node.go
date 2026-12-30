@@ -218,26 +218,22 @@ func (stepper *GenNode) MakeUninstallSteps(metadata *component.ExtraMetadata, pa
 		return fmt.Errorf("no existing control-plane node available to serve the drain and etcd steps")
 	}
 	if len(stepper.uninstallSteps) == 0 {
-		args := []string{"--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=5m"}
-		for _, node := range patchNodes {
-			d := &Drain{}
-			steps, err := d.InitStepper(node.Hostname, args).UninstallSteps([]v1.StepNode{masters[0]})
-			if err != nil {
-				return err
-			}
-			stepper.uninstallSteps = append(stepper.uninstallSteps, steps...)
+		steps, err := DrainNodeSteps(stepper.Cluster.Kubelet, masters[0], patchNodes)
+		if err != nil {
+			return err
 		}
+		stepper.uninstallSteps = append(stepper.uninstallSteps, steps...)
 
 		if stepper.role == NodeRoleMaster {
 			// Drain first: removing local etcd shuts down the leaving API server
 			// and prevents its kubelet from finishing Pod termination.
-			steps, err := EtcdMemberRemoveSteps(masters[0], patchNodes)
+			steps, err = EtcdMemberRemoveSteps(masters[0], patchNodes)
 			if err != nil {
 				return err
 			}
 			stepper.uninstallSteps = append(stepper.uninstallSteps, steps...)
 		}
-		steps, err := KubeadmReset(patchNodes)
+		steps, err = KubeadmReset(patchNodes)
 		if err != nil {
 			return err
 		}
@@ -366,6 +362,22 @@ func (stepper *JoinCmd) InstallSteps(nodes []v1.StepNode) ([]v1.Step, error) {
 
 func (stepper *JoinCmd) UninstallSteps() ([]v1.Step, error) {
 	return nil, fmt.Errorf("JoinCmd does not support uninstall steps")
+}
+
+// DrainNodeSteps builds steps that address the affected Kubernetes Nodes from a surviving control plane.
+func DrainNodeSteps(kubelet v1.Kubelet, executor v1.StepNode, targets []v1.StepNode) ([]v1.Step, error) {
+	args := []string{"--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=5m"}
+	steps := make([]v1.Step, 0, len(targets))
+	for _, target := range targets {
+		name := kubelet.NodeName(target.Hostname, target.NodeIPv4)
+		drain := (&Drain{}).InitStepper(name, args)
+		nodeSteps, err := drain.UninstallSteps([]v1.StepNode{executor})
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, nodeSteps...)
+	}
+	return steps, nil
 }
 
 func (stepper *Drain) InitStepper(hostname string, extraArgs []string) *Drain {

@@ -79,3 +79,29 @@ esac
 		})
 	}
 }
+
+func TestDrainAbsentNodeIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "commands")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DRAIN_COMMAND_LOG", log)
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$DRAIN_COMMAND_LOG"
+printf 'nodes "%s" not found\n' "$3" >&2
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	drain := (&Drain{}).InitStepper("192.0.2.20", nil)
+	if _, err := drain.Uninstall(context.Background(), component.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "get node 192.0.2.20\n" {
+		t.Fatalf("unexpected commands after the node was absent: %s", got)
+	}
+}

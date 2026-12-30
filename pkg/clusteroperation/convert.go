@@ -215,14 +215,11 @@ func (p *PatchConvertNodes) makePromoteOperation(ctx context.Context, extra comp
 	if len(remaining) == 0 {
 		return nil, fmt.Errorf("no existing control-plane node to drain the promoted worker")
 	}
-	for _, node := range stepNodes {
-		drain := (&k8s.Drain{}).InitStepper(node.Hostname, []string{"--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=5m"})
-		steps, err := drain.UninstallSteps([]corev1.StepNode{remaining[0]})
-		if err != nil {
-			return nil, err
-		}
-		op.Steps = append(op.Steps, steps...)
+	steps, err := k8s.DrainNodeSteps(cluster.Kubelet, remaining[0], stepNodes)
+	if err != nil {
+		return nil, err
 	}
+	op.Steps = append(op.Steps, steps...)
 
 	gen := k8s.GenNode{}
 	if err = gen.InitStepper(&extra, cluster, common.NodeRoleMaster.String()).MakeInstallSteps(&extra, stepNodes, common.NodeRoleMaster.String()); err != nil {
@@ -251,17 +248,14 @@ func (p *PatchConvertNodes) makeDemoteOperation(ctx context.Context, extra compo
 	if len(remaining) == 0 {
 		return nil, fmt.Errorf("no remaining control-plane node to serve the etcd and drain steps")
 	}
-	for _, node := range stepNodes {
-		d := &k8s.Drain{}
-		steps, err := d.InitStepper(node.Hostname, []string{"--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=5m"}).UninstallSteps([]corev1.StepNode{remaining[0]})
-		if err != nil {
-			return nil, err
-		}
-		op.Steps = append(op.Steps, steps...)
+	steps, err := k8s.DrainNodeSteps(cluster.Kubelet, remaining[0], stepNodes)
+	if err != nil {
+		return nil, err
 	}
+	op.Steps = append(op.Steps, steps...)
 
 	// Keep the local API and kubelet alive until Pod eviction completes.
-	steps, err := k8s.EtcdMemberRemoveSteps(remaining[0], stepNodes)
+	steps, err = k8s.EtcdMemberRemoveSteps(remaining[0], stepNodes)
 	if err != nil {
 		return nil, err
 	}

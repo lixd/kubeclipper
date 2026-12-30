@@ -401,6 +401,13 @@ func (h *handler) AddOrRemoveNodes(request *restful.Request, response *restful.R
 		}
 	}
 
+	if pn.Operation == clusteroperation.NodesOperationRemove {
+		if err := h.checkDrainNodeNames(ctx, c, nodes); err != nil {
+			restplus.HandleError(response, request, err)
+			return
+		}
+	}
+
 	if !dryRun {
 		for _, node := range pn.Nodes {
 			_, err = MarkToOriginNode(ctx, h.clusterOperator, node.ID)
@@ -503,6 +510,10 @@ func (h *handler) ConvertNodes(request *restful.Request, response *restful.Respo
 			restplus.HandleBadRequest(response, request, fmt.Errorf("this node(%s) is disabled", n.IPv4))
 			return
 		}
+	}
+	if err := h.checkDrainNodeNames(ctx, c, converted); err != nil {
+		restplus.HandleError(response, request, err)
+		return
 	}
 	pcn.ConvertNodes = converted
 
