@@ -20,162 +20,102 @@ package backupstore
 
 import (
 	"bytes"
-	"context"
-	"io"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
-const (
-	fsFilename = "fs.txt"
-	rootDir    = "."
-)
+const fsFilename = "backup.bin"
 
 func TestFilesystemStore_Create(t *testing.T) {
-	type fields struct {
-		RootDir string
-	}
-	tests := []struct {
-		name    string
-		fields  fields
-		want    BackupStore
-		wantErr bool
-	}{
-		{
-			name: "base",
-			fields: fields{
-				RootDir: rootDir,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fs := &FilesystemStore{
-				RootDir: tt.fields.RootDir,
-			}
-			_, err := fs.Create()
-			if err != nil {
-				t.Errorf("fs client create failed: %v", err)
-			}
-		})
+	fs := &FilesystemStore{RootDir: t.TempDir()}
+	if _, err := fs.Create(); err != nil {
+		t.Fatalf("fs client create failed: %v", err)
 	}
 }
 
 func TestFilesystemStore_Save(t *testing.T) {
-	type fields struct {
-		RootDir string
+	fs := &FilesystemStore{RootDir: t.TempDir()}
+	want := []byte("fs file test")
+	if err := fs.Save(t.Context(), bytes.NewReader(want), fsFilename); err != nil {
+		t.Fatalf("fs client save failed: %v", err)
 	}
-	type args struct {
-		ctx      context.Context
-		r        io.Reader
-		fileName string
+	got, err := os.ReadFile(filepath.Join(fs.RootDir, fsFilename))
+	if err != nil {
+		t.Fatal(err)
 	}
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "base",
-			fields: fields{
-				RootDir: rootDir,
-			},
-			args: args{
-				ctx:      context.TODO(),
-				r:        bytes.NewReader([]byte("fs file test")),
-				fileName: fsFilename,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fs := &FilesystemStore{
-				RootDir: tt.fields.RootDir,
-			}
-			err := fs.Save(tt.args.ctx, tt.args.r, tt.args.fileName)
-			if err != nil {
-				t.Errorf("fs client save failed: %v", err)
-			}
-		})
+	if !bytes.Equal(got, want) {
+		t.Errorf("saved bytes = %q, want %q", got, want)
 	}
 }
 
 func TestFilesystemStore_Download(t *testing.T) {
-	type fields struct {
-		RootDir string
-	}
-	type args struct {
-		ctx      context.Context
-		fileName string
-	}
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		wantW   string
-		wantErr bool
-	}{
-		{
-			name: "base",
-			fields: fields{
-				RootDir: rootDir,
-			},
-			args: args{
-				ctx:      context.TODO(),
-				fileName: fsFilename,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fs := &FilesystemStore{
-				RootDir: tt.fields.RootDir,
-			}
-			w := &bytes.Buffer{}
-			err := fs.Download(tt.args.ctx, tt.args.fileName, w)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Download() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			t.Logf("fs file content: %s", w.String())
-		})
-	}
+	t.Run("copies binary data", func(t *testing.T) {
+		fs := &FilesystemStore{RootDir: t.TempDir()}
+		want := bytes.Repeat([]byte{0, 0x80, 0xff, '\n'}, 2049)
+		if err := os.WriteFile(filepath.Join(fs.RootDir, fsFilename), want, 0400); err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		if err := fs.Download(t.Context(), fsFilename, &got); err != nil {
+			t.Fatalf("download failed: %v", err)
+		}
+		if !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("downloaded bytes differ from the source (got %d bytes, want %d)", got.Len(), len(want))
+		}
+	})
+
+	t.Run("missing source", func(t *testing.T) {
+		fs := &FilesystemStore{RootDir: t.TempDir()}
+		const sentinel = "untouched"
+		got := bytes.NewBufferString(sentinel)
+
+		err := fs.Download(t.Context(), fsFilename, got)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("download error = %v, want %v", err, os.ErrNotExist)
+		}
+		if _, err := os.Lstat(filepath.Join(fs.RootDir, fsFilename)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("source should still be missing after download, Lstat error = %v", err)
+		}
+		if got.String() != sentinel {
+			t.Errorf("writer bytes = %q, want %q", got.String(), sentinel)
+		}
+	})
+
+	t.Run("returns writer error", func(t *testing.T) {
+		fs := &FilesystemStore{RootDir: t.TempDir()}
+		if err := os.WriteFile(filepath.Join(fs.RootDir, fsFilename), []byte("backup"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		want := errors.New("writer failed")
+		if err := fs.Download(t.Context(), fsFilename, failingDownloadWriter{err: want}); !errors.Is(err, want) {
+			t.Errorf("download error = %v, want %v", err, want)
+		}
+	})
+}
+
+type failingDownloadWriter struct {
+	err error
+}
+
+func (w failingDownloadWriter) Write([]byte) (int, error) {
+	return 0, w.err
 }
 
 func TestFilesystemStore_Delete(t *testing.T) {
-	type fields struct {
-		RootDir string
+	fs := &FilesystemStore{RootDir: t.TempDir()}
+	path := filepath.Join(fs.RootDir, fsFilename)
+	if err := os.WriteFile(path, []byte("backup"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	type args struct {
-		ctx      context.Context
-		fileName string
+	if err := fs.Delete(t.Context(), fsFilename); err != nil {
+		t.Fatalf("fs client delete failed: %v", err)
 	}
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "base",
-			fields: fields{
-				RootDir: rootDir,
-			},
-			args: args{
-				ctx:      context.TODO(),
-				fileName: fsFilename,
-			},
-		},
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("source should be absent after delete, Lstat error = %v", err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fs := &FilesystemStore{
-				RootDir: tt.fields.RootDir,
-			}
-			err := fs.Delete(tt.args.ctx, tt.args.fileName)
-			if err != nil {
-				t.Errorf("fs client delete failed: %v", err)
-			}
-		})
+	if err := fs.Delete(t.Context(), fsFilename); err != nil {
+		t.Errorf("deleting an already absent backup failed: %v", err)
 	}
 }

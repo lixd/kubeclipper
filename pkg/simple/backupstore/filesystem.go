@@ -82,7 +82,7 @@ func (fs *FilesystemStore) Delete(ctx context.Context, fileName string) (err err
 
 func (fs *FilesystemStore) Download(ctx context.Context, fileName string, w io.Writer) (err error) {
 	defer logProbe(ctx, fmt.Sprintf("download backup from %s", filepath.Join(fs.RootDir, fileName)), err)
-	f, err := os.OpenFile(filepath.Join(fs.RootDir, fileName), os.O_CREATE|os.O_RDWR, os.ModePerm)
+	f, err := os.Open(filepath.Join(fs.RootDir, fileName))
 	if err != nil {
 		return err
 	}
