@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -243,46 +244,27 @@ func (runnable *Runnable) makeInstallSteps(ctx context.Context, metadata *compon
 		installSteps = append(installSteps, steps...)
 	}
 
-	// when disable cni, only install k8s control plane and kubelet
-	// user can install other cni and other plugin manually
-	if metadata.OnlyInstallKubernetesComp {
-		steps, err = PatchTaintAndLabelStep(runnable.Masters, runnable.Workers, metadata)
+	if !metadata.OnlyInstallKubernetesComp {
+		cf, err := cni.Load(c.CNI.Type)
+		if err != nil {
+			return nil, err
+		}
+		cniStepper := cf.Create().InitStep(metadata, &c.CNI, &c.Networking)
+
+		if stepper, ok := cniStepper.(interface {
+			InstallStepsWithContext(context.Context, []v1.StepNode, string) ([]v1.Step, error)
+		}); ok {
+			steps, err = stepper.InstallStepsWithContext(ctx, []v1.StepNode{masters[0]}, runnable.KubernetesVersion)
+		} else {
+			steps, err = cniStepper.InstallSteps([]v1.StepNode{masters[0]}, runnable.KubernetesVersion)
+		}
 		if err != nil {
 			return nil, err
 		}
 		installSteps = append(installSteps, steps...)
-		heal := &Health{}
-		if err = heal.InitStepper(c.KubernetesVersion, DefaultKubeConfigPath); err != nil {
-			return nil, err
-		}
-		serviceAccountStep, err := heal.registerServiceAccountStep([]v1.StepNode{masters[0]})
-		if err != nil {
-			return nil, err
-		}
-		installSteps = append(installSteps, serviceAccountStep)
-		return installSteps, nil
 	}
 
-	//cn := CNIInfo{}
-	cf, err := cni.Load(c.CNI.Type)
-	if err != nil {
-		return nil, err
-	}
-	cniStepper := cf.Create().InitStep(metadata, &c.CNI, &c.Networking)
-
-	if stepper, ok := cniStepper.(interface {
-		InstallStepsWithContext(context.Context, []v1.StepNode, string) ([]v1.Step, error)
-	}); ok {
-		steps, err = stepper.InstallStepsWithContext(ctx, []v1.StepNode{masters[0]}, runnable.KubernetesVersion)
-	} else {
-		steps, err = cniStepper.InstallSteps([]v1.StepNode{masters[0]}, runnable.KubernetesVersion)
-	}
-	if err != nil {
-		return nil, err
-	}
-	installSteps = append(installSteps, steps...)
-
-	steps, err = PatchTaintAndLabelStep(runnable.Masters, runnable.Workers, metadata)
+	steps, err = PatchTaintAndLabelStep(c.Kubelet, runnable.Masters, runnable.Workers, nodes, metadata)
 	if err != nil {
 		return nil, err
 	}
@@ -291,6 +273,13 @@ func (runnable *Runnable) makeInstallSteps(ctx context.Context, metadata *compon
 	heal := &Health{}
 	if err := heal.InitStepper(c.KubernetesVersion, DefaultKubeConfigPath); err != nil {
 		return nil, err
+	}
+	if metadata.OnlyInstallKubernetesComp {
+		serviceAccountStep, err := heal.registerServiceAccountStep([]v1.StepNode{masters[0]})
+		if err != nil {
+			return nil, err
+		}
+		return append(installSteps, serviceAccountStep), nil
 	}
 	steps, err = heal.InstallSteps([]v1.StepNode{masters[0]})
 	if err != nil {
@@ -972,25 +961,62 @@ func EnvSetupSteps(nodes []v1.StepNode) ([]v1.Step, error) {
 	return steps, nil
 }
 
-func PatchTaintAndLabelStep(master, workers v1.WorkerNodeList, metadata *component.ExtraMetadata) ([]v1.Step, error) {
+// ErrInstallMetadataTarget identifies an invalid Kubernetes target for node labels or taints.
+var ErrInstallMetadataTarget = errors.New("invalid install metadata target")
+
+func PatchTaintAndLabelStep(kubelet v1.Kubelet, master, workers v1.WorkerNodeList, nodes []v1.StepNode, metadata *component.ExtraMetadata) ([]v1.Step, error) {
+	names := make(map[string]string, len(nodes))
+	nameCounts := make(map[string]int)
+	for _, node := range nodes {
+		if _, exists := names[node.ID]; exists {
+			continue
+		}
+		name := kubelet.NodeName(node.Hostname, node.NodeIPv4)
+		if kubelet.IPAsName {
+			ip, err := netip.ParseAddr(name)
+			if err != nil || !ip.Is4() {
+				name = ""
+			} else {
+				nameCounts[name]++
+			}
+		}
+		names[node.ID] = name
+	}
+
+	targetName := func(id string) (string, error) {
+		name := names[id]
+		if kubelet.IPAsName {
+			if name == "" {
+				return "", fmt.Errorf("%w: node %q requires a valid node IPv4 address for IPAsName", ErrInstallMetadataTarget, id)
+			}
+			if nameCounts[name] > 1 {
+				return "", fmt.Errorf("%w: Kubernetes node name %q for node %q is shared by multiple members", ErrInstallMetadataTarget, name, id)
+			}
+		}
+		return name, nil
+	}
+
 	var shellCommand []v1.Command
 
 	for _, v := range master {
-		hostname := metadata.GetMasterHostname(v.ID)
+		name, err := targetName(v.ID)
+		if err != nil {
+			return nil, err
+		}
 		if len(v.Taints) == 0 {
 			shellCommand = append(shellCommand, v1.Command{
 				Type: v1.CommandShell,
 				ShellCommand: []string{
 					binBashCommand,
 					shellCommandFlag,
-					fmt.Sprintf("kubectl taint node %s node-role.kubernetes.io/master- || true", hostname),
+					fmt.Sprintf("kubectl taint node %s node-role.kubernetes.io/master- || true", name),
 				},
 			}, v1.Command{
 				Type: v1.CommandShell,
 				ShellCommand: []string{
 					binBashCommand,
 					shellCommandFlag,
-					fmt.Sprintf("kubectl taint node %s node-role.kubernetes.io/control-plane- || true", hostname),
+					fmt.Sprintf("kubectl taint node %s node-role.kubernetes.io/control-plane- || true", name),
 				},
 			})
 		} else {
@@ -1000,7 +1026,7 @@ func PatchTaintAndLabelStep(master, workers v1.WorkerNodeList, metadata *compone
 					ShellCommand: []string{
 						binBashCommand,
 						shellCommandFlag,
-						fmt.Sprintf("kubectl taint node %s %s=%s:%s || true", hostname, t.Key, t.Value, t.Effect),
+						fmt.Sprintf("kubectl taint node %s %s=%s:%s || true", name, t.Key, t.Value, t.Effect),
 					},
 				})
 			}
@@ -1009,21 +1035,25 @@ func PatchTaintAndLabelStep(master, workers v1.WorkerNodeList, metadata *compone
 			for key, value := range v.Labels {
 				shellCommand = append(shellCommand, v1.Command{
 					Type:         v1.CommandShell,
-					ShellCommand: []string{binBashCommand, shellCommandFlag, fmt.Sprintf("kubectl label node %s %s=%s", hostname, key, value)},
+					ShellCommand: []string{binBashCommand, shellCommandFlag, fmt.Sprintf("kubectl label node %s %s=%s", name, key, value)},
 				})
 			}
 		}
 	}
 
 	for _, v := range workers {
-		hostname := metadata.GetWorkerHostname(v.ID)
-		if len(v.Labels) != 0 {
-			for key, value := range v.Labels {
-				shellCommand = append(shellCommand, v1.Command{
-					Type:         v1.CommandShell,
-					ShellCommand: []string{binBashCommand, shellCommandFlag, fmt.Sprintf("kubectl label node %s %s=%s", hostname, key, value)},
-				})
-			}
+		if len(v.Labels) == 0 {
+			continue
+		}
+		name, err := targetName(v.ID)
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range v.Labels {
+			shellCommand = append(shellCommand, v1.Command{
+				Type:         v1.CommandShell,
+				ShellCommand: []string{binBashCommand, shellCommandFlag, fmt.Sprintf("kubectl label node %s %s=%s", name, key, value)},
+			})
 		}
 	}
 

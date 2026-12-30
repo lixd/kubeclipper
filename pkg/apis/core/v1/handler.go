@@ -762,10 +762,8 @@ func (h *handler) CreateClusters(request *restful.Request, response *restful.Res
 	op, err := h.parseOperationFromCluster(extraMeta, &c, v1.ActionInstall)
 	if err != nil {
 		var resolverErr *deliveryapis.ResolverError
-		if errors.As(err, &resolverErr) {
-			// Delivery policy rejections (unsupported Kubernetes version,
-			// component choice or constraint violation) are client mistakes:
-			// answer with a readable 400 instead of a 500.
+		if errors.Is(err, k8s.ErrInstallMetadataTarget) || errors.As(err, &resolverErr) {
+			// Report invalid install metadata targets and delivery choices as bad requests.
 			restplus.HandleBadRequest(response, request, err)
 			return
 		}
