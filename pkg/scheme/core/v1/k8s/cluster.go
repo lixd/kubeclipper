@@ -875,6 +875,61 @@ func (w *recoveryDownloadWriter) Write(p []byte) (int, error) {
 }
 
 func (stepper *Recovery) BeforeRecovery(ctx context.Context, opts component.Options) ([]byte, error) {
+	return stepper.withVerifiedRecoveryCache(ctx, func() ([]byte, error) {
+		return stepper.prepareRecovery(ctx, opts)
+	})
+}
+
+func (stepper *Recovery) withVerifiedRecoveryCache(ctx context.Context, next func() ([]byte, error)) ([]byte, error) {
+	if err := stepper.verifyRecoveryCache(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return next()
+}
+
+func (stepper *Recovery) verifyRecoveryCache(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	downloadFile := filepath.Join(stepper.RestoreDir, filepath.Base(stepper.BackupFileName))
+	file, err := os.Open(downloadFile)
+	if err != nil {
+		logger.Errorf("open backup file %s failed: %s", downloadFile, err.Error())
+		return err
+	}
+	defer file.Close()
+
+	const sizeMismatch = "download backup file size is different from backup file size"
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if fileInfo.Size() != stepper.BackupFileSize {
+		logger.Error(sizeMismatch)
+		return errors.New(sizeMismatch)
+	}
+
+	checksum := md5.New()
+	writer := &recoveryDownloadWriter{ctx: ctx, dst: checksum, limit: stepper.BackupFileSize}
+	if _, err := io.Copy(writer, file); err != nil {
+		logger.Errorf("read download backup file failed: %v", err)
+		return err
+	}
+	if writer.size != stepper.BackupFileSize {
+		logger.Error(sizeMismatch)
+		return errors.New(sizeMismatch)
+	}
+	if hex.EncodeToString(checksum.Sum(nil)) != stepper.BackupFileMD5 {
+		logger.Error("download backup file md5 value is different from backup file md5 value")
+		return fmt.Errorf("download backup file md5 value is different from backup file md5 value")
+	}
+	return nil
+}
+
+func (stepper *Recovery) prepareRecovery(ctx context.Context, opts component.Options) ([]byte, error) {
 	var err error
 	var ec *cmdutil.ExecCmd
 	defer func() {
@@ -882,35 +937,6 @@ func (stepper *Recovery) BeforeRecovery(ctx context.Context, opts component.Opti
 			stepper.failedOperate(ctx, opts)
 		}
 	}()
-
-	// check the download file's size and md5 value
-	downloadFile := filepath.Join(stepper.RestoreDir, filepath.Base(stepper.BackupFileName))
-	render, err := os.Open(downloadFile)
-	if err != nil {
-		logger.Errorf("open backup file %s failed: %s", downloadFile, err.Error())
-		return nil, err
-	}
-	defer render.Close()
-
-	fileInfo, err := render.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if fileInfo.Size() != stepper.BackupFileSize {
-		logger.Errorf("download backup file size is different from backup file size")
-		return nil, fmt.Errorf("download backup file size is different from backup file size")
-	}
-
-	data, err := os.ReadFile(downloadFile)
-	if err != nil {
-		logger.Errorf("read download backup file failed: %v", err)
-		return nil, err
-	}
-	md5Value := fmt.Sprintf("%x", md5.Sum(data))
-	if md5Value != stepper.BackupFileMD5 {
-		logger.Errorf("download backup file md5 value is different from backup file md5 value")
-		return nil, fmt.Errorf("download backup file md5 value is different from backup file md5 value")
-	}
 
 	cmd := fmt.Sprintf(`rm -rf %s && mv -bf %s %s`,
 		stepper.TmpStaticYaml, stepper.ManifestsYaml, stepper.TmpStaticYaml)

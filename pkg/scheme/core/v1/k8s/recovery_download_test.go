@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -319,6 +320,72 @@ func TestRecoveryDownloadS3Cache(t *testing.T) {
 				assert.Equal(t, snapshot, string(got))
 			}
 			assertRecoveryDownloadEntries(t, restoreDir, recoveryTestKey)
+		})
+	}
+}
+
+func TestRecoveryCachePrecheck(t *testing.T) {
+	const snapshot = "valid snapshot"
+	for _, tc := range []struct {
+		name, data, message          string
+		missing, directory, canceled bool
+		wantErr                      error
+	}{
+		{name: "missing file", missing: true, wantErr: os.ErrNotExist},
+		{name: "read failure", directory: true, wantErr: syscall.EISDIR},
+		{name: "size mismatch", data: "short", message: "download backup file size is different from backup file size"},
+		{name: "digest mismatch", data: strings.Repeat("x", len(snapshot)), message: "download backup file md5 value is different from backup file md5 value"},
+		{name: "canceled", data: snapshot, canceled: true, wantErr: context.Canceled},
+		{name: "valid basename", data: snapshot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restoreDir := t.TempDir()
+			stepper := recoveryDownloadFixture("", restoreDir, snapshot)
+			stepper.BackupFileName = "archives/" + recoveryTestKey
+			target := filepath.Join(restoreDir, recoveryTestKey)
+			var original os.FileInfo
+			switch {
+			case tc.directory:
+				require.NoError(t, os.Mkdir(target, 0700))
+				info, err := os.Stat(target)
+				require.NoError(t, err)
+				stepper.BackupFileSize = info.Size()
+			case !tc.missing:
+				original = writeRecoveryDownloadFixture(t, target, tc.data)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			calls := 0
+			got, err := stepper.withVerifiedRecoveryCache(ctx, func() ([]byte, error) {
+				calls++
+				return []byte("prepared"), nil
+			})
+			if tc.wantErr != nil || tc.message != "" {
+				require.Error(t, err)
+				if tc.wantErr != nil {
+					assert.True(t, errors.Is(err, tc.wantErr), "got %v, want %v", err, tc.wantErr)
+				} else {
+					assert.EqualError(t, err, tc.message)
+				}
+				assert.Zero(t, calls)
+				assert.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, 1, calls)
+				assert.Equal(t, []byte("prepared"), got)
+			}
+			if original != nil {
+				assertRecoveryDownloadPreserved(t, target, tc.data, original)
+			}
+			if tc.missing {
+				assertRecoveryDownloadEntries(t, restoreDir)
+			} else {
+				assertRecoveryDownloadEntries(t, restoreDir, recoveryTestKey)
+			}
 		})
 	}
 }
