@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"slices"
 	"time"
@@ -71,6 +72,13 @@ func ReadUpgradeInputs(ctx context.Context, c *v1.Cluster, store cluster.Operato
 			return nil, err
 		}
 		item := component.Node{ID: n.Name, IPv4: n.Status.Ipv4DefaultIP, NodeIPv4: n.Status.NodeIpv4DefaultIP, Arch: n.Status.NodeInfo.Arch, Region: n.Labels[common.LabelTopologyRegion], Hostname: n.Status.NodeInfo.Hostname}
+		if c.Kubelet.IPAsName {
+			ip, parseErr := netip.ParseAddr(item.NodeIPv4)
+			if parseErr != nil || !ip.Is4() {
+				return nil, fmt.Errorf("upgrade node %q requires a valid node IPv4 address for IPAsName", ref.ID)
+			}
+		}
+		item.Hostname = c.Kubelet.NodeName(item.Hostname, item.NodeIPv4)
 		if n.UID == "" || !n.DeletionTimestamp.IsZero() || hosts[item.Hostname] || len(validation.IsDNS1123Subdomain(item.Hostname)) > 0 || item.Arch == "" {
 			return nil, fmt.Errorf("invalid upgrade node %q", ref.ID)
 		}

@@ -158,10 +158,7 @@ func (stepper *GenNode) MakeInstallSteps(metadata *component.ExtraMetadata, patc
 		// Confirm that Kubernetes observes the nodes added by this operation as Ready.
 		targetNames := make([]string, 0, len(patchNodes))
 		for _, node := range patchNodes {
-			name := node.Hostname
-			if stepper.Cluster.Kubelet.IPAsName {
-				name = node.NodeIPv4
-			}
+			name := stepper.Cluster.Kubelet.NodeName(node.Hostname, node.NodeIPv4)
 			if name == "" {
 				return fmt.Errorf("added node %q has no Kubernetes node name", node.ID)
 			}

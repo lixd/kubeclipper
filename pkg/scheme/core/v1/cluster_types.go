@@ -286,6 +286,14 @@ type Kubelet struct {
 	ResolvConf string `json:"resolvConf" yaml:"resolvConf"`
 }
 
+// NodeName returns the Kubernetes node name for the configured naming mode.
+func (k Kubelet) NodeName(hostname, nodeIP string) string {
+	if k.IPAsName {
+		return nodeIP
+	}
+	return hostname
+}
+
 type KubeProxy struct {
 }
 
