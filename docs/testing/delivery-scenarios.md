@@ -121,13 +121,13 @@ kcctl doctor
 预期一个 Server、两个 Agent 健康，Console 可访问。核对运行中 Server、Agent 的
 提交版本，默认镜像 Registry 的地址为本次 GHCR 前缀。保存 doctor 的完整状态。
 
-3. 使用平台自动初始化的镜像仓库创建集群。
+3. 使用平台自动初始化的镜像仓库创建集群。显式指定三个组件版本，以便发现指定制品缺失。
 
 ```bash
 kcctl create cluster --name delivery-global \
   --master "$KC_TEST_SERVER" --worker "$KC_TEST_WORKER" \
-  --k8s-version v1.37.0 --cri containerd --cri-version 2.2.4 \
-  --cni calico --cni-version v3.31.5 \
+  --k8s-version v1.38.0 --cri containerd --cri-version 2.3.8 \
+  --cni calico --cni-version v3.33.1 \
   --calico.ipv4-auto-detection "interface=$KC_TEST_IFACE" \
   --calico.net-mode Overlay-Vxlan-All --assumeyes
 ```

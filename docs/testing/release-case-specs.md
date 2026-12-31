@@ -43,7 +43,7 @@
 
 ## 发布物料与安装交付（J01、J14）
 
-从 [packaging/resources.yaml](../../packaging/resources.yaml) 和[默认策略](../../pkg/delivery/apis/default_policy.go)取本次发布组合。当前安装基线为 Kubernetes / containerd / Calico：`v1.35.8 / 1.7.29 / v3.29.6`、`v1.36.4 / 2.2.4 / v3.31.5`、`v1.37.0 / 2.2.4 / v3.31.5`。策略匹配 minor，实际可装 patch 还须存在于清单与仓库。每轮把上述组合与发布给用户的支持表逐行对照。当前中英文 README 都把 v1.35.8 列成 Calico v3.31.5 / containerd v2.2.4，与默认策略不一致；将此项记作发布说明差异，实际安装以候选策略和可取物料为准。[中文支持表](../../README_zh.md#支持的版本) · [英文说明](../../README.md)
+从 [packaging/resources.yaml](../../packaging/resources.yaml) 和[默认策略](../../pkg/delivery/apis/default_policy.go)取本次发布组合。当前安装基线按 Kubernetes / containerd / Calico 记录为 `v1.36.8 / 2.3.8 / v3.33.1`、`v1.37.4 / 2.3.8 / v3.33.1`、`v1.38.0 / 2.3.8 / v3.33.1`。策略匹配 minor，实际可装 patch 还须存在于清单与仓库。每轮把上述组合与发布给用户的支持表逐行对照。[中文支持表](../../README_zh.md#支持的版本) · [英文说明](../../README.md)
 
 | 台账编号 | 准备与操作 | 通过判据 |
 |---|---|---|
@@ -110,9 +110,9 @@ M 表示 Kubernetes 控制面节点，W 表示独立 Worker。AIO 使用可调�
 
 | 台账编号 | 准备与操作 | 通过判据 |
 |---|---|---|
-| 2.3-01、2.3-08 | AIO v1.36.4 有受 PDB 保护的应用；先省略维护选项，再以 `kcctl cluster upgrade --cluster-name NAME --version v1.37.0 --single-node-maintenance` 提交。另用 1M2W 先带错该开关，再无开关升级。单节点原先已 cordon 的分支单独验恢复调度属性。 | AIO 漏确认与多节点误用均拒绝，无新操作或节点改动。AIO 显示停机和绕过全部受影响 PDB 的提示，记录实际中断及恢复、节点调度属性。多节点按 Master → 各 Worker 执行，保留 eviction/PDB；测试 Service 全部探测成功（或满足预先登记的阈值）。两条成功路径均须本次 Operation 成功，所有控制面的 serverVersion、全部 kubelet、KC 显示版本为 v1.37.0。升级后仍能读到已写的标记，系统 Pod、DNS 和数据面正常。 |
+| 2.3-01、2.3-08 | AIO v1.37.4 运行受 PDB 保护的应用。先省略维护选项，再以 `kcctl cluster upgrade --cluster-name NAME --version v1.38.0 --single-node-maintenance` 提交。另用 v1.37.4 的 1M2W，先误带该开关请求升级到 v1.38.0，再无开关升级。单节点原先已 cordon 的分支单独验恢复调度属性。 | AIO 漏确认与多节点误用均拒绝，无新操作或节点改动。AIO 显示停机和绕过全部受影响 PDB 的提示，记录实际中断及恢复、节点调度属性。多节点按 Master → 各 Worker 执行，保留 eviction/PDB；测试 Service 全部探测成功（或满足预先登记的阈值）。两条成功路径均须本次 Operation 成功，所有控制面的 serverVersion、全部 kubelet、KC 显示版本为 v1.38.0。升级后仍能读到已写的标记，系统 Pod、DNS 和数据面正常。 |
 | 2.3-02、2.3-06 | 多节点用阻止驱逐的测试 PDB 让升级停在目标节点，观察至可重试失败。记下每台节点实际版本和初始/目标 plan，在专用仓库移动测试 tag。恢复可驱逐条件，从原操作 retry。 | 阻塞期间受保护 Pod 未被强删，未执行节点没有提前升级。升级为目标版本解析新 plan；重试沿用该 Operation 的 UID/固定 digest，不重放成功节点的有副作用步骤。修复后核对实际目标版本与应用就绪，恢复测试 tag。 |
-| 2.3-03、2.3-08 | 用真实 v1.35.8 群完成管理读写，再请求升至 v1.36.4。v1.36.4 上测同版本、降级、跨 minor 及畸形版本。独立失败 fixture 在没有活跃任务后执行 `PATCH /clusters/{name}/status`，先 dryRun 后实际 reset。 | 版本拒绝无新 Operation、主机和计划无变更。CLI 对目录外版本可先报“版本不可用”，API/校验测试另证跨 minor 规则。reset 在支持状态只改平台阶段为 Running，dryRun 不写；原 Operation 的失败记录、真实二进制版本保留，升级成功仍须另行验证。[校验](../../pkg/scheme/core/validation/validation_upgrade.go) |
+| 2.3-03、2.3-08 | 用真实 v1.36.8 群完成管理读写，再请求直接升至 v1.38.0 验证跳级拒绝。在 v1.37.4 上测同版本、降级至 v1.36.8 及畸形版本。独立失败 fixture 在没有活跃任务后执行 `PATCH /clusters/{name}/status`，先 dryRun 后实际 reset。 | 版本拒绝无新 Operation、主机和计划无变更。跳级用例的源版本与目标版本均在发布清单内，核对拒绝来自跨 minor 校验。CLI 对目录外版本可先报“版本不可用”。reset 在支持状态只改平台阶段为 Running，dryRun 不写；原 Operation 的失败记录、真实二进制版本保留，升级成功仍须另行验证。[校验](../../pkg/scheme/core/validation/validation_upgrade.go) |
 | 2.3-04 | 保存 K8s 非 CA 服务证书序列号/有效期、CA 指纹及健康端点，提交集群 certification 操作。 | 本次操作成功，节点实际叶证书更新、签发链有效、CA 信任和 TLS API 访问正常；KC 展示到期时间与证书对应。 |
 
 <a id="backup-storage"></a>
