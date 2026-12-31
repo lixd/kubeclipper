@@ -736,12 +736,3 @@ func TestSupportedKubeadmConfigs(t *testing.T) {
 		})
 	}
 }
-
-func TestSnapshotRestoreCommand(t *testing.T) {
-	for modern, want := range map[bool]string{false: "etcdctl", true: "etcdutl"} {
-		tool, args := snapshotRestoreCommand(modern, "m1", "m1=https://192.0.2.1:2380", "192.0.2.1", "/tmp/backup file", "/var/lib/etcd")
-		if tool != want || args[0] != "snapshot" || args[1] != "restore" || args[2] != "/tmp/backup file" || args[len(args)-1] != "/var/lib/etcd" {
-			t.Fatalf("%s %v", tool, args)
-		}
-	}
-}

@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/kubeclipper/kubeclipper/pkg/clusteroperation"
@@ -212,10 +211,8 @@ func getRecoveryStep(c *v1.Cluster, bp *v1.BackupPoint, b *v1.Backup, restoreDir
 	ctx := component.WithExtraMetadata(context.TODO(), meta)
 
 	f := k8s.FileDir{
-		EtcdDataDir:    c.Etcd.DataDir,
-		ManifestsYaml:  k8s.KubeManifestsDir,
-		TmpEtcdDataDir: filepath.Join(restoreDir, "etcd"),
-		TmpStaticYaml:  filepath.Join(restoreDir, "manifests"),
+		EtcdDataDir:   c.Etcd.DataDir,
+		ManifestsYaml: k8s.KubeManifestsDir,
 	}
 
 	r := k8s.Recovery{

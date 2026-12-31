@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -48,7 +47,6 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/utils/fileutil"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/netutil"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/strutil"
-	"github.com/kubeclipper/kubeclipper/pkg/utils/sysutil"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -112,10 +110,8 @@ type CheckFile struct {
 }
 
 type FileDir struct {
-	TmpStaticYaml  string
-	ManifestsYaml  string
-	EtcdDataDir    string
-	TmpEtcdDataDir string
+	ManifestsYaml string
+	EtcdDataDir   string
 }
 
 type Recovery struct {
@@ -733,19 +729,7 @@ func (stepper *Recovery) MakeInstallSteps(ctx context.Context, metadata *compone
 }
 
 func (stepper *Recovery) Install(ctx context.Context, opts component.Options) ([]byte, error) {
-	_, err := stepper.Download(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	_, err = stepper.BeforeRecovery(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	_, err = stepper.Recovering(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	return nil, nil
+	return nil, stepper.installRecovery(ctx, opts)
 }
 
 func (stepper *Recovery) Uninstall(ctx context.Context, opts component.Options) ([]byte, error) {
@@ -753,7 +737,7 @@ func (stepper *Recovery) Uninstall(ctx context.Context, opts component.Options) 
 }
 
 func (stepper *Recovery) NewInstance() component.ObjectMeta {
-	return stepper
+	return &Recovery{}
 }
 
 func (stepper *Recovery) Download(ctx context.Context, _ component.Options) ([]byte, error) {
@@ -864,231 +848,6 @@ func (w *recoveryDownloadWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (stepper *Recovery) BeforeRecovery(ctx context.Context, opts component.Options) ([]byte, error) {
-	return stepper.withVerifiedRecoveryCache(ctx, func() ([]byte, error) {
-		return stepper.prepareRecovery(ctx, opts)
-	})
-}
-
-func (stepper *Recovery) withVerifiedRecoveryCache(ctx context.Context, next func() ([]byte, error)) ([]byte, error) {
-	if err := stepper.verifyRecoveryCache(ctx); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return next()
-}
-
-func (stepper *Recovery) verifyRecoveryCache(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	downloadFile := filepath.Join(stepper.RestoreDir, filepath.Base(stepper.BackupFileName))
-	file, err := os.Open(downloadFile)
-	if err != nil {
-		logger.Errorf("open backup file %s failed: %s", downloadFile, err.Error())
-		return err
-	}
-	defer file.Close()
-
-	const sizeMismatch = "download backup file size is different from backup file size"
-	fileInfo, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if fileInfo.Size() != stepper.BackupFileSize {
-		logger.Error(sizeMismatch)
-		return errors.New(sizeMismatch)
-	}
-
-	checksum := md5.New()
-	writer := &recoveryDownloadWriter{ctx: ctx, dst: checksum, limit: stepper.BackupFileSize}
-	if _, err := io.Copy(writer, file); err != nil {
-		logger.Errorf("read download backup file failed: %v", err)
-		return err
-	}
-	if writer.size != stepper.BackupFileSize {
-		logger.Error(sizeMismatch)
-		return errors.New(sizeMismatch)
-	}
-	if hex.EncodeToString(checksum.Sum(nil)) != stepper.BackupFileMD5 {
-		logger.Error("download backup file md5 value is different from backup file md5 value")
-		return fmt.Errorf("download backup file md5 value is different from backup file md5 value")
-	}
-	return nil
-}
-
-func (stepper *Recovery) prepareRecovery(ctx context.Context, opts component.Options) ([]byte, error) {
-	var err error
-	var ec *cmdutil.ExecCmd
-	defer func() {
-		if err != nil {
-			stepper.failedOperate(ctx, opts)
-		}
-	}()
-
-	cmd := fmt.Sprintf(`rm -rf %s && mv -bf %s %s`,
-		stepper.TmpStaticYaml, stepper.ManifestsYaml, stepper.TmpStaticYaml)
-	ec, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", cmd)
-	if err != nil {
-		if ec != nil {
-			logger.Errorf("move static yaml(manifests) failed: %s", ec.StdErr())
-		}
-		return nil, err
-	}
-
-	// wait static pod close
-	err = retryFunc(ctx, 5*time.Second, "check cluster status", func(ctx context.Context) error {
-		ec, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", "kubectl get po")
-		if ec != nil {
-			if strings.Contains(ec.StdErr(), "6443 was refused") {
-				return nil
-			}
-			err = errors.New(ec.StdErr())
-		}
-		return err
-	})
-	if err != nil {
-		logger.Errorf("check static pod cmd failed: %s", err.Error())
-		return nil, err
-	}
-
-	// mv etcd data
-	cmd = fmt.Sprintf(`rm -rf %s && mv -bf %s %s`,
-		stepper.TmpEtcdDataDir, stepper.EtcdDataDir, stepper.TmpEtcdDataDir)
-	ec, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", cmd)
-	if err != nil {
-		if ec != nil {
-			logger.Errorf("move static yaml(manifests) failed: %s", ec.StdErr())
-		}
-		return nil, err
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	logger.Info("before-recovery successfully")
-
-	return nil, nil
-}
-
-// Older resource packages only ship etcdctl. Since etcd 3.6 the offline
-// restore command is available exclusively in etcdutl.
-func snapshotRestoreCommand(hasEtcdutl bool, name, cluster, ip, snapshot, dataDir string) (tool string, args []string) {
-	tool = "etcdctl"
-	if hasEtcdutl {
-		tool = "etcdutl"
-	}
-	return tool, []string{"snapshot", "restore", snapshot, "--name", name, "--initial-cluster", cluster,
-		"--initial-cluster-token", "etcd-cluster", "--initial-advertise-peer-urls", "https://" + ip + ":2380", "--data-dir", dataDir}
-}
-
-func (stepper *Recovery) Recovering(ctx context.Context, opts component.Options) ([]byte, error) {
-	// etcd snapshot
-	hostInfo, err := sysutil.HostInfo()
-	if err != nil {
-		logger.Errorf("get host info failed: %s", err.Error())
-		return nil, err
-	}
-	agentConfig, err := config.TryLoadFromDisk()
-	if err != nil {
-		return nil, errors.WithMessage(err, "load agent config")
-	}
-	ip, err := netutil.GetDefaultIP(true, agentConfig.IPDetect)
-	if err != nil {
-		logger.Errorf("get node ip failed: %s", err.Error())
-		return nil, err
-	}
-
-	var ec *cmdutil.ExecCmd
-	defer func() {
-		if err != nil {
-			stepper.failedOperate(ctx, opts)
-		}
-	}()
-
-	ec, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, "mkdir", "-p", stepper.EtcdDataDir)
-	if err != nil {
-		if ec != nil {
-			logger.Errorf("mkdir etcd data dir failed: %s", ec.StdErr())
-		}
-		return nil, err
-	}
-
-	etcdCluster := fmt.Sprintf("%s=https://%s:2380",
-		stepper.NodeNameList[len(stepper.NodeNameList)-1], stepper.NodeIPList[len(stepper.NodeIPList)-1])
-	etcdHost := fmt.Sprintf("https://%s:2379", stepper.NodeIPList[len(stepper.NodeIPList)-1])
-	for i := len(stepper.NodeNameList) - 2; i >= 0; i-- {
-		etcdCluster = fmt.Sprintf("%s=https://%s:2380,%s",
-			stepper.NodeNameList[i], stepper.NodeIPList[i], etcdCluster)
-		etcdHost = fmt.Sprintf("https://%s:2379,%s", stepper.NodeIPList[i], etcdHost)
-	}
-
-	// etcd snapshot cmd
-	downloadFile := filepath.Join(stepper.RestoreDir, filepath.Base(stepper.BackupFileName))
-	_, lookupErr := exec.LookPath("etcdutl")
-	tool, args := snapshotRestoreCommand(lookupErr == nil, hostInfo.Hostname, etcdCluster, ip.String(), downloadFile, stepper.EtcdDataDir)
-	ec, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, tool, args...)
-	if err != nil {
-		if ec != nil {
-			logger.Errorf("etcd snapshot cmd failed: %s", ec.StdErr())
-		}
-		return nil, err
-	}
-
-	// cp static pod yaml
-	cmd := fmt.Sprintf(`\cp -rf %s %s`, stepper.TmpStaticYaml, stepper.ManifestsYaml)
-	ec, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c",
-		cmd, stepper.TmpStaticYaml, stepper.ManifestsYaml)
-	if err != nil {
-		if ec != nil {
-			logger.Errorf("move static yaml(manifests) failed: %s", ec.StdErr())
-		}
-		return nil, err
-	}
-
-	// check etcd cluster health
-	err = retryFunc(ctx, 5*time.Second, "check etcd cluster status", func(ctx context.Context) error {
-		checkCmd := fmt.Sprintf("ETCDCTL_API=3 etcdctl --endpoints=%s --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key endpoint health | grep -v unhealthy",
-			etcdHost)
-		ec, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", checkCmd)
-		if ec != nil && ec.StdErr() == "" {
-			return nil
-		}
-		return err
-	})
-	if err != nil {
-		logger.Errorf("check etcd cmd failed: %s", err.Error())
-		return nil, err
-	}
-
-	// systemctl restart kubelet
-	ec, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, "systemctl", "restart", "kubelet")
-	if err != nil {
-		if ec != nil {
-			logger.Errorf("restart kubelet cmd failed: %s", ec.StdErr())
-		}
-		return nil, err
-	}
-
-	err = retryFunc(ctx, 5*time.Second, "check kubelet status", func(ctx context.Context) error {
-		ec, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", "systemctl status kubelet")
-		if ec != nil && !strings.Contains(ec.StdOut(), "active (running)") {
-			return nil
-		}
-		return err
-	})
-	if err != nil {
-		logger.Errorf("check kubelet status cmd failed: %s", err.Error())
-		return nil, err
-	}
-
-	logger.Info("recovering successfully")
-
-	return nil, nil
-}
-
 func (stepper *Recovery) BackupStoreCreate() (bs.BackupStore, error) {
 	if stepper.StoreType == bs.S3Storage {
 		store := &bs.ObjectStore{
@@ -1103,34 +862,4 @@ func (stepper *Recovery) BackupStoreCreate() (bs.BackupStore, error) {
 		RootDir: stepper.BackupPointRootDir,
 	}
 	return store.Create()
-}
-
-func (stepper *Recovery) failedOperate(ctx context.Context, opts component.Options) {
-	logger.Infof("recovery failed, reset to before recovery...")
-	cmd := fmt.Sprintf(`rm -rf %s %s && \cp -rf %s %s && \cp -rf %s %s`,
-		stepper.ManifestsYaml, stepper.EtcdDataDir, stepper.TmpEtcdDataDir,
-		stepper.EtcdDataDir, stepper.TmpStaticYaml, stepper.ManifestsYaml)
-	ec, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", cmd)
-	if err != nil {
-		if ec != nil {
-			logger.Errorf("recover stderr error: %s", ec.StdErr())
-		}
-		logger.Errorf("recover error: %s", err.Error())
-	}
-}
-
-func retryFunc(ctx context.Context, intervalTime time.Duration, funcName string, fn func(ctx context.Context) error) error {
-	for {
-		select {
-		case <-ctx.Done():
-			logger.Warnf("retry function '%s' timeout...", funcName)
-			return ctx.Err()
-		case <-time.After(intervalTime):
-			err := fn(ctx)
-			if err == nil {
-				return nil
-			}
-			logger.Warnf("function '%s' running error: %s. about to enter retry", funcName, err.Error())
-		}
-	}
 }
