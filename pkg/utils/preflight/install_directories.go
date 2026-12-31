@@ -22,7 +22,7 @@ type InstallDirectories struct {
 	CleanupRoots []string `json:"cleanupRoots,omitempty"`
 }
 
-// Check reads the dedicated paths at admission. Mount aliases are compared by visible directory identity.
+// Check reads the dedicated paths without writing to them.
 func (dirs InstallDirectories) Check() error {
 	if len(dirs.Kubelet) == 0 || len(dirs.Kubelet) > 2 {
 		return fmt.Errorf("expected the default and optionally a custom kubelet directory")
@@ -31,50 +31,35 @@ func (dirs InstallDirectories) Check() error {
 	if dirs.Etcd != "" {
 		paths = append(paths, dirs.Etcd)
 	}
-	runtime, err := locateProtectedDirectories(dirs.RuntimeRoots)
-	if err != nil {
-		return err
-	}
-	cleanup, err := locateProtectedDirectories(dirs.CleanupRoots)
-	if err != nil {
-		return err
-	}
+	runtime := slices.Clone(dirs.RuntimeRoots)
 	if dirs.Containerd != "" {
-		if err := checkDedicatedPath(dirs.Containerd); err != nil {
+		runtime = append(runtime, dirs.Containerd)
+	}
+	protected := slices.Concat(runtime, dirs.CleanupRoots)
+	for _, path := range protected {
+		if err := checkDedicatedPath(path); err != nil {
 			return err
 		}
-		location, locateErr := locateDirectory(dirs.Containerd, true)
-		if locateErr != nil {
-			return locateErr
-		}
-		if err := checkDedicatedPath(location.resolved); err != nil {
+		if _, err := inspectDirectory(path); err != nil {
 			return err
 		}
-		runtime = append(runtime, location)
 	}
 	for _, path := range runtime {
-		if err := path.checkOverlap(cleanup); err != nil {
+		if err := checkOverlap(path, dirs.CleanupRoots); err != nil {
 			return err
 		}
 	}
-	protected := append(runtime, cleanup...)
-	var dedicated []directoryLocation
 	for _, path := range paths {
 		if err := checkDedicatedPath(path); err != nil {
 			return err
 		}
-		location, locateErr := locateDirectory(path, false)
-		if locateErr != nil {
-			return locateErr
-		}
-		if err := location.checkOverlap(protected); err != nil {
+		if err := checkOverlap(path, protected); err != nil {
 			return err
 		}
-		protected = append(protected, location)
-		dedicated = append(dedicated, location)
+		protected = append(protected, path)
 	}
-	for _, location := range dedicated {
-		if err := checkInstallDirectory(location, location.path == dirs.Kubernetes); err != nil {
+	for _, path := range paths {
+		if err := checkInstallDirectory(path, path == dirs.Kubernetes); err != nil {
 			return err
 		}
 	}
@@ -93,98 +78,43 @@ func checkDedicatedPath(path string) error {
 	return nil
 }
 
-type directoryLocation struct {
-	path          string
-	resolved      string
-	root          os.FileInfo
-	entries       []os.FileInfo // Existing directory components, nearest first.
-	missingSuffix string        // Relative to entries[0] when the root is missing.
-}
-
-func locateProtectedDirectories(paths []string) ([]directoryLocation, error) {
-	locations := make([]directoryLocation, 0, len(paths))
-	for _, path := range paths {
-		if err := checkDedicatedPath(path); err != nil {
-			return nil, err
-		}
-		location, err := locateDirectory(path, true)
-		if err != nil {
-			return nil, err
-		}
-		locations = append(locations, location)
-	}
-	return locations, nil
-}
-
-func locateDirectory(path string, allowLinks bool) (directoryLocation, error) {
-	location := directoryLocation{path: path, resolved: path}
-	// Include the filesystem root when it is the nearest existing directory.
-	for current := path; current != "/" || len(location.entries) == 0; current = filepath.Dir(current) {
+// inspectDirectory rejects links and non-directory components even when the
+// uncreated path's nearest existing parent is itself a link.
+func inspectDirectory(path string) (os.FileInfo, error) {
+	var root os.FileInfo
+	for current := path; current != "/"; current = filepath.Dir(current) {
 		info, err := os.Lstat(current)
-		if current != "/" && errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return directoryLocation{}, fmt.Errorf("inspect installation directory %s: %w", path, err)
-		}
-		if allowLinks && info.Mode()&os.ModeSymlink != 0 {
-			target, resolveErr := filepath.EvalSymlinks(current)
-			if resolveErr != nil {
-				return directoryLocation{}, fmt.Errorf("resolve protected directory %s: %w", path, resolveErr)
-			}
-			// Resolve the existing link without requiring the suffix to exist.
-			resolved := filepath.Join(target, strings.TrimPrefix(path, current))
-			location, err = locateDirectory(resolved, false)
-			location.path = path
-			return location, err
+			return nil, fmt.Errorf("inspect installation directory %s: %w", path, err)
 		}
 		if !info.IsDir() {
-			return directoryLocation{}, fmt.Errorf("installation directory %s has a link or non-directory component %s", path, current)
+			return nil, fmt.Errorf("installation directory %s has a link or non-directory component %s", path, current)
 		}
 		if current == path {
-			location.root = info
-		} else if len(location.entries) == 0 {
-			location.missingSuffix = strings.TrimPrefix(path, strings.TrimSuffix(current, "/")+"/")
-		}
-		location.entries = append(location.entries, info)
-		if current == "/" {
-			break
+			root = info
 		}
 	}
-	return location, nil
+	return root, nil
 }
 
-func (location directoryLocation) checkOverlap(others []directoryLocation) error {
+func checkOverlap(path string, others []string) error {
 	for _, other := range others {
-		if location.overlaps(other) {
-			return fmt.Errorf("install directories %s (%s) and %s (%s) overlap", location.path, location.resolved, other.path, other.resolved)
+		if path == other || strings.HasPrefix(path, other+"/") || strings.HasPrefix(other, path+"/") {
+			return fmt.Errorf("install directories %s and %s overlap", path, other)
 		}
 	}
 	return nil
 }
 
-func (location directoryLocation) overlaps(other directoryLocation) bool {
-	return pathOverlap(location.path, other.path) || pathOverlap(location.resolved, other.resolved) ||
-		containsDirectory(other.entries, location.root) || containsDirectory(location.entries, other.root) ||
-		(location.root == nil && other.root == nil && location.missingSuffix != "" && other.missingSuffix != "" &&
-			os.SameFile(location.entries[0], other.entries[0]) && pathOverlap(location.missingSuffix, other.missingSuffix))
-}
-
-func pathOverlap(first, second string) bool {
-	return first == second || strings.HasPrefix(first, strings.TrimSuffix(second, "/")+"/") ||
-		strings.HasPrefix(second, strings.TrimSuffix(first, "/")+"/")
-}
-
-func containsDirectory(entries []os.FileInfo, root os.FileInfo) bool {
-	return root != nil && slices.ContainsFunc(entries, func(entry os.FileInfo) bool { return os.SameFile(root, entry) })
-}
-
-func checkInstallDirectory(location directoryLocation, kubernetesConfig bool) error {
-	if location.root == nil {
-		return nil
+func checkInstallDirectory(path string, kubernetesConfig bool) error {
+	info, err := inspectDirectory(path)
+	if err != nil || info == nil {
+		return err
 	}
-	path := location.path
-	if mode := location.root.Mode().Perm(); mode&0444 == 0 || mode&0111 == 0 {
+	if mode := info.Mode().Perm(); mode&0444 == 0 || mode&0111 == 0 {
 		return fmt.Errorf("installation directory %s is unreadable", path)
 	}
 	dir, err := os.Open(path)
@@ -211,11 +141,7 @@ func checkInstallDirectory(location directoryLocation, kubernetesConfig bool) er
 		child := filepath.Join(path, entry.Name())
 		switch entry.Name() {
 		case "manifests", "pki", "tmp":
-			childLocation, err := locateDirectory(child, false)
-			if err != nil {
-				return err
-			}
-			if err := checkInstallDirectory(childLocation, false); err != nil {
+			if err := checkInstallDirectory(child, false); err != nil {
 				return err
 			}
 		default:
