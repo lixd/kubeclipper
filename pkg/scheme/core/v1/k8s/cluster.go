@@ -784,7 +784,7 @@ func (stepper *Recovery) Download(ctx context.Context, _ component.Options) ([]b
 	var source os.FileInfo
 	if fs, ok := store.(*bs.FilesystemStore); ok {
 		sourcePath := filepath.Join(fs.RootDir, key)
-		source, err = os.Stat(sourcePath)
+		source, err = os.Lstat(sourcePath)
 		if err != nil {
 			return nil, err
 		}
@@ -838,16 +838,6 @@ func recoveryTargetIsSource(path string, source os.FileInfo) (bool, error) {
 	}
 	if err != nil {
 		return false, err
-	}
-	if target.Mode()&os.ModeSymlink != 0 {
-		referent, err := os.Stat(path)
-		if err != nil {
-			return false, fmt.Errorf("resolve restore target %q: %w", path, err)
-		}
-		if source != nil && os.SameFile(source, referent) {
-			return true, nil
-		}
-		return false, fmt.Errorf("restore target %q is a symbolic link to a different file", path)
 	}
 	if !target.Mode().IsRegular() {
 		return false, fmt.Errorf("restore target %q is not a regular file", path)

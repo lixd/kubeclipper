@@ -147,8 +147,6 @@ func TestRecoveryDownloadSameFile(t *testing.T) {
 		{name: "correct same path"},
 		{name: "wrong checksum at same path", bad: true},
 		{name: "correct hard link", alias: "hard"},
-		{name: "correct symbolic link", alias: "symbolic"},
-		{name: "wrong checksum through symbolic link", alias: "symbolic", bad: true},
 		{name: "missing source at same path", absent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,11 +170,8 @@ func TestRecoveryDownloadSameFile(t *testing.T) {
 				contents = invalid
 			}
 			original := writeRecoveryDownloadFixture(t, source, contents)
-			switch tc.alias {
-			case "hard":
+			if tc.alias == "hard" {
 				require.NoError(t, os.Link(source, target))
-			case "symbolic":
-				require.NoError(t, os.Symlink(source, target))
 			}
 			originalTarget, err := os.Lstat(target)
 			require.NoError(t, err)
@@ -199,18 +194,22 @@ func TestRecoveryDownloadSameFile(t *testing.T) {
 	}
 }
 
-func TestRecoveryDownloadRejectsDifferentTargetLinks(t *testing.T) {
+func TestRecoveryDownloadRejectsTargetLinks(t *testing.T) {
 	const snapshot, sentinel = "snapshot", "unrelated data"
-	for _, dangling := range []bool{false, true} {
-		t.Run(fmt.Sprintf("dangling=%t", dangling), func(t *testing.T) {
+	for _, kind := range []string{"different file", "missing file", "source file"} {
+		t.Run(kind, func(t *testing.T) {
 			fsRoot, restoreDir := t.TempDir(), t.TempDir()
 			stepper := recoveryDownloadFixture(fsRoot, restoreDir, snapshot)
-			writeRecoveryDownloadFixture(t, filepath.Join(fsRoot, recoveryTestKey), snapshot)
+			source := filepath.Join(fsRoot, recoveryTestKey)
+			sourceInfo := writeRecoveryDownloadFixture(t, source, snapshot)
 
 			other := filepath.Join(t.TempDir(), "other")
 			var original os.FileInfo
-			if !dangling {
+			switch kind {
+			case "different file":
 				original = writeRecoveryDownloadFixture(t, other, sentinel)
+			case "source file":
+				other = source
 			}
 			target := filepath.Join(restoreDir, recoveryTestKey)
 			require.NoError(t, os.Symlink(other, target))
@@ -219,12 +218,13 @@ func TestRecoveryDownloadRejectsDifferentTargetLinks(t *testing.T) {
 
 			_, err = stepper.Download(t.Context(), component.Options{})
 			assert.Error(t, err)
-			if dangling {
+			if kind == "missing file" {
 				_, err = os.Lstat(other)
 				assert.True(t, errors.Is(err, os.ErrNotExist), "download created the dangling referent")
-			} else {
+			} else if kind == "different file" {
 				assertRecoveryDownloadPreserved(t, other, sentinel, original)
 			}
+			assertRecoveryDownloadPreserved(t, source, snapshot, sourceInfo)
 			after, err := os.Lstat(target)
 			require.NoError(t, err)
 			assert.True(t, os.SameFile(before, after), "download replaced the link")
