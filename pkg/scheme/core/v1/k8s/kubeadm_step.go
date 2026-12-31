@@ -972,31 +972,16 @@ var ErrInstallMetadataTarget = errors.New("invalid install metadata target")
 
 func PatchTaintAndLabelStep(kubelet v1.Kubelet, master, workers v1.WorkerNodeList, nodes []v1.StepNode, metadata *component.ExtraMetadata) ([]v1.Step, error) {
 	names := make(map[string]string, len(nodes))
-	nameCounts := make(map[string]int)
 	for _, node := range nodes {
-		if _, exists := names[node.ID]; exists {
-			continue
-		}
-		name := kubelet.NodeName(node.Hostname, node.NodeIPv4)
-		if kubelet.IPAsName {
-			ip, err := netip.ParseAddr(name)
-			if err != nil || !ip.Is4() {
-				name = ""
-			} else {
-				nameCounts[name]++
-			}
-		}
-		names[node.ID] = name
+		names[node.ID] = kubelet.NodeName(node.Hostname, node.NodeIPv4)
 	}
 
 	targetName := func(id string) (string, error) {
 		name := names[id]
 		if kubelet.IPAsName {
-			if name == "" {
+			ip, err := netip.ParseAddr(name)
+			if err != nil || !ip.Is4() {
 				return "", fmt.Errorf("%w: node %q requires a valid node IPv4 address for IPAsName", ErrInstallMetadataTarget, id)
-			}
-			if nameCounts[name] > 1 {
-				return "", fmt.Errorf("%w: Kubernetes node name %q for node %q is shared by multiple members", ErrInstallMetadataTarget, name, id)
 			}
 		}
 		return name, nil
@@ -1011,13 +996,6 @@ func PatchTaintAndLabelStep(kubelet v1.Kubelet, master, workers v1.WorkerNodeLis
 		}
 		if len(v.Taints) == 0 {
 			shellCommand = append(shellCommand, v1.Command{
-				Type: v1.CommandShell,
-				ShellCommand: []string{
-					binBashCommand,
-					shellCommandFlag,
-					fmt.Sprintf("kubectl taint node %s node-role.kubernetes.io/master- || true", name),
-				},
-			}, v1.Command{
 				Type: v1.CommandShell,
 				ShellCommand: []string{
 					binBashCommand,

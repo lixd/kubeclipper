@@ -25,15 +25,13 @@ import (
 func TestCreateInstallMetadataAdmission(t *testing.T) {
 	const masterIP, workerIP = "192.0.2.41", "192.0.2.42"
 	for _, tc := range []struct {
-		name, master, worker, other, problem                        string
+		name, master, worker, problem                               string
 		labels, defaultMode, workerVIP, duplicateMasters, noWorkers bool
 	}{
 		{name: "missing master", worker: workerIP, problem: "kc-master"},
 		{name: "invalid master", master: "not-an-ip", worker: workerIP, problem: "kc-master"},
 		{name: "missing labelled worker", master: masterIP, labels: true, problem: "kc-worker"},
 		{name: "IPv6 labelled worker", master: masterIP, worker: "2001:db8::42", labels: true, problem: "kc-worker"},
-		{name: "untagged worker shares master name", master: masterIP, worker: masterIP, problem: "kc-master"},
-		{name: "untagged worker shares labelled worker name", master: masterIP, worker: workerIP, other: workerIP, labels: true, problem: "kc-worker"},
 		{name: "untagged worker without node IP", master: masterIP},
 		{name: "hostname mode with unreported worker address", master: masterIP, labels: true, defaultMode: true},
 		{name: "direct worker without master address", defaultMode: true, labels: true, problem: "worker API"},
@@ -74,13 +72,7 @@ func TestCreateInstallMetadataAdmission(t *testing.T) {
 					nodes = append(nodes, peer)
 					cluster.Masters = append(cluster.Masters, corev1.WorkerNode{ID: peer.Name})
 				}
-				if tc.other != "" {
-					other := installMetadataNode("kc-other", "10.0.0.3")
-					listed = append(listed, other)
-					other.Status.NodeIpv4DefaultIP = tc.other
-					nodes = append(nodes, other)
-					cluster.Workers = append(cluster.Workers, corev1.WorkerNode{ID: "kc-other"})
-				}
+
 				h, store := newCheckHandler(t, listed)
 				for i := range nodes {
 					store.EXPECT().GetNodeEx(gomock.Any(), nodes[i].Name, gomock.Any()).Return(&nodes[i], nil).AnyTimes()

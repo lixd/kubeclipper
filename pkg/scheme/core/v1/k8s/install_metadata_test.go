@@ -52,7 +52,6 @@ func TestInstallMetadataUsesRegisteredNames(t *testing.T) {
 				require.Len(t, step.Nodes, 1)
 				require.Equal(t, v1.StepNode{ID: "kc-b", IPv4: "10.0.0.2", NodeIPv4: "192.0.2.42", Hostname: "cp-two"}, step.Nodes[0])
 				want := []string{
-					"kubectl taint node " + master + " node-role.kubernetes.io/master- || true",
 					"kubectl taint node " + master + " node-role.kubernetes.io/control-plane- || true",
 					"kubectl label node " + master + " group=first",
 					"kubectl taint node " + second + " dedicated=true:NoSchedule || true",
