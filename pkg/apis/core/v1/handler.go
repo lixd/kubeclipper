@@ -401,16 +401,15 @@ func (h *handler) AddOrRemoveNodes(request *restful.Request, response *restful.R
 		}
 	}
 
-	nodeAddresses := make(map[string]string)
 	if pn.Operation == clusteroperation.NodesOperationRemove {
-		if err := h.checkDrainNodeNames(ctx, c, nodes, nodeAddresses); err != nil {
+		if err := checkDrainNodeNames(c, nodes); err != nil {
 			restplus.HandleError(response, request, err)
 			return
 		}
 	}
 
 	if pn.Role == common.NodeRoleMaster || pn.Operation == clusteroperation.NodesOperationAdd {
-		if err := h.checkWorkerAPIAddresses(ctx, c, nodes, nodeAddresses, pn.Role == common.NodeRoleWorker); err != nil {
+		if err := h.checkWorkerAPIAddresses(ctx, c, nodes, pn.Role == common.NodeRoleWorker); err != nil {
 			restplus.HandleError(response, request, err)
 			return
 		}
@@ -519,12 +518,11 @@ func (h *handler) ConvertNodes(request *restful.Request, response *restful.Respo
 			return
 		}
 	}
-	nodeAddresses := make(map[string]string)
-	if err := h.checkDrainNodeNames(ctx, c, converted, nodeAddresses); err != nil {
+	if err := checkDrainNodeNames(c, converted); err != nil {
 		restplus.HandleError(response, request, err)
 		return
 	}
-	if err := h.checkWorkerAPIAddresses(ctx, c, converted, nodeAddresses, pcn.Role == common.NodeRoleWorker); err != nil {
+	if err := h.checkWorkerAPIAddresses(ctx, c, converted, pcn.Role == common.NodeRoleWorker); err != nil {
 		restplus.HandleError(response, request, err)
 		return
 	}

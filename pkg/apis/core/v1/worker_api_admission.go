@@ -12,8 +12,8 @@ import (
 )
 
 // MakeCompare has already applied the desired membership to c. Reuse the
-// resolved targets and any addresses read by the drain-name check.
-func (h *handler) checkWorkerAPIAddresses(ctx context.Context, c *corev1.Cluster, targets []component.Node, nodeAddresses map[string]string, joiningWorker bool) error {
+// resolved targets.
+func (h *handler) checkWorkerAPIAddresses(ctx context.Context, c *corev1.Cluster, targets []component.Node, joiningWorker bool) error {
 	if len(c.Workers) == 0 {
 		return nil
 	}
@@ -21,6 +21,7 @@ func (h *handler) checkWorkerAPIAddresses(ctx context.Context, c *corev1.Cluster
 	if len(masterIDs) == 0 {
 		return nil
 	}
+	nodeAddresses := make(map[string]string, len(targets))
 	for _, node := range targets {
 		nodeAddresses[node.ID] = node.NodeIPv4
 	}
