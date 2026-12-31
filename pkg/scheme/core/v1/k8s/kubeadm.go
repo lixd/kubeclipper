@@ -181,7 +181,7 @@ type ClusterNode struct {
 	APIServerDomainName string
 	JoinMasterIP        string
 	EtcdDataPath        string
-	workerAPIMasterIDs  []string
+	directMasterID      string
 }
 
 type Health struct {

@@ -35,8 +35,7 @@ func TestCreateInstallMetadataAdmission(t *testing.T) {
 		{name: "untagged worker without node IP", master: masterIP},
 		{name: "hostname mode with unreported worker address", master: masterIP, labels: true, defaultMode: true},
 		{name: "direct worker without master address", defaultMode: true, labels: true, problem: "worker API"},
-		{name: "VIP worker with non IPv4 master address", master: "2001:db8::41", defaultMode: true, workerVIP: true, problem: "worker API"},
-		{name: "duplicate VIP backends in hostname mode", master: masterIP, defaultMode: true, workerVIP: true, duplicateMasters: true, problem: "worker API"},
+		{name: "VIP worker without master address", defaultMode: true, workerVIP: true, problem: "worker API"},
 		{name: "duplicate addresses without worker consumers", master: masterIP, defaultMode: true, workerVIP: true, duplicateMasters: true, noWorkers: true},
 	} {
 		for _, query := range []string{"?dryRun=true", ""} {

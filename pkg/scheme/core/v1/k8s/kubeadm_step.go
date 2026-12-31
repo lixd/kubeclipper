@@ -611,11 +611,16 @@ func (stepper *ClusterNode) InitStepper(c *v1.Cluster, metadata *component.Extra
 	stepper.NodeRole = ""
 	stepper.WorkerNodeVIP = c.Networking.WorkerNodeVip
 	stepper.Masters = metadata.GetMasterNodeClusterIP()
-	stepper.workerAPIMasterIDs = WorkerAPIMasterIDs(c, metadata.Masters.GetNodeIDs(), true)
 	stepper.ImageRegistry = c.ResolvedImageRegistry
 	stepper.APIServerDomainName = apiServerDomain
 	// TODO: No vip is currently introduced as controlPlaneEndpoint
-	stepper.JoinMasterIP = metadata.Masters[0].NodeIPv4
+	firstMaster := metadata.Masters[0]
+	stepper.JoinMasterIP = firstMaster.NodeIPv4
+	stepper.directMasterID = ""
+	_, imported := c.Labels[common.LabelClusterProviderName]
+	if len(metadata.Masters) == 1 || imported {
+		stepper.directMasterID = firstMaster.ID
+	}
 	stepper.EtcdDataPath = c.Etcd.DataDir
 
 	return stepper
@@ -623,8 +628,15 @@ func (stepper *ClusterNode) InitStepper(c *v1.Cluster, metadata *component.Extra
 
 func (stepper *ClusterNode) InstallSteps(role string, nodes []v1.StepNode) ([]v1.Step, error) {
 	if role == NodeRoleWorker && len(nodes) > 0 {
-		if err := ValidateWorkerAPIMasters(stepper.workerAPIMasterIDs, stepper.Masters); err != nil {
-			return nil, err
+		if stepper.directMasterID != "" {
+			if err := CheckWorkerAPIAddress(stepper.directMasterID, stepper.JoinMasterIP); err != nil {
+				return nil, err
+			}
+		}
+		if stepper.WorkerNodeVIP != "" && len(stepper.Masters) > 1 {
+			if err := checkWorkerAPIBackends(stepper.Masters); err != nil {
+				return nil, err
+			}
 		}
 	}
 	stepper.setRole(role)

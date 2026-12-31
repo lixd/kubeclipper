@@ -23,11 +23,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -37,7 +34,6 @@ import (
 
 	"github.com/kubeclipper/kubeclipper/pkg/component"
 	"github.com/kubeclipper/kubeclipper/pkg/logger"
-	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
 	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/cmdutil"
 	"github.com/kubeclipper/kubeclipper/pkg/utils/fileutil"
@@ -279,7 +275,7 @@ func LvsCareRefreshSteps(cluster *v1.Cluster, metadata *component.ExtraMetadata,
 		delete(masters, node.ID)
 	}
 	if len(nodes) > 0 && cluster.Networking.WorkerNodeVip != "" {
-		if err := ValidateWorkerAPIMasters(slices.Sorted(maps.Keys(masters)), masters); err != nil {
+		if err := checkWorkerAPIBackends(masters); err != nil {
 			return nil, err
 		}
 	}
@@ -317,31 +313,18 @@ func LvsCareRefreshSteps(cluster *v1.Cluster, metadata *component.ExtraMetadata,
 
 var ErrWorkerAPIAddress = errors.New("invalid worker API address")
 
-// WorkerAPIMasterIDs selects the control planes whose node-network addresses
-// the worker join or refresh will use.
-func WorkerAPIMasterIDs(cluster *v1.Cluster, masterIDs []string, joiningWorker bool) []string {
-	if cluster.Networking.WorkerNodeVip != "" {
-		return masterIDs
-	}
-	// An imported cluster uses the first control plane as kubeadm's endpoint.
-	_, imported := cluster.Labels[common.LabelClusterProviderName]
-	if joiningWorker && len(masterIDs) > 0 && (len(masterIDs) == 1 || imported) {
-		return masterIDs[:1]
+func CheckWorkerAPIAddress(id, address string) error {
+	if address == "" {
+		return fmt.Errorf("%w: control-plane node %q has no node IPv4 address", ErrWorkerAPIAddress, id)
 	}
 	return nil
 }
 
-func ValidateWorkerAPIMasters(masterIDs []string, addresses map[string]string) error {
-	seen := make(map[netip.Addr]string, len(masterIDs))
-	for _, id := range masterIDs {
-		ip, err := netip.ParseAddr(addresses[id])
-		if err != nil || !ip.Is4() || !(ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() || ip.IsLoopback()) {
-			return fmt.Errorf("%w: control-plane node %q requires a valid node IPv4 address", ErrWorkerAPIAddress, id)
+func checkWorkerAPIBackends(masters map[string]string) error {
+	for id, address := range masters {
+		if err := CheckWorkerAPIAddress(id, address); err != nil {
+			return err
 		}
-		if first, ok := seen[ip]; ok && first != id {
-			return fmt.Errorf("%w: control-plane nodes %q and %q share node IPv4 address %s", ErrWorkerAPIAddress, first, id, ip)
-		}
-		seen[ip] = id
 	}
 	return nil
 }

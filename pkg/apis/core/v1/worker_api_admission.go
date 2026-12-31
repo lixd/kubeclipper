@@ -6,6 +6,8 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
+	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
+
 	"github.com/kubeclipper/kubeclipper/pkg/component"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1/k8s"
@@ -17,26 +19,29 @@ func (h *handler) checkWorkerAPIAddresses(ctx context.Context, c *corev1.Cluster
 	if len(c.Workers) == 0 {
 		return nil
 	}
-	masterIDs := k8s.WorkerAPIMasterIDs(c, c.Masters.GetNodeIDs(), joiningWorker)
-	if len(masterIDs) == 0 {
-		return nil
-	}
-	nodeAddresses := make(map[string]string, len(targets))
-	for _, node := range targets {
-		nodeAddresses[node.ID] = node.NodeIPv4
-	}
-	for _, id := range masterIDs {
-		if _, ok := nodeAddresses[id]; ok {
+	_, imported := c.Labels[common.LabelClusterProviderName]
+	for i, master := range c.Masters {
+		if c.Networking.WorkerNodeVip == "" && !(joiningWorker && i == 0 && (len(c.Masters) == 1 || imported)) {
 			continue
 		}
-		node, err := h.clusterOperator.GetNodeEx(ctx, id, "0")
-		if err != nil {
-			return fmt.Errorf("read control-plane node %q for worker API: %w", id, err)
+		address := ""
+		resolved := false
+		for _, target := range targets {
+			if target.ID == master.ID {
+				address, resolved = target.NodeIPv4, true
+				break
+			}
 		}
-		nodeAddresses[id] = node.Status.NodeIpv4DefaultIP
-	}
-	if err := k8s.ValidateWorkerAPIMasters(masterIDs, nodeAddresses); err != nil {
-		return apierrors.NewBadRequest(err.Error())
+		if !resolved {
+			node, err := h.clusterOperator.GetNodeEx(ctx, master.ID, "0")
+			if err != nil {
+				return fmt.Errorf("read control-plane node %q for worker API: %w", master.ID, err)
+			}
+			address = node.Status.NodeIpv4DefaultIP
+		}
+		if err := k8s.CheckWorkerAPIAddress(master.ID, address); err != nil {
+			return apierrors.NewBadRequest(err.Error())
+		}
 	}
 	return nil
 }

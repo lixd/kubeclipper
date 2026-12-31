@@ -24,28 +24,22 @@ import (
 
 func TestWorkerAPIAddressAdmission(t *testing.T) {
 	for _, tc := range []struct {
-		name, operation, role, changedID, changedIP    string
-		masters, workers                               int
-		vip, ipAsName, reject, readRetained, duplicate bool
+		name, operation, role, changedID, changedIP string
+		masters, workers                            int
+		vip, ipAsName, reject, readRetained         bool
 	}{
 		{name: "add master without backend address", operation: "add", role: "master", masters: 2, workers: 1, vip: true, changedID: "new", reject: true, readRetained: true},
 		{name: "add master with no consumers", operation: "add", role: "master", masters: 2, vip: true, changedID: "new"},
-		{name: "add first worker with invalid VIP backend", operation: "add", role: "worker", masters: 2, vip: true, changedID: "m2", changedIP: "bad-ip", reject: true, readRetained: true},
+		{name: "add first worker with missing VIP backend", operation: "add", role: "worker", masters: 2, vip: true, changedID: "m2", reject: true, readRetained: true},
 		{name: "add worker without direct address or VIP", operation: "add", role: "worker", masters: 1, changedID: "m1", reject: true, readRetained: true},
 		{name: "add worker without VIP to multiple masters", operation: "add", role: "worker", masters: 2, changedID: "m2"},
-		{name: "remove master with bad retained backend", operation: "remove", role: "master", masters: 3, workers: 1, vip: true, changedID: "m2", changedIP: "2001:db8::12", reject: true, readRetained: true},
+		{name: "remove master with missing retained backend", operation: "remove", role: "master", masters: 3, workers: 1, vip: true, changedID: "m2", reject: true, readRetained: true},
 		{name: "remove master with no leaver address", operation: "remove", role: "master", masters: 3, workers: 1, vip: true, changedID: "m3", readRetained: true},
 		{name: "remove worker with no backend reads", operation: "remove", role: "worker", masters: 3, workers: 1, vip: true, changedID: "m2"},
 		{name: "promote without backend address", operation: "convert", role: "master", masters: 2, workers: 2, vip: true, changedID: "w2", reject: true, readRetained: true},
 		{name: "promote last worker with no backend reads", operation: "convert", role: "master", masters: 2, workers: 1, vip: true, changedID: "w1"},
 		{name: "demote to single master without direct address", operation: "convert", role: "worker", masters: 2, changedID: "m1", reject: true, readRetained: true},
 		{name: "demote without reading surviving master twice", operation: "convert", role: "worker", masters: 2, vip: true, ipAsName: true, readRetained: true},
-		{name: "add first worker with duplicate VIP backends", operation: "add", role: "worker", masters: 2, vip: true, changedID: "m2", changedIP: "192.0.2.11", reject: true, duplicate: true},
-		{name: "remove third master retains duplicate VIP backends", operation: "remove", role: "master", masters: 3, workers: 1, vip: true, changedID: "m2", changedIP: "192.0.2.11", reject: true, duplicate: true},
-		{name: "remove conflicting master repairs VIP backends", operation: "remove", role: "master", masters: 3, workers: 1, vip: true, changedID: "m3", changedIP: "192.0.2.11", readRetained: true},
-		{name: "promote adds duplicate VIP backend", operation: "convert", role: "master", masters: 2, workers: 2, vip: true, changedID: "w2", changedIP: "192.0.2.11", reject: true, duplicate: true},
-		{name: "add duplicate master without consumers", operation: "add", role: "master", masters: 2, vip: true, changedID: "new", changedIP: "192.0.2.11"},
-		{name: "add worker without VIP leaves unused duplicate addresses", operation: "add", role: "worker", masters: 2, changedID: "m2", changedIP: "192.0.2.11"},
 	} {
 		for _, query := range []string{"", "?dryRun=true"} {
 			t.Run(tc.name+query, func(t *testing.T) {
@@ -69,10 +63,7 @@ func TestWorkerAPIAddressAdmission(t *testing.T) {
 				if tc.reject {
 					assert.Equal(t, http.StatusBadRequest, res.Code, res.Body.String())
 					assert.Contains(t, res.Body.String(), tc.changedID)
-					if tc.duplicate {
-						assert.Contains(t, res.Body.String(), "m1")
-						assert.Contains(t, res.Body.String(), tc.changedIP)
-					}
+
 					assert.Equal(t, [3]int{}, *writes, "node marks, cluster writes, and reservations")
 				} else {
 					require.Equal(t, http.StatusOK, res.Code, res.Body.String())

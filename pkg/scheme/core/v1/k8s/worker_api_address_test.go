@@ -20,11 +20,9 @@ func TestWorkerAPIJoinAddresses(t *testing.T) {
 	}{
 		{name: "split networks", vip: vip, firstIP: "192.0.2.11", secondIP: "192.0.2.12", multiple: true},
 		{name: "same network", vip: vip, firstIP: "10.0.0.11", secondIP: "10.0.0.12", multiple: true},
-		{name: "duplicate VIP backends", vip: vip, firstIP: "192.0.2.11", secondIP: "192.0.2.11", multiple: true, badMaster: "cp-b"},
 		{name: "direct without VIP", firstIP: "192.0.2.11"},
 		{name: "single missing without VIP", badMaster: "cp-a"},
 		{name: "missing VIP backend", vip: vip, firstIP: "192.0.2.11", multiple: true, badMaster: "cp-b"},
-		{name: "non IPv4 VIP backend", vip: vip, firstIP: "192.0.2.11", secondIP: "2001:db8::12", multiple: true, badMaster: "cp-b"},
 		{name: "multiple without VIP", firstIP: "192.0.2.11", multiple: true},
 		{name: "provider uses only its first master without VIP", firstIP: "192.0.2.11", multiple: true, provider: true},
 		{name: "provider requires its first master without VIP", secondIP: "192.0.2.12", multiple: true, provider: true, badMaster: "cp-a"},
@@ -80,25 +78,16 @@ func TestWorkerAPIRefreshAddresses(t *testing.T) {
 	}}
 	workers := []v1.StepNode{{ID: "worker", IPv4: "10.0.0.21"}}
 	for _, tc := range []struct {
-		name, duplicateID, problem string
-		leaving                    []v1.StepNode
-		want                       map[string]string
+		name, problem string
+		leaving       []v1.StepNode
+		want          map[string]string
 	}{
 		{name: "reject missing retained backend", problem: "cp-leaving"},
 		{name: "keep joining backend", leaving: []v1.StepNode{{ID: "cp-leaving"}}, want: map[string]string{"cp-original": "192.0.2.11", "cp-joining": "192.0.2.12"}},
 		{name: "return to direct", leaving: []v1.StepNode{{ID: "cp-leaving"}, {ID: "cp-original"}}, want: map[string]string{"cp-joining": "192.0.2.12"}},
-		{name: "reject duplicate retained backends", duplicateID: "cp-joining", leaving: []v1.StepNode{{ID: "cp-leaving"}}, problem: "192.0.2.11"},
-		{name: "drop competing backend before validation", duplicateID: "cp-leaving", leaving: []v1.StepNode{{ID: "cp-leaving"}}, want: map[string]string{"cp-original": "192.0.2.11", "cp-joining": "192.0.2.12"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			metadata := *extra
-			metadata.Masters = append(component.NodeList(nil), extra.Masters...)
-			for i, master := range metadata.Masters {
-				if master.ID == tc.duplicateID {
-					metadata.Masters[i].NodeIPv4 = "192.0.2.11"
-				}
-			}
-			steps, err := LvsCareRefreshSteps(c, &metadata, workers, tc.leaving)
+			steps, err := LvsCareRefreshSteps(c, extra, workers, tc.leaving)
 			if tc.problem != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tc.problem)
