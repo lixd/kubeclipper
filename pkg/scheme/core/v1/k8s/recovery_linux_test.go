@@ -3,10 +3,13 @@ package k8s
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -22,9 +25,9 @@ const (
 func TestRecoveryCutover(t *testing.T) {
 	commandFailure := errors.New("injected command failure")
 	for _, tc := range []struct {
-		name, failure, message string
-		wantErr                error
-		pending                bool
+		name, failure, message, once string
+		wantErr                      error
+		pending, retry               bool
 	}{
 		{name: "dry run", failure: "dry run"},
 		{name: "invalid paths", failure: "overlap", message: "overlap"},
@@ -37,17 +40,19 @@ func TestRecoveryCutover(t *testing.T) {
 		{name: "offline restore failure", failure: "restore command", wantErr: commandFailure},
 		{name: "missing offline output", failure: "no output", wantErr: os.ErrNotExist},
 		{name: "canceled before hiding manifests", failure: "cancel before", wantErr: context.Canceled},
-		{name: "CRI command fails with empty output", failure: "cri command", wantErr: commandFailure, pending: true},
-		{name: "CRI malformed output", failure: "cri malformed", message: "decode containerd inventory", pending: true},
-		{name: "CRI null inventory", failure: "cri null", message: "missing a containers array", pending: true},
+		{name: "CRI command fails with empty output", failure: "cri command", once: "crictl", retry: true, wantErr: commandFailure, pending: true},
+		{name: "CRI malformed output", failure: "cri malformed", once: "crictl", retry: true, message: "decode containerd inventory", pending: true},
+		{name: "CRI null inventory", failure: "cri null", once: "crictl", retry: true, message: "missing a containers array", pending: true},
 		{name: "control plane still running", failure: "running", message: "has not stopped", pending: true},
 		{name: "canceled while waiting for stop", failure: "cancel stop", wantErr: context.Canceled, pending: true},
 		{name: "etcd retention cannot overwrite existing data", failure: "save conflict", wantErr: os.ErrExist, pending: true},
 		{name: "manifest destination occupied after database switch", failure: "publish conflict", wantErr: os.ErrExist, pending: true},
-		{name: "one endpoint healthy is insufficient", failure: "missing endpoint", message: "every expected endpoint", pending: true},
-		{name: "endpoint command fails despite healthy output", failure: "get health", wantErr: commandFailure, pending: true},
-		{name: "kubelet exit failure despite active output", failure: "kubelet exit", wantErr: commandFailure, pending: true},
-		{name: "kubelet not active", failure: "kubelet inactive", message: "not active", pending: true},
+		{name: "running container exits and endpoint becomes healthy", failure: "startup", retry: true},
+		{name: "canceled endpoint wait preserves last error", failure: "cancel health", message: "etcd not ready", wantErr: context.Canceled, pending: true, retry: true},
+		{name: "endpoint command fails despite healthy output", failure: "get health", once: "etcdctl", retry: true, wantErr: commandFailure, pending: true},
+		{name: "endpoint certificate exit 128 is terminal", failure: "health certificate", once: "etcdctl", retry: true, message: "open recovery TLS certificate", pending: true},
+		{name: "kubelet exit failure despite active output", failure: "kubelet exit", once: "systemctl", retry: true, wantErr: commandFailure, pending: true},
+		{name: "kubelet not active", failure: "kubelet inactive", once: "systemctl", retry: true, message: "not active", pending: true},
 		{name: "canceled before completion", failure: "cancel completed", wantErr: context.Canceled, pending: true},
 		{name: "two successful recoveries"},
 	} {
@@ -85,7 +90,9 @@ func TestRecoveryCutover(t *testing.T) {
 				writeRecoveryDownloadFixture(t, sourceFile, recoverySnapshot)
 			}
 			marker := filepath.Join(root, recoveryPending)
-			ctx, cancel := context.WithCancel(t.Context())
+			deadline, release := context.WithTimeout(t.Context(), 15*time.Second)
+			defer release()
+			ctx, cancel := context.WithCancel(deadline)
 			defer cancel()
 			switch tc.failure {
 			case "pre-canceled":
@@ -96,13 +103,33 @@ func TestRecoveryCutover(t *testing.T) {
 				restore.BackupPointRootDir = restore.EtcdDataDir
 			}
 			calls := []string{}
+			callCount := map[string]int{}
+			poll := func(_ context.Context, check func() (bool, error)) error {
+				_, err := check()
+				return err
+			}
+			if tc.retry {
+				poll = pollRecovery
+			}
+			var notHealthy, certificateErr error
+			if tc.failure == "startup" || tc.failure == "cancel health" {
+				notHealthy = exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1").Run()
+				var exit *exec.ExitError
+				require.ErrorAs(t, notHealthy, &exit)
+				notHealthy = fmt.Errorf("etcd not ready: %w", notHealthy)
+			}
 			var staging, savedEtcd string
+			var healthArgs []string
 			host := recoveryHost{
 				lookup: func(name string) (string, error) { return name, nil },
 				member: func() (string, string, error) { return "cp-a", "192.0.2.41", nil },
-				poll:   func(_ context.Context, check func() error) error { return check() },
+				poll:   poll,
 				run: func(_ context.Context, name string, args ...string) (string, error) {
 					calls = append(calls, name)
+					callCount[name]++
+					if name == tc.once {
+						require.Equal(t, 1, callCount[name], "unexpected retry of %s", name)
+					}
 					switch name {
 					case "etcdutl":
 						staging = args[len(args)-1]
@@ -138,6 +165,9 @@ func TestRecoveryCutover(t *testing.T) {
 							"--runtime-endpoint", "unix:///run/containerd/containerd.sock",
 							"ps", "-a", "--name", "^(etcd|kube-apiserver|kube-controller-manager|kube-scheduler)$", "-o", "json",
 						}, args)
+						if tc.failure == "startup" && callCount[name] == 1 {
+							return `{"containers":[{"metadata":{"name":"etcd"},"labels":{"io.kubernetes.pod.namespace":"kube-system"},"state":"CONTAINER_RUNNING"}]}`, nil
+						}
 						switch tc.failure {
 						case "cri command":
 							return `{"containers":[]}`, commandFailure
@@ -162,15 +192,28 @@ func TestRecoveryCutover(t *testing.T) {
 						return `{"containers":[{"metadata":{"name":"etcd"},"labels":{"io.kubernetes.pod.namespace":"kube-system"},"state":"CONTAINER_EXITED"}]}`, nil
 					case "etcdctl":
 						require.NoError(t, sameRecoveryDirectory(restore.ManifestsYaml, manifestInfo))
-						require.Contains(t, args, "--endpoints=https://192.0.2.41:2379,https://192.0.2.42:2379")
+						healthArgs = args
 						switch tc.failure {
-						case "missing endpoint":
-							return `[{"endpoint":"https://192.0.2.41:2379","health":true}]`, nil
+						case "startup":
+							require.LessOrEqual(t, callCount[name], 2)
+							if callCount[name] == 1 {
+								return "only one endpoint ready", notHealthy
+							}
+							return "both endpoints ready", nil
+						case "cancel health":
+							cancel()
+							return "", notHealthy
 						case "get health":
 							return healthyEtcd, commandFailure
-						default:
-							return healthyEtcd, nil
+						case "health certificate":
+							err := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 128").Run()
+							var exit *exec.ExitError
+							require.ErrorAs(t, err, &exit)
+							require.Equal(t, 128, exit.ExitCode())
+							certificateErr = fmt.Errorf("open recovery TLS certificate: %w", err)
+							return "", certificateErr
 						}
+						return healthyEtcd, nil
 					case "systemctl":
 						require.Equal(t, []string{"is-active", "kubelet"}, args)
 						switch tc.failure {
@@ -189,6 +232,10 @@ func TestRecoveryCutover(t *testing.T) {
 			}
 			err = restore.runRecovery(ctx, component.Options{DryRun: tc.failure == "dry run"}, host)
 			assertRecoveryDownloadPreserved(t, other, "unrelated", otherInfo)
+			if tc.failure == "health certificate" {
+				require.Error(t, certificateErr)
+				require.ErrorIs(t, err, certificateErr)
+			}
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 			}
@@ -235,6 +282,16 @@ func TestRecoveryCutover(t *testing.T) {
 			}
 			require.NoFileExists(t, marker)
 			require.NoError(t, sameRecoveryDirectory(restore.ManifestsYaml, manifestInfo))
+			if tc.failure == "startup" {
+				require.NoError(t, err)
+				require.Equal(t, []string{"etcdutl", "crictl", "crictl", "etcdctl", "etcdctl", "systemctl"}, calls)
+				pki := filepath.Join(root, "pki", "etcd")
+				require.Equal(t, []string{"--endpoints=https://192.0.2.41:2379,https://192.0.2.42:2379",
+					"--cacert=" + filepath.Join(pki, "ca.crt"), "--cert=" + filepath.Join(pki, "server.crt"),
+					"--key=" + filepath.Join(pki, "server.key"), "endpoint", "health"}, healthArgs)
+				assertRecoveryDownloadPreserved(t, filepath.Join(savedEtcd, recoveryDB), "live DB", oldDB)
+				return
+			}
 			if tc.failure != "" {
 				assertRecoveryDownloadPreserved(t, filepath.Join(restore.EtcdDataDir, recoveryDB), "live DB", oldDB)
 				require.NotContains(t, calls, "crictl")

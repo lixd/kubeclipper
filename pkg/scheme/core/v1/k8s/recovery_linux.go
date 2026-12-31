@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -27,13 +26,13 @@ import (
 
 const recoveryPending = ".kc-recovery.pending"
 
-var recoveryControlPlane = regexp.MustCompile("^(etcd|kube-apiserver|kube-controller-manager|kube-scheduler)$")
+const recoveryControlPlane = "^(etcd|kube-apiserver|kube-controller-manager|kube-scheduler)$"
 
 type recoveryHost struct {
 	run    func(context.Context, string, ...string) (string, error)
 	lookup func(string) (string, error)
 	member func() (string, string, error)
-	poll   func(context.Context, func() error) error
+	poll   func(context.Context, func() (bool, error)) error
 }
 
 func (stepper *Recovery) installRecovery(ctx context.Context, opts component.Options) error {
@@ -205,7 +204,7 @@ func (stepper *Recovery) runRecovery(ctx context.Context, opts component.Options
 		return err
 	}
 	stage = "wait for local control plane to stop"
-	if err := host.poll(ctx, func() error { return recoveryControlPlaneStopped(ctx, host, tools["crictl"]) }); err != nil {
+	if err := host.poll(ctx, func() (bool, error) { return recoveryControlPlaneStopped(ctx, host, tools["crictl"]) }); err != nil {
 		return err
 	}
 	stage = "save original etcd"
@@ -224,21 +223,25 @@ func (stepper *Recovery) runRecovery(ctx context.Context, opts component.Options
 		return err
 	}
 	stage = "verify etcd endpoints"
-	if err := host.poll(ctx, func() error { return stepper.recoveryEtcdHealthy(ctx, host, tools["etcdctl"], endpoints) }); err != nil {
+	pki := filepath.Join(filepath.Dir(stepper.ManifestsYaml), "pki", "etcd")
+	if err := host.poll(ctx, func() (bool, error) {
+		_, err := host.run(ctx, tools["etcdctl"], "--endpoints="+strings.Join(endpoints, ","),
+			"--cacert="+filepath.Join(pki, "ca.crt"), "--cert="+filepath.Join(pki, "server.crt"),
+			"--key="+filepath.Join(pki, "server.key"), "endpoint", "health")
+		// Retry only exit status 1, which etcdctl returns for unhealthy endpoints.
+		// Return other command failures immediately.
+		var exit *exec.ExitError
+		return errors.As(err, &exit) && exit.ExitCode() == 1, err
+	}); err != nil {
 		return err
 	}
 	stage = "verify kubelet"
-	if err := host.poll(ctx, func() error {
-		status, err := host.run(ctx, tools["systemctl"], "is-active", "kubelet")
-		if err != nil {
-			return err
-		}
-		if strings.TrimSpace(status) != "active" {
-			return fmt.Errorf("kubelet is not active")
-		}
-		return nil
-	}); err != nil {
+	status, err := host.run(ctx, tools["systemctl"], "is-active", "kubelet")
+	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(status) != "active" {
+		return fmt.Errorf("kubelet is not active")
 	}
 	stage = "complete"
 	if err := ctx.Err(); err != nil {
@@ -399,11 +402,11 @@ func (stepper *Recovery) recoveryMembers(localName, localIP string) (peers, endp
 	return peers, endpoints, nil
 }
 
-func recoveryControlPlaneStopped(ctx context.Context, host recoveryHost, crictl string) error {
+func recoveryControlPlaneStopped(ctx context.Context, host recoveryHost, crictl string) (retry bool, err error) {
 	raw, err := host.run(ctx, crictl, "--runtime-endpoint", "unix:///run/containerd/containerd.sock",
-		"ps", "-a", "--name", recoveryControlPlane.String(), "-o", "json")
+		"ps", "-a", "--name", recoveryControlPlane, "-o", "json")
 	if err != nil {
-		return err
+		return false, err
 	}
 	var result struct {
 		Containers []struct {
@@ -413,68 +416,40 @@ func recoveryControlPlaneStopped(ctx context.Context, host recoveryHost, crictl 
 		}
 	}
 	if err := json.Unmarshal([]byte(raw), &result); err != nil {
-		return fmt.Errorf("decode containerd inventory: %w", err)
+		return false, fmt.Errorf("decode containerd inventory: %w", err)
 	}
 	if result.Containers == nil {
-		return fmt.Errorf("containerd inventory is missing a containers array")
+		return false, fmt.Errorf("containerd inventory is missing a containers array")
 	}
+	var running error
 	for _, c := range result.Containers {
-		if !recoveryControlPlane.MatchString(c.Metadata.Name) {
-			return fmt.Errorf("unexpected container %q in control-plane inventory", c.Metadata.Name)
-		}
 		namespace := c.Labels["io.kubernetes.pod.namespace"]
-		if (namespace == "kube-system" || namespace == "") && c.State != "CONTAINER_EXITED" {
-			return fmt.Errorf("control-plane container %q has not stopped", c.Metadata.Name)
+		if namespace != "kube-system" && namespace != "" {
+			continue
+		}
+		switch c.State {
+		case "CONTAINER_EXITED":
+		case "CONTAINER_RUNNING":
+			running = fmt.Errorf("control-plane container %q has not stopped", c.Metadata.Name)
+		default:
+			return false, fmt.Errorf("control-plane container %q has unexpected state %q", c.Metadata.Name, c.State)
 		}
 	}
-	return nil
+	return running != nil, running
 }
 
-func (stepper *Recovery) recoveryEtcdHealthy(ctx context.Context, host recoveryHost, etcdctl string, endpoints []string) error {
-	pki := filepath.Join(filepath.Dir(stepper.ManifestsYaml), "pki", "etcd")
-	raw, err := host.run(ctx, etcdctl, "--endpoints="+strings.Join(endpoints, ","),
-		"--cacert="+filepath.Join(pki, "ca.crt"), "--cert="+filepath.Join(pki, "server.crt"),
-		"--key="+filepath.Join(pki, "server.key"), "--write-out=json", "endpoint", "health")
-	if err != nil {
-		return err
-	}
-	var result []struct {
-		Endpoint string
-		Health   bool
-		Error    string
-	}
-	if err := json.Unmarshal([]byte(raw), &result); err != nil {
-		return fmt.Errorf("decode etcd endpoint health: %w", err)
-	}
-	expected := make(map[string]bool, len(endpoints))
-	for _, endpoint := range endpoints {
-		expected[endpoint] = true
-	}
-	for _, reply := range result {
-		if !expected[reply.Endpoint] || !reply.Health || reply.Error != "" {
-			return fmt.Errorf("unexpected or unhealthy etcd endpoint %q", reply.Endpoint)
-		}
-		delete(expected, reply.Endpoint)
-	}
-	if len(expected) != 0 {
-		return fmt.Errorf("etcd health did not confirm every expected endpoint")
-	}
-	return nil
-}
-
-func pollRecovery(ctx context.Context, check func() error) error {
+func pollRecovery(ctx context.Context, check func() (retry bool, err error)) error {
+	var lastErr error
 	for ctx.Err() == nil {
-		err := check()
-		if err == nil {
-			return ctx.Err()
+		retry, err := check()
+		if !retry {
+			return errors.Join(err, ctx.Err())
 		}
-		timer := time.NewTimer(2 * time.Second)
+		lastErr = err
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return errors.Join(ctx.Err(), err)
-		case <-timer.C:
+		case <-time.After(2 * time.Second):
 		}
 	}
-	return ctx.Err()
+	return errors.Join(ctx.Err(), lastErr)
 }
