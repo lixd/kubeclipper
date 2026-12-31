@@ -593,21 +593,6 @@ func (stepper *ControlPlane) Install(ctx context.Context, opts component.Options
 		return nil, err
 	}
 
-	// before run 'kubeadm init', clean the processes 'kube-controller, kube-apiserver, kube-proxy, kube-scheduler, containerd-shim, etcd'
-	pids, err := getProcessID(ctx, opts.DryRun)
-	if err != nil {
-		logger.Error("get process id error", zap.Error(err))
-		return nil, err
-	}
-
-	if len(pids) > 0 {
-		err = killProcess(ctx, opts.DryRun, pids)
-		if err != nil {
-			logger.Error("kill process error", zap.Error(err))
-			return nil, err
-		}
-	}
-
 	ec, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "kubeadm", "init", "--config", "/tmp/.k8s/kubeadm.yaml", "--upload-certs")
 	if err != nil {
 		logger.Error("run kubeadm init error", zap.Error(err))
@@ -666,68 +651,6 @@ func (stepper *ControlPlane) externalCa(directory string, dryRun bool) error {
 	return nil
 }
 
-func getProcessID(ctx context.Context, dryRun bool) ([]string, error) {
-	var (
-		err error
-		ec  *cmdutil.ExecCmd
-	)
-	pids := make([]string, 0)
-	processes := []string{"kube-proxy", "kube-apiserver", "kube-controller", "kube-scheduler", "containerd-shim", "etcd"}
-
-	for _, process := range processes {
-		command := "ps -ef | grep " + process + " | grep -v grep | awk '{print $2}'"
-		if strings.Contains(process, "etcd") {
-			command = "ps -ef | grep -E \"[[:space:]]" + process +
-				"([[:space:]]|$)\" | grep -v grep | grep -v \"/usr\" | awk '{print $2}'"
-		}
-		ec, err = cmdutil.RunCmdWithContext(ctx, dryRun, "/bin/bash", "-c", command)
-		if err != nil {
-			logger.Error("run ps -ef error", zap.Error(err))
-			return pids, err
-		}
-		if ec.StdOut() != "" {
-			p := strings.Split(ec.StdOut(), "\n")
-			for i, v := range p {
-				if v == "" {
-					p = append(p[:i], p[i+1:]...)
-				}
-			}
-			pids = append(pids, p...)
-		}
-	}
-
-	return deduplicateProcessIDs(pids), nil
-}
-
-func deduplicateProcessIDs(pids []string) []string {
-	result := make([]string, 0, len(pids))
-	seen := make(map[string]struct{}, len(pids))
-	for _, pid := range pids {
-		if _, ok := seen[pid]; ok {
-			continue
-		}
-		seen[pid] = struct{}{}
-		result = append(result, pid)
-	}
-	return result
-}
-
-func killProcess(ctx context.Context, dryRun bool, pids []string) error {
-	for _, pid := range deduplicateProcessIDs(pids) {
-		ec, err := cmdutil.RunCmdWithContext(ctx, dryRun, "kill", "-9", pid)
-		if err != nil {
-			// A process can exit between ps and kill. That is already the
-			// desired state for cleanup, so do not fail the whole operation.
-			if ec != nil && strings.Contains(ec.StdErr(), "No such process") {
-				continue
-			}
-			logger.Error("kill the process error", zap.Error(err))
-			return err
-		}
-	}
-	return nil
-}
-
 func (stepper *ControlPlane) Uninstall(ctx context.Context, opts component.Options) ([]byte, error) {
 	// just need deal with dynamic pv
 	// 1.delete all pod
@@ -762,20 +685,6 @@ func (stepper *ControlPlane) Uninstall(ctx context.Context, opts component.Optio
 	_ = stepper.deletePVC(ctx, opts, namespaces...)
 	_ = stepper.waitPVReclaim(ctx, opts)
 
-	// clean the processes 'kube-controller, kube-apiserver, kube-proxy, kube-scheduler, containerd-shim, etcd'
-	pids, err := getProcessID(ctx, opts.DryRun)
-	if err != nil {
-		logger.Error("get process id error", zap.Error(err))
-		return nil, err
-	}
-
-	if len(pids) > 0 {
-		err = killProcess(ctx, opts.DryRun, pids)
-		if err != nil {
-			logger.Error("kill process error", zap.Error(err))
-			return nil, err
-		}
-	}
 	return nil, nil
 }
 
