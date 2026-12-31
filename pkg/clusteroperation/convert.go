@@ -28,7 +28,6 @@ import (
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/common"
 	corev1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 	"github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1/k8s"
-	"github.com/kubeclipper/kubeclipper/pkg/utils/strutil"
 )
 
 // PatchConvertNodes flips existing cluster nodes between the master and worker
@@ -230,16 +229,14 @@ func (p *PatchConvertNodes) makePromoteOperation(ctx context.Context, extra comp
 }
 
 // makeDemoteOperation removes the control-plane role from a master and rejoins
-// the node as a worker. kubeadm has no demotion, so the node is reset and
-// rejoined: drain → etcd member remove → kubeadm reset → data dirs → join.
+// the node as a worker. Drain and remove its etcd membership before the
+// join step resets the node and joins it as a worker.
 func (p *PatchConvertNodes) makeDemoteOperation(ctx context.Context, extra component.ExtraMetadata, cluster *corev1.Cluster, op *corev1.Operation) (*corev1.Operation, error) {
 	stepNodes, err := p.targetStepNodes(extra)
 	if err != nil {
 		return nil, err
 	}
 
-	// teardown phase, mirrors the master branch of GenNode.MakeUninstallSteps
-	// minus package/CNI/extension cleanup which the rejoin re-provisions
 	avaMasters, err := extra.Masters.AvailableKubeMasters()
 	if err != nil {
 		return nil, err
@@ -261,17 +258,6 @@ func (p *PatchConvertNodes) makeDemoteOperation(ctx context.Context, extra compo
 	}
 	op.Steps = append(op.Steps, steps...)
 
-	steps, err = k8s.KubeadmReset(stepNodes)
-	if err != nil {
-		return nil, err
-	}
-	op.Steps = append(op.Steps, steps...)
-	op.Steps = append(op.Steps,
-		k8s.DoCommandRemoveStep("removeEtcdDataDir", stepNodes, strutil.StringDefaultIfEmpty(k8s.EtcdDefaultDataDir, cluster.Etcd.DataDir)),
-		k8s.DoCommandRemoveStep("removeKubeletDataDir", stepNodes, k8s.KubeletDefaultDataDir),
-		k8s.DoCommandRemoveStep("removeDockershimDataDir", stepNodes, k8s.DockershimDefaultDataDir),
-	)
-	// rejoin phase as a worker: env setup, image loads, kubeadm join --token
 	gen := k8s.GenNode{}
 	if err = gen.InitStepper(&extra, cluster, common.NodeRoleWorker.String()).MakeInstallSteps(&extra, stepNodes, common.NodeRoleWorker.String()); err != nil {
 		return nil, err

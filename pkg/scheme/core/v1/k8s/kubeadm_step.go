@@ -314,7 +314,7 @@ func (runnable *Runnable) makeUninstallSteps(metadata *component.ExtraMetadata) 
 	uninstallSteps = append(uninstallSteps, steps...)
 
 	// Let kubeadm remove its state, including temporary upgrade backups.
-	uninstallSteps = append(uninstallSteps, kubeadmResetStep(nodes, "-f --cleanup-tmp-dir", false))
+	uninstallSteps = append(uninstallSteps, kubeadmResetStep(nodes))
 
 	// NOTE: clean container must after kubeadm reset,see #122450
 	container := Container{}
@@ -538,7 +538,6 @@ func (stepper *ControlPlane) InitStepper(c *v1.Cluster) *ControlPlane {
 		strutil.StringDefaultIfEmpty("cluster.local", c.Networking.DNSDomain)
 
 	stepper.APIServerDomainName = apiServerDomain
-	stepper.EtcdDataPath = c.Etcd.DataDir
 	stepper.ContainerRuntime = c.ContainerRuntime.Type
 	stepper.ExternalCaCert = c.ExternalCaCert
 	stepper.ExternalCaKey = c.ExternalCaKey
@@ -615,7 +614,6 @@ func (stepper *ClusterNode) InitStepper(c *v1.Cluster, metadata *component.Extra
 	if len(metadata.Masters) == 1 || imported {
 		stepper.directMasterID = firstMaster.ID
 	}
-	stepper.EtcdDataPath = c.Etcd.DataDir
 
 	return stepper
 }
@@ -1079,16 +1077,12 @@ func PatchTaintAndLabelStep(kubelet v1.Kubelet, master, workers v1.WorkerNodeLis
 	return nil, nil
 }
 
-func KubeadmReset(nodes []v1.StepNode) ([]v1.Step, error) {
-	return []v1.Step{kubeadmResetStep(nodes, "-f", true)}, nil
-}
-
-func kubeadmResetStep(nodes []v1.StepNode, flags string, errIgnore bool) v1.Step {
+func kubeadmResetStep(nodes []v1.StepNode) v1.Step {
 	return v1.Step{
 		ID:         strutil.GetUUID(),
 		Name:       "kubeadmReset",
 		Timeout:    metav1.Duration{Duration: 3 * 60 * time.Second},
-		ErrIgnore:  errIgnore,
+		ErrIgnore:  false,
 		RetryTimes: 1,
 		Nodes:      nodes,
 		Action:     v1.ActionUninstall,
@@ -1096,7 +1090,7 @@ func kubeadmResetStep(nodes []v1.StepNode, flags string, errIgnore bool) v1.Step
 			{
 				Type: v1.CommandShell,
 				ShellCommand: []string{bashCommand, shellCommandFlag,
-					"if command -v kubeadm >/dev/null 2>&1; then kubeadm reset " + flags + "; fi"},
+					"if command -v kubeadm >/dev/null 2>&1; then " + kubeadmResetCommand + "; fi"},
 			},
 		},
 	}

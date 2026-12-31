@@ -164,14 +164,11 @@ func TestAddedNodesReadyStepTargetsOnlyRequestedNodes(t *testing.T) {
 }
 
 func TestKubeadmResetIsSafeWhenKubeadmIsAbsent(t *testing.T) {
-	steps, err := KubeadmReset([]v1.StepNode{{ID: "node-1"}})
-	if err != nil {
-		t.Fatal(err)
+	step := kubeadmResetStep([]v1.StepNode{{ID: "node-1"}})
+	if len(step.Commands) != 1 {
+		t.Fatalf("unexpected reset plan: %#v", step)
 	}
-	if len(steps) != 1 || len(steps[0].Commands) != 1 {
-		t.Fatalf("unexpected reset plan: %#v", steps)
-	}
-	command := steps[0].Commands[0]
+	command := step.Commands[0]
 	if command.Type != v1.CommandShell || len(command.ShellCommand) != 3 {
 		t.Fatalf("unexpected reset command: %#v", command)
 	}
@@ -379,7 +376,6 @@ func TestClusterNode_renderIPVSCarePod(t *testing.T) {
 		ImageRegistry       string
 		APIServerDomainName string
 		JoinMasterIP        string
-		EtcdDataPath        string
 	}
 	tests := []struct {
 		name    string
@@ -398,7 +394,6 @@ func TestClusterNode_renderIPVSCarePod(t *testing.T) {
 				ImageRegistry:       "127.0.0.1:5000",
 				APIServerDomainName: "domain",
 				JoinMasterIP:        "10.0.0.1",
-				EtcdDataPath:        "/var/etcd/lib",
 			},
 		},
 	}
@@ -411,7 +406,6 @@ func TestClusterNode_renderIPVSCarePod(t *testing.T) {
 				ImageRegistry:       tt.fields.ImageRegistry,
 				APIServerDomainName: tt.fields.APIServerDomainName,
 				JoinMasterIP:        tt.fields.JoinMasterIP,
-				EtcdDataPath:        tt.fields.EtcdDataPath,
 			}
 			w := &bytes.Buffer{}
 			err := stepper.renderIPVSCarePod(w)

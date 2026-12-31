@@ -156,11 +156,71 @@ func TestClusterDeletionResetPreservesNativeFailure(t *testing.T) {
 	require.ErrorAs(t, err, &exit)
 	assert.Equal(t, 42, exit.ExitCode())
 	assert.Equal(t, "reset -f --cleanup-tmp-dir\n", string(output))
+}
 
-	shared, err := KubeadmReset([]v1.StepNode{{ID: "leaving"}})
+func TestNodeInstallResetRunsOncePerAttempt(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "arguments")
+	t.Setenv("PATH", dir)
+	t.Setenv("RESET_TEST_LOG", log)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bash"), []byte("#!/bin/sh\nexec /bin/bash \"$@\"\n"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "kubeadm"), []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$RESET_TEST_LOG"
+exit "$RESET_TEST_CODE"
+`), 0700))
+
+	t.Setenv("RESET_TEST_CODE", "42")
+	require.NoError(t, resetKubeadm(t.Context(), true))
+	_, err := os.Lstat(log)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	err = resetKubeadm(t.Context(), false)
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	require.Equal(t, 42, exit.ExitCode())
+	calls, err := os.ReadFile(log)
 	require.NoError(t, err)
-	require.Len(t, shared, 1)
-	assert.True(t, shared[0].ErrIgnore)
-	assert.Equal(t, int32(1), shared[0].RetryTimes)
-	assert.Equal(t, []string{"bash", "-c", "if command -v kubeadm >/dev/null 2>&1; then kubeadm reset -f; fi"}, shared[0].Commands[0].ShellCommand)
+	const want = "reset -f --cleanup-tmp-dir\n"
+	require.Equal(t, want, string(calls))
+
+	t.Setenv("RESET_TEST_CODE", "0")
+	require.NoError(t, resetKubeadm(t.Context(), false))
+	calls, err = os.ReadFile(log)
+	require.NoError(t, err)
+	require.Equal(t, want+want, string(calls))
+}
+
+func TestNodeInstallResetIsOwnedByInitAndJoin(t *testing.T) {
+	cluster, metadata := installMetadataFixture()
+	metadata.OnlyInstallKubernetesComp = true
+	steps, err := installMetadataPlan(t, cluster, metadata)
+	require.NoError(t, err)
+	var started bool
+	var roles []string
+	for _, step := range steps {
+		require.NotEqual(t, "kubeadmReset", step.Name)
+		switch step.Name {
+		case "initControlPlane":
+			require.False(t, started)
+			require.Len(t, step.Nodes, 1)
+			require.Equal(t, "kc-b", step.Nodes[0].ID)
+			started = true
+		case "joinNode":
+			require.True(t, started)
+			require.Len(t, step.Commands, 1)
+			var join ClusterNode
+			require.NoError(t, json.Unmarshal(step.Commands[0].CustomCommand, &join))
+			roles = append(roles, join.NodeRole)
+			if join.NodeRole == NodeRoleMaster {
+				require.Len(t, step.Nodes, 1)
+				require.Equal(t, "kc-a", step.Nodes[0].ID)
+			} else {
+				require.Len(t, step.Nodes, 2)
+				require.Equal(t, "kc-d", step.Nodes[0].ID)
+				require.Equal(t, "kc-c", step.Nodes[1].ID)
+			}
+		}
+	}
+	require.True(t, started)
+	require.Equal(t, []string{NodeRoleMaster, NodeRoleWorker}, roles)
 }

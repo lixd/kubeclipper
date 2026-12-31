@@ -21,7 +21,6 @@ package k8s
 import (
 	"encoding/json"
 	"net"
-	"strings"
 	"testing"
 
 	"github.com/kubeclipper/kubeclipper/pkg/component"
@@ -226,7 +225,6 @@ func TestGenNodeMasterUninstallSteps(t *testing.T) {
 	assertContainsStep(t, steps, "removeEtcdMember")
 	assertContainsStep(t, steps, "drainNode")
 	assertContainsStep(t, steps, "kubeadmReset")
-	assertContainsStep(t, steps, "removeEtcdDataDir")
 	assertContainsStep(t, steps, "clearVIPDomain")
 	assertContainsStep(t, steps, "refreshLvsCare")
 
@@ -247,17 +245,15 @@ func TestGenNodeMasterUninstallSteps(t *testing.T) {
 		t.Fatalf("removeEtcdMember member IPs = %v, want the leaving node address", etcdPayload.MemberIPs)
 	}
 
-	reset := findStep(t, steps, "removeEtcdDataDir")
+	reset := findStep(t, steps, "kubeadmReset")
 	if len(reset.Nodes) != 1 || reset.Nodes[0].ID != "joining" {
-		t.Fatalf("removeEtcdDataDir must run on the leaving node, got %v", reset.Nodes)
+		t.Fatalf("kubeadmReset must run on the leaving node, got %v", reset.Nodes)
 	}
-	var shell v1.Command
-	if reset.Commands[0].Type != v1.CommandShell {
-		t.Fatalf("removeEtcdDataDir command type = %q, want shell", reset.Commands[0].Type)
+	if reset.ErrIgnore || len(reset.Commands) != 1 || reset.Commands[0].Type != v1.CommandShell {
+		t.Fatalf("reset must report native failures: %+v", reset)
 	}
-	shell = reset.Commands[0]
-	if !strings.Contains(shell.ShellCommand[2], "/var/lib/etcd") {
-		t.Fatalf("removeEtcdDataDir must clean the etcd data dir: %q", shell.ShellCommand[2])
+	if got := reset.Commands[0].ShellCommand[2]; got != "if command -v kubeadm >/dev/null 2>&1; then kubeadm reset -f --cleanup-tmp-dir; fi" {
+		t.Fatalf("unexpected kubeadmReset command: %q", got)
 	}
 
 	lvs := findStep(t, steps, "refreshLvsCare")

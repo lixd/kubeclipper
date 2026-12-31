@@ -72,8 +72,15 @@ func TestTopologyDrainUsesRegisteredName(t *testing.T) {
 				require.Equal(t, []string{"--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=5m"}, payload.ExtraArgs)
 
 				indices := map[string]int{}
+				var resets []int
 				for i, step := range plan.Steps {
 					indices[step.Name] = i
+					if step.Name == "kubeadmReset" {
+						resets = append(resets, i)
+					}
+				}
+				for _, name := range []string{"removeEtcdDataDir", "removeKubeletDataDir", "removeDockershimDataDir", "removeKubernetesConfig"} {
+					require.NotContains(t, indices, name)
 				}
 				if tc.etcd {
 					remove := plan.Steps[1]
@@ -83,20 +90,40 @@ func TestTopologyDrainUsesRegisteredName(t *testing.T) {
 					require.NoError(t, json.Unmarshal(remove.Commands[0].CustomCommand, &member))
 					require.Equal(t, []string{"127.0.0.2", "192.0.2.20"}, member.MemberIPs)
 					require.Equal(t, []string{"127.0.0.1", "192.0.2.10"}, member.LocalIPs)
-					require.Equal(t, "kubeadmReset", plan.Steps[2].Name)
 				} else {
 					require.NotContains(t, indices, "removeEtcdMember")
 				}
 				if tc.remove {
-					require.Greater(t, indices["kubeadmReset"], 0)
+					resetIndex := 1
+					if tc.etcd {
+						resetIndex = 2
+					}
+					require.Equal(t, []int{resetIndex}, resets)
+					reset := plan.Steps[resetIndex]
+					require.False(t, reset.ErrIgnore)
+					require.EqualValues(t, 1, reset.RetryTimes)
+					require.Equal(t, []v1.StepNode{{ID: target.ID, IPv4: target.IPv4, NodeIPv4: target.NodeIPv4, Hostname: target.Hostname}}, reset.Nodes)
+					require.Len(t, reset.Commands, 1)
+					require.Equal(t, []string{"bash", "-c", "if command -v kubeadm >/dev/null 2>&1; then kubeadm reset -f --cleanup-tmp-dir; fi"}, reset.Commands[0].ShellCommand)
+					for _, name := range []string{"cleanCNIConfig", "removeCNIData", "unInstallPackages"} {
+						require.Greater(t, indices[name], resetIndex, name)
+					}
 					require.NotContains(t, indices, "joinNode")
 				} else {
+					require.Empty(t, resets, "the join step owns the reset")
 					join, ready := indices["joinNode"], indices["waitForAddedNodesReady"]
 					require.Greater(t, join, 0)
 					require.Greater(t, ready, join)
 					if tc.etcd {
-						require.Greater(t, join, indices["kubeadmReset"])
+						require.Greater(t, join, indices["removeEtcdMember"])
 					}
+					joining := plan.Steps[join]
+					require.Len(t, joining.Nodes, 1)
+					require.Equal(t, target.ID, joining.Nodes[0].ID)
+					require.Len(t, joining.Commands, 1)
+					var joinPayload k8s.ClusterNode
+					require.NoError(t, json.Unmarshal(joining.Commands[0].CustomCommand, &joinPayload))
+					require.Equal(t, tc.role.String(), joinPayload.NodeRole)
 					step := plan.Steps[ready]
 					require.Equal(t, drain.Nodes, step.Nodes)
 					var check k8s.AddedNodesReady

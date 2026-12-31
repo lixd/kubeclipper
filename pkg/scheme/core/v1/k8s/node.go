@@ -233,21 +233,7 @@ func (stepper *GenNode) MakeUninstallSteps(metadata *component.ExtraMetadata, pa
 			}
 			stepper.uninstallSteps = append(stepper.uninstallSteps, steps...)
 		}
-		steps, err = KubeadmReset(patchNodes)
-		if err != nil {
-			return err
-		}
-		stepper.uninstallSteps = append(stepper.uninstallSteps, steps...)
-		// worker nodes don't need to remove etcd data dir
-		if stepper.role == NodeRoleMaster {
-			stepper.uninstallSteps = append(stepper.uninstallSteps,
-				doCommandRemoveStep("removeEtcdDataDir", patchNodes,
-					strutil.StringDefaultIfEmpty(EtcdDefaultDataDir, stepper.Cluster.Etcd.DataDir)))
-		}
-		stepper.uninstallSteps = append(stepper.uninstallSteps,
-			doCommandRemoveStep("removeKubeletDataDir", patchNodes, KubeletDefaultDataDir),
-			doCommandRemoveStep("removeDockershimDataDir", patchNodes, DockershimDefaultDataDir),
-		)
+		stepper.uninstallSteps = append(stepper.uninstallSteps, kubeadmResetStep(patchNodes))
 
 		heal := &Health{}
 		if err := heal.InitStepper(metadata.KubeVersion, DefaultKubeConfigPath); err != nil {
@@ -275,9 +261,6 @@ func (stepper *GenNode) MakeUninstallSteps(metadata *component.ExtraMetadata, pa
 		}
 
 		stepper.uninstallSteps = append(stepper.uninstallSteps, steps...)
-		// clean Kubernetes config
-		stepper.uninstallSteps = append(stepper.uninstallSteps,
-			doCommandRemoveStep("removeKubernetesConfig", patchNodes, K8SDefaultConfigDir))
 		// clear worker /etc/hosts vip domain
 		stepper.uninstallSteps = append(stepper.uninstallSteps, ClearVIPDomainSteps(*stepper.Cluster, patchNodes)...)
 

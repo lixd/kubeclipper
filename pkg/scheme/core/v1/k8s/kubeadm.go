@@ -164,7 +164,6 @@ type KubeadmConfig struct {
 type ControlPlane struct {
 	// KubeConfig file
 	APIServerDomainName   string
-	EtcdDataPath          string
 	ContainerRuntime      string
 	ExternalCaCert        string
 	ExternalCaKey         string
@@ -180,7 +179,6 @@ type ClusterNode struct {
 	ImageRegistry       string
 	APIServerDomainName string
 	JoinMasterIP        string
-	EtcdDataPath        string
 	directMasterID      string
 }
 
@@ -555,6 +553,13 @@ func (stepper *ControlPlane) NewInstance() component.ObjectMeta {
 	return &ControlPlane{}
 }
 
+const kubeadmResetCommand = "kubeadm reset -f --cleanup-tmp-dir"
+
+func resetKubeadm(ctx context.Context, dryRun bool) error {
+	_, err := cmdutil.RunCmdWithContext(ctx, dryRun, bashCommand, shellCommandFlag, kubeadmResetCommand)
+	return err
+}
+
 func (stepper *ControlPlane) Install(ctx context.Context, opts component.Options) ([]byte, error) {
 	// 1. add kubeadm config render
 	// 2. systemctl enable kubelet --now
@@ -562,14 +567,11 @@ func (stepper *ControlPlane) Install(ctx context.Context, opts component.Options
 	// 4. remove kubeconfig to $HOME/.kube
 	// 5. return kubeadm join command
 
-	clearCmd := fmt.Sprintf("kubeadm reset -f && rm -rf %s", strutil.StringDefaultIfEmpty(EtcdDefaultDataDir, stepper.EtcdDataPath))
-	_, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", clearCmd)
-	if err != nil {
-		logger.Warnf("clean init node env error: %s", err.Error())
+	if err := resetKubeadm(ctx, opts.DryRun); err != nil {
+		return nil, err
 	}
 
-	err = stepper.externalCa(filepath.Join(K8SDefaultConfigDir, "pki"), opts.DryRun)
-	if err != nil {
+	if err := stepper.externalCa(filepath.Join(K8SDefaultConfigDir, "pki"), opts.DryRun); err != nil {
 		return nil, err
 	}
 
@@ -848,23 +850,12 @@ func (stepper *ClusterNode) setRole(role string) {
 }
 
 func (stepper *ClusterNode) Install(ctx context.Context, opts component.Options) ([]byte, error) {
-	// before join node, clean the processes 'kube-controller, kube-apiserver, kube-proxy, kube-scheduler, containerd-shim, etcd'
-	pids, err := getProcessID(ctx, opts.DryRun)
-	if err != nil {
-		logger.Error("get process id error", zap.Error(err))
+	if err := resetKubeadm(ctx, opts.DryRun); err != nil {
 		return nil, err
 	}
 
-	if len(pids) > 0 {
-		err = killProcess(ctx, opts.DryRun, pids)
-		if err != nil {
-			logger.Error("kill process error", zap.Error(err))
-			return nil, err
-		}
-	}
 	joincmd := []string{"kubeadm", "join", "--config", filepath.Join(ManifestDir, "kubeadm-join.yaml")}
-	_, err = cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", "modprobe br_netfilter && modprobe nf_conntrack")
-	if err != nil {
+	if _, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", "modprobe br_netfilter && modprobe nf_conntrack"); err != nil {
 		logger.Warnf("modprobe command error: %s", err.Error())
 	}
 
@@ -873,12 +864,6 @@ func (stepper *ClusterNode) Install(ctx context.Context, opts component.Options)
 		return nil, err
 	}
 	if stepper.NodeRole == NodeRoleMaster {
-		clearCmd := fmt.Sprintf("kubeadm reset -f && rm -rf %s && rm -rf %s",
-			strutil.StringDefaultIfEmpty(EtcdDefaultDataDir, stepper.EtcdDataPath), K8SDefaultConfigDir)
-		_, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", clearCmd)
-		if err != nil {
-			logger.Warnf("clean init node env error: %s", err.Error())
-		}
 		// add apiserver domain name to /etc/hosts
 		hosts.AddHost(stepper.JoinMasterIP, stepper.APIServerDomainName)
 		if err := hosts.Save(); err != nil {
@@ -908,11 +893,6 @@ func (stepper *ClusterNode) Install(ctx context.Context, opts component.Options)
 		}
 	}
 	if stepper.NodeRole == NodeRoleWorker {
-		clearCmd := fmt.Sprintf("kubeadm reset -f && rm -rf %s", K8SDefaultConfigDir)
-		_, err := cmdutil.RunCmdWithContext(ctx, opts.DryRun, "bash", "-c", clearCmd)
-		if err != nil {
-			logger.Warnf("clean init node env error: %s", err.Error())
-		}
 		hosts.AddHost(stepper.WorkerNodeVIP, stepper.APIServerDomainName)
 		if len(stepper.Masters) == 1 {
 			hosts.AddHost(stepper.JoinMasterIP, stepper.APIServerDomainName)
