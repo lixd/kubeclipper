@@ -513,7 +513,7 @@ func describeOCILifecycle(label, description, calicoMode string, scenario ociSce
 		Expect(cluster.WaitForClusterNotFound(f.Client, name, timeout.ClusterDelete)).To(Succeed())
 		if preflightHost != "" && !runtimeReadiness {
 			Expect(target.Etcd.DataDir).To(Equal("/var/tmp/" + name + "-etcd"))
-			runOCIHostCommand(ctx, preflightHost, "test ! -e "+target.Etcd.DataDir)
+			runOCIHostCommand(ctx, preflightHost, ociEtcdDirAbsentOrEmpty(target.Etcd.DataDir))
 		}
 		releaseIDs := ids
 		if label == "[OCI-MasterScale]" {

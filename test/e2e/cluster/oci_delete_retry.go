@@ -99,7 +99,7 @@ func retryOCIDeletion(ctx context.Context, client *kc.Client, target *corev1.Clu
 		"! systemctl is-active --quiet containerd",
 		"sudo -n test ! -f /etc/kubernetes/manifests/kube-apiserver.yaml",
 		"sudo -n test ! -e " + paths[0],
-		"sudo -n test ! -e " + paths[1],
+		ociEtcdDirAbsentOrEmpty(paths[1]),
 		"sudo -n test ! -e " + paths[2],
 		"sudo -n test ! -e " + paths[3],
 		"sudo -n test ! -e " + paths[4],
@@ -109,4 +109,12 @@ func retryOCIDeletion(ctx context.Context, client *kc.Client, target *corev1.Clu
 	runOCIHostCommand(ctx, host, strings.Join(checks, " && "))
 	fmt.Fprintf(ginkgo.GinkgoWriter, "verified retryOperationUID=%s generation=%d\n", completed.UID, nextGeneration)
 	return completed
+}
+
+func ociEtcdDirAbsentOrEmpty(path string) string {
+	return `sudo -n sh -c '
+if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
+[ -d "$1" ] && [ ! -L "$1" ] &&
+	entry=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$entry" ]
+' sh '` + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }

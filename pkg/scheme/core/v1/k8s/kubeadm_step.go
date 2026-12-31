@@ -313,12 +313,8 @@ func (runnable *Runnable) makeUninstallSteps(metadata *component.ExtraMetadata) 
 	}
 	uninstallSteps = append(uninstallSteps, steps...)
 
-	// exec kubeadm reset
-	steps, err = KubeadmReset(nodes)
-	if err != nil {
-		return nil, err
-	}
-	uninstallSteps = append(uninstallSteps, steps...)
+	// Let kubeadm remove its state, including temporary upgrade backups.
+	uninstallSteps = append(uninstallSteps, kubeadmResetStep(nodes, "-f --cleanup-tmp-dir", false))
 
 	// NOTE: clean container must after kubeadm reset,see #122450
 	container := Container{}
@@ -328,12 +324,10 @@ func (runnable *Runnable) makeUninstallSteps(metadata *component.ExtraMetadata) 
 	}
 	uninstallSteps = append(uninstallSteps, steps...)
 
-	// remove Kubernetes all
-	steps, err = Clear(&c, metadata)
-	if err != nil {
-		return nil, err
-	}
-	uninstallSteps = append(uninstallSteps, steps...)
+	uninstallSteps = append(uninstallSteps,
+		doCommandRemoveStep("cleanCNIConfig", nodes, CniDefaultConfigDir),
+		doCommandRemoveStep("removeCNIData", nodes, "/var/lib/cni", "/var/lib/calico"),
+	)
 
 	// remove configuration files and rpm packages already installed
 	pack := Package{}
@@ -1086,76 +1080,26 @@ func PatchTaintAndLabelStep(kubelet v1.Kubelet, master, workers v1.WorkerNodeLis
 }
 
 func KubeadmReset(nodes []v1.StepNode) ([]v1.Step, error) {
-	return []v1.Step{
-		{
-			ID:         strutil.GetUUID(),
-			Name:       "kubeadmReset",
-			Timeout:    metav1.Duration{Duration: 3 * 60 * time.Second},
-			ErrIgnore:  true,
-			RetryTimes: 1,
-			Nodes:      nodes,
-			Action:     v1.ActionUninstall,
-			Commands: []v1.Command{
-				{
-					Type:         v1.CommandShell,
-					ShellCommand: []string{bashCommand, shellCommandFlag, "if command -v kubeadm >/dev/null 2>&1; then kubeadm reset -f; fi"},
-				},
-			},
-		},
-	}, nil
+	return []v1.Step{kubeadmResetStep(nodes, "-f", true)}, nil
 }
 
-func Clear(c *v1.Cluster, metadata *component.ExtraMetadata) ([]v1.Step, error) {
-	var steps []v1.Step
-	nodes := utils.UnwrapNodeList(metadata.GetAllNodes())
-	masters := utils.UnwrapNodeList(metadata.Masters)
-	workers := utils.UnwrapNodeList(metadata.Workers)
-	// remove etcd data dir
-	steps = append(steps,
-		doCommandRemoveStep("clearDatabase", masters,
-			c.Etcd.DataDir))
-	kubeletDataDir := KubeletDefaultDataDir
-	if c.Kubelet.RootDir != "" {
-		kubeletDataDir = c.Kubelet.RootDir
-	}
-	steps = append(steps,
-		doCommandRemoveStep("removeKubeletDataDir", nodes, kubeletDataDir),
-		doCommandRemoveStep("removeDockershimDataDir", nodes, DockershimDefaultDataDir),
-	)
-
-	// clean CNI config
-	steps = append(steps,
-		doCommandRemoveStep("cleanCNIConfig", nodes, CniDefaultConfigDir),
-		doCommandRemoveStep("removeCNIData", nodes, "/var/lib/cni", "/var/lib/calico"),
-	)
-
-	// clean Kubernetes config
-	steps = append(steps,
-		doCommandRemoveStep("removeKubernetesConfig", masters, K8SDefaultConfigDir))
-
-	// clear worker /etc/hosts vip domain
-	// sed -i '/apiserver.cluster.local/d' /etc/hosts
-	if len(c.Workers) > 0 {
-		apiServerDomain := APIServerDomainPrefix + strutil.StringDefaultIfEmpty("cluster.local",
-			c.Networking.DNSDomain)
-		steps = append(steps, v1.Step{
-			ID:         strutil.GetUUID(),
-			Name:       "clearVIPDomain",
-			Timeout:    metav1.Duration{Duration: 5 * time.Second},
-			ErrIgnore:  true,
-			RetryTimes: 1,
-			Nodes:      workers,
-			Action:     v1.ActionUninstall,
-			Commands: []v1.Command{
-				{
-					Type:         v1.CommandShell,
-					ShellCommand: []string{bashCommand, shellCommandFlag, fmt.Sprintf("sed -i '/%s/d' /etc/hosts", apiServerDomain)},
-				},
+func kubeadmResetStep(nodes []v1.StepNode, flags string, errIgnore bool) v1.Step {
+	return v1.Step{
+		ID:         strutil.GetUUID(),
+		Name:       "kubeadmReset",
+		Timeout:    metav1.Duration{Duration: 3 * 60 * time.Second},
+		ErrIgnore:  errIgnore,
+		RetryTimes: 1,
+		Nodes:      nodes,
+		Action:     v1.ActionUninstall,
+		Commands: []v1.Command{
+			{
+				Type: v1.CommandShell,
+				ShellCommand: []string{bashCommand, shellCommandFlag,
+					"if command -v kubeadm >/dev/null 2>&1; then kubeadm reset " + flags + "; fi"},
 			},
-		})
+		},
 	}
-
-	return steps, nil
 }
 
 // CleanCNI clean cni image and cni network veth

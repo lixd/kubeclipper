@@ -1,9 +1,18 @@
 package k8s
 
 import (
-	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	v1 "github.com/kubeclipper/kubeclipper/pkg/scheme/core/v1"
 )
 
 func TestNodeRemovalCleansOnlyLeavingNodeCNIState(t *testing.T) {
@@ -48,7 +57,8 @@ func TestClusterAndNodeCleanupNeverRecursivelyRemoveMountedCalicoRuntime(t *test
 	if err := node.MakeUninstallSteps(metadata, []v1.StepNode{{ID: "worker-1", IPv4: "192.0.2.10", Hostname: "worker-1"}}); err != nil {
 		t.Fatal(err)
 	}
-	full, err := Clear(cluster, metadata)
+	runnable := Runnable(*cluster)
+	full, err := runnable.makeUninstallSteps(metadata)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,4 +71,96 @@ func TestClusterAndNodeCleanupNeverRecursivelyRemoveMountedCalicoRuntime(t *test
 			}
 		}
 	}
+}
+
+func TestClusterDeletionLeavesKubeletRootCleanupToPackage(t *testing.T) {
+	for _, topology := range []string{"single control plane", "control planes and worker"} {
+		for _, root := range []struct{ name, configured, want string }{
+			{name: "default root", want: KubeletDefaultDataDir},
+			{name: "custom root", configured: "/srv/kc/kubelet", want: "/srv/kc/kubelet"},
+		} {
+			t.Run(topology+"/"+root.name, func(t *testing.T) {
+				cluster := masterStepFixtureCluster()
+				metadata := masterStepFixtureMetadata()
+				worker := topology == "control planes and worker"
+				all := []string{"joining", "surviving", "worker-1"}
+				if worker {
+					cluster.Workers = v1.WorkerNodeList{{ID: "worker-1"}}
+				} else {
+					metadata.Masters = metadata.Masters[:1]
+					metadata.Workers = nil
+					all = all[:1]
+				}
+				cluster.Kubelet.RootDir = root.configured
+				cluster.Complete() // The delete handler completes defaults before planning.
+				runnable := Runnable(*cluster)
+				steps, err := runnable.makeUninstallSteps(metadata)
+				require.NoError(t, err)
+
+				assert.Equal(t, []string{"cleanStorage", "kubeadmReset", "cleanContainer", "cleanCNIConfig", "removeCNIData",
+					"unInstallPackages", "unInstallExtension", "cleanCalicoNetwork", "removeKubeConfig", "clearIPVS",
+					"removeDummyInterface", "removeHostname"}, stepNames(steps))
+
+				for _, name := range []string{"kubeadmReset", "cleanContainer", "cleanCNIConfig", "removeCNIData", "unInstallPackages", "removeHostname"} {
+					step := findStep(t, steps, name)
+					var ids []string
+					for _, node := range step.Nodes {
+						ids = append(ids, node.ID)
+					}
+					assert.Equal(t, all, ids, name)
+					assert.Equal(t, name != "kubeadmReset" && name != "unInstallPackages", step.ErrIgnore, name)
+				}
+				for name, paths := range map[string][]string{"cleanCNIConfig": {CniDefaultConfigDir}, "removeCNIData": {"/var/lib/cni", "/var/lib/calico"}} {
+					step := findStep(t, steps, name)
+					require.Len(t, step.Commands, 1)
+					assert.Equal(t, append([]string{"rm", "-rf"}, paths...), step.Commands[0].ShellCommand)
+				}
+
+				reset := findStep(t, steps, "kubeadmReset")
+				assert.Equal(t, 3*time.Minute, reset.Timeout.Duration)
+				assert.Equal(t, int32(1), reset.RetryTimes)
+				require.Len(t, reset.Commands, 1)
+				assert.Equal(t, []string{"bash", "-c", "if command -v kubeadm >/dev/null 2>&1; then kubeadm reset -f --cleanup-tmp-dir; fi"}, reset.Commands[0].ShellCommand)
+				pack := findStep(t, steps, "unInstallPackages")
+				assert.Equal(t, v1.ActionUninstall, pack.Action)
+				assert.Equal(t, 10*time.Minute, pack.Timeout.Duration)
+				assert.Equal(t, int32(1), pack.RetryTimes)
+				require.Len(t, pack.Commands, 1)
+				assert.Equal(t, v1.CommandCustom, pack.Commands[0].Type)
+				var payload Package
+				require.NoError(t, json.Unmarshal(pack.Commands[0].CustomCommand, &payload))
+				assert.Equal(t, root.want, payload.KubeletDir)
+				assert.Contains(t, NodeInstallDirectories(cluster, true).Kubelet, root.want)
+			})
+		}
+	}
+}
+
+func TestClusterDeletionResetPreservesNativeFailure(t *testing.T) {
+	runnable := Runnable(*masterStepFixtureCluster())
+	steps, err := runnable.makeUninstallSteps(masterStepFixtureMetadata())
+	require.NoError(t, err)
+	reset := findStep(t, steps, "kubeadmReset")
+
+	dir := t.TempDir()
+	run := func() ([]byte, error) {
+		cmd := exec.CommandContext(t.Context(), "/bin/bash", "-c", reset.Commands[0].ShellCommand[2])
+		cmd.Env = []string{"PATH=" + dir}
+		return cmd.CombinedOutput()
+	}
+	output, err := run()
+	require.NoError(t, err, "%s", output) // Missing kubeadm remains safe to skip.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "kubeadm"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\"\nexit 42\n"), 0700))
+	output, err = run()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 42, exit.ExitCode())
+	assert.Equal(t, "reset -f --cleanup-tmp-dir\n", string(output))
+
+	shared, err := KubeadmReset([]v1.StepNode{{ID: "leaving"}})
+	require.NoError(t, err)
+	require.Len(t, shared, 1)
+	assert.True(t, shared[0].ErrIgnore)
+	assert.Equal(t, int32(1), shared[0].RetryTimes)
+	assert.Equal(t, []string{"bash", "-c", "if command -v kubeadm >/dev/null 2>&1; then kubeadm reset -f; fi"}, shared[0].Commands[0].ShellCommand)
 }
